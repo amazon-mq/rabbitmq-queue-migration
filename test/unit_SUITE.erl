@@ -129,7 +129,11 @@
     status_json_converts_latin1_error_test/1,
 
     % HTTP API authorization tests
-    requires_admin_test/1
+    requires_admin_test/1,
+
+    % Shovel start verification tests
+    verify_started_accepts_starting_shovel_test/1,
+    verify_started_accepts_running_shovel_test/1
 ]).
 
 %% Test groups
@@ -148,7 +152,8 @@ all() ->
         {group, plugin_version},
         {group, ebs_snapshot_tags},
         {group, ebs_snapshot_errors},
-        {group, http_authorization}
+        {group, http_authorization},
+        {group, shovel_verification}
     ].
 
 groups() ->
@@ -248,6 +253,11 @@ groups() ->
         ]},
         {http_authorization, [parallel], [
             requires_admin_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {shovel_verification, [], [
+            verify_started_accepts_starting_shovel_test,
+            verify_started_accepts_running_shovel_test
         ]}
     ].
 
@@ -1410,3 +1420,25 @@ requires_admin_test(_Config) ->
      || {Endpoint, Method, Expected} <- Cases
     ],
     ok.
+
+%% Shovel start verification tests
+
+%% A shovel still connecting reports the bare atom `starting`.
+verify_started_accepts_starting_shovel_test(_Config) ->
+    mock_shovel_status(starting),
+    ?assertEqual(ok, rqm_shovel:verify_started(<<"/">>, <<"s">>)).
+
+verify_started_accepts_running_shovel_test(_Config) ->
+    mock_shovel_status({running, []}),
+    ?assertEqual(ok, rqm_shovel:verify_started(<<"/">>, <<"s">>)).
+
+mock_shovel_status(Info) ->
+    ok = meck:new(rabbit_shovel_status, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_status, lookup, fun({<<"/">>, <<"s">>}) ->
+        [
+            {name, {<<"/">>, <<"s">>}},
+            {type, dynamic},
+            {info, Info},
+            {timestamp, {{2026, 1, 1}, {0, 0, 0}}}
+        ]
+    end).
