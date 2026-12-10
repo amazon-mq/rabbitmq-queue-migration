@@ -127,6 +127,10 @@ verify_started(VHost, ShovelName, Attempts, Delay) ->
         StatusProplist ->
             Info = proplists:get_value(info, StatusProplist),
             case Info of
+                %% `rabbit_shovel_status:info()` has `starting` as a bare atom.
+                starting ->
+                    ?LOG_DEBUG("rqm: shovel ~ts verified in state starting", [ShovelName]),
+                    ok;
                 {State, _Opts} when State =:= starting; State =:= running ->
                     ?LOG_DEBUG("rqm: shovel ~ts verified in state ~p", [ShovelName, State]),
                     ok;
