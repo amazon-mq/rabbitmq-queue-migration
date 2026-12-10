@@ -201,16 +201,16 @@ handle_check_queue_synchronization(
     UpdatedOpts = opts_add_unsuitable_queues(UnsuitableQueues, Opts),
     pre_migration_validation(queue_suitability, UpdatedOpts);
 handle_check_queue_synchronization({error, {unsynchronized_queues, UnsuitableQueues}}, _Opts) ->
-    QueueNameBinaries = [
-        rabbit_misc:rs(R#unsuitable_queue.resource)
-     || R <- UnsuitableQueues
-    ],
     ?LOG_ERROR(
-        "rqm: stopping migration due to unsynchronized queues: ~p. "
+        "rqm: stopping migration due to unsynchronized queues: ~ts. "
         "Wait for all mirrors to synchronize before migration.",
-        [QueueNameBinaries]
+        [lists:join(", ", [rabbit_misc:rs(R#unsuitable_queue.resource) || R <- UnsuitableQueues])]
     ),
-    {error, {unsynchronized_queues, QueueNameBinaries}}.
+    {error,
+        {unsynchronized_queues, [
+            (R#unsuitable_queue.resource)#resource.name
+         || R <- UnsuitableQueues
+        ]}}.
 
 handle_check_queue_suitability(ok, Opts) ->
     pre_migration_validation(disk_space, Opts);

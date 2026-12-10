@@ -243,6 +243,15 @@ Unsuitable queues found (when skip mode not enabled):
 }
 ```
 
+Unsynchronized mirrors (when skip mode not enabled):
+```json
+{
+  "error": "bad_request",
+  "reason": "1 queue(s) have mirrors that are not synchronized. Wait for them to synchronize, or start with skip_unsuitable_queues to skip them.",
+  "unsynchronized_queues": ["queue1"]
+}
+```
+
 Insufficient disk space:
 ```json
 {
