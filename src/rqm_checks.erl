@@ -30,7 +30,8 @@
 -ifdef(TEST).
 -export([
     check_balance/3,
-    determine_insufficient_space_reason/4
+    determine_insufficient_space_reason/4,
+    format_queue_suitability_error/1
 ]).
 -endif.
 
