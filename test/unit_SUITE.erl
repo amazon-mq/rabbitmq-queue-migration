@@ -139,7 +139,10 @@
     eligible_count_dedupes_unsuitable_queues_test/1,
     eligible_count_ignores_unsuitable_queues_outside_queue_names_test/1,
     eligible_count_no_eligible_queues_test/1,
-    suitability_error_counts_queues_test/1
+    suitability_error_counts_queues_test/1,
+    eligible_count_named_queues_all_unsuitable_test/1,
+    eligible_count_named_queues_not_found_test/1,
+    eligible_count_named_queues_unsuitable_or_not_found_test/1
 ]).
 
 %% Test groups
@@ -270,7 +273,10 @@ groups() ->
             eligible_count_dedupes_unsuitable_queues_test,
             eligible_count_ignores_unsuitable_queues_outside_queue_names_test,
             eligible_count_no_eligible_queues_test,
-            suitability_error_counts_queues_test
+            suitability_error_counts_queues_test,
+            eligible_count_named_queues_all_unsuitable_test,
+            eligible_count_named_queues_not_found_test,
+            eligible_count_named_queues_unsuitable_or_not_found_test
         ]}
     ].
 
@@ -1516,4 +1522,34 @@ suitability_error_counts_queues_test(_Config) ->
         rqm_checks:format_queue_suitability_error(
             {unsuitable_queues, #{problematic_queues => Unsuitable}}
         )
+    ).
+
+eligible_count_named_queues_all_unsuitable_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>, <<"bad2">>]),
+    Opts = eligible_count_opts([<<"bad1">>], [<<"bad1">>, <<"bad2">>]),
+    ?assertEqual(
+        {error,
+            {unsuitable_named_queues, #{
+                specified => [<<"bad1">>], unsuitable => 1, not_found => []
+            }}},
+        rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+eligible_count_named_queues_not_found_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>]),
+    Opts = eligible_count_opts([<<"missing">>], [<<"bad1">>]),
+    ?assertEqual(
+        {error, {no_matching_queues, #{specified => [<<"missing">>]}}},
+        rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>]),
+    Opts = eligible_count_opts([<<"bad1">>, <<"typo">>], [<<"bad1">>]),
+    ?assertEqual(
+        {error,
+            {unsuitable_named_queues, #{
+                specified => [<<"bad1">>, <<"typo">>], unsuitable => 1, not_found => [<<"typo">>]
+            }}},
+        rqm_checks:check_eligible_queue_count(Opts)
     ).
