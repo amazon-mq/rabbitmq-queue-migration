@@ -673,20 +673,27 @@ check_eligible_queue_count(
                 warn_unmatched_queue_names(Mode, Filtered, QueueNames),
                 Filtered
         end,
-    EligibleCount = length(FilteredQueues) - length(UnsuitableQueues),
-    case EligibleCount > 0 of
-        true ->
+    %% A queue can have several unsuitable_queue records, one per issue.
+    UnsuitableNames = sets:from_list(
+        [R#unsuitable_queue.resource || R <- UnsuitableQueues], [{version, 2}]
+    ),
+    {Unsuitable, Eligible} = lists:partition(
+        fun(Q) -> sets:is_element(amqqueue:get_name(Q), UnsuitableNames) end,
+        FilteredQueues
+    ),
+    case Eligible of
+        [_ | _] ->
             {ok, Opts};
-        false when QueueNames =/= undefined ->
+        [] when QueueNames =/= undefined ->
             {error,
                 {no_matching_queues, #{
                     specified => QueueNames
                 }}};
-        false ->
+        [] ->
             {error,
                 {no_eligible_queues, #{
                     total => length(AllQueues),
-                    unsuitable => length(UnsuitableQueues),
+                    unsuitable => length(Unsuitable),
                     skipped => Skipped
                 }}}
     end.
