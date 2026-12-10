@@ -649,7 +649,8 @@ determine_insufficient_space_reason(
 %% Returns ok if all queues are suitable for migration.
 %% {error, Details} if one or more queues are not suitable.
 -spec check_eligible_queue_count(#migration_opts{}) ->
-    {ok, #migration_opts{}} | {error, {no_eligible_queues | no_matching_queues, map()}}.
+    {ok, #migration_opts{}}
+    | {error, {no_eligible_queues | no_matching_queues | unsuitable_named_queues, map()}}.
 check_eligible_queue_count(
     #migration_opts{
         vhost = VHost,
@@ -686,10 +687,18 @@ check_eligible_queue_count(
     case Eligible of
         [_ | _] ->
             {ok, Opts};
-        [] when QueueNames =/= undefined ->
+        [] when QueueNames =/= undefined, Unsuitable =:= [] ->
             {error,
                 {no_matching_queues, #{
                     specified => QueueNames
+                }}};
+        [] when QueueNames =/= undefined ->
+            Found = [(amqqueue:get_name(Q))#resource.name || Q <- Unsuitable],
+            {error,
+                {unsuitable_named_queues, #{
+                    specified => QueueNames,
+                    unsuitable => length(Unsuitable),
+                    not_found => [N || N <- QueueNames, not lists:member(N, Found)]
                 }}};
         [] ->
             {error,
