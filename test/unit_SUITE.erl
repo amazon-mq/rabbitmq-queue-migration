@@ -133,7 +133,12 @@
 
     % Shovel start verification tests
     verify_started_accepts_starting_shovel_test/1,
-    verify_started_accepts_running_shovel_test/1
+    verify_started_accepts_running_shovel_test/1,
+
+    % Eligible queue count tests
+    eligible_count_dedupes_unsuitable_queues_test/1,
+    eligible_count_ignores_unsuitable_queues_outside_queue_names_test/1,
+    eligible_count_no_eligible_queues_test/1
 ]).
 
 %% Test groups
@@ -153,7 +158,8 @@ all() ->
         {group, ebs_snapshot_tags},
         {group, ebs_snapshot_errors},
         {group, http_authorization},
-        {group, shovel_verification}
+        {group, shovel_verification},
+        {group, eligible_queue_count}
     ].
 
 groups() ->
@@ -258,6 +264,11 @@ groups() ->
         {shovel_verification, [], [
             verify_started_accepts_starting_shovel_test,
             verify_started_accepts_running_shovel_test
+        ]},
+        {eligible_queue_count, [], [
+            eligible_count_dedupes_unsuitable_queues_test,
+            eligible_count_ignores_unsuitable_queues_outside_queue_names_test,
+            eligible_count_no_eligible_queues_test
         ]}
     ].
 
@@ -1442,3 +1453,55 @@ mock_shovel_status(Info) ->
             {timestamp, {{2026, 1, 1}, {0, 0, 0}}}
         ]
     end).
+
+%% Eligible queue count tests
+
+%% One suitable queue and two that each have two issues.
+eligible_count_dedupes_unsuitable_queues_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>, <<"bad2">>]),
+    Opts = eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
+    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+
+eligible_count_ignores_unsuitable_queues_outside_queue_names_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>, <<"bad2">>]),
+    Opts = eligible_count_opts([<<"ok">>], [<<"bad1">>, <<"bad2">>]),
+    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+
+eligible_count_no_eligible_queues_test(_Config) ->
+    mock_mirrored_queues([<<"bad1">>, <<"bad2">>]),
+    Opts = eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
+    ?assertEqual(
+        {error, {no_eligible_queues, #{total => 2, unsuitable => 2, skipped => true}}},
+        rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+mock_mirrored_queues(Names) ->
+    Queues = [
+        amqqueue:new(
+            rabbit_misc:r(<<"/">>, queue, Name), none, true, false, none, [], <<"/">>, #{}
+        )
+     || Name <- Names
+    ],
+    ok = meck:new(rqm_db_queue, [no_link]),
+    ok = meck:expect(
+        rqm_db_queue, get_all_by_vhost_and_type, fun(<<"/">>, rabbit_classic_queue) -> Queues end
+    ),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, has_ha_policy, fun(_) -> true end).
+
+%% Two issue records per unsuitable queue, as for a queue with both
+%% x-expires and x-message-ttl.
+eligible_count_opts(QueueNames, UnsuitableNames) ->
+    Unsuitable = [
+        #unsuitable_queue{
+            resource = rabbit_misc:r(<<"/">>, queue, Name), reason = Reason, details = #{}
+        }
+     || Name <- UnsuitableNames, Reason <- [queue_expires, message_ttl]
+    ],
+    #migration_opts{
+        vhost = <<"/">>,
+        mode = validation_only,
+        skip_unsuitable_queues = true,
+        unsuitable_queues = Unsuitable,
+        queue_names = QueueNames
+    }.

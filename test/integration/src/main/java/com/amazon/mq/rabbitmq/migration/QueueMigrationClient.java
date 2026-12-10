@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import javax.net.ssl.SSLContext;
 import org.slf4j.Logger;
@@ -104,9 +105,20 @@ public class QueueMigrationClient {
     return startMigration(skipUnsuitableQueues, batchSize, batchOrder, false);
   }
 
-  /** Start queue migration with all options */
+  /** Start queue migration with skip/batch/TTL options */
   public MigrationResponse startMigration(
       boolean skipUnsuitableQueues, Integer batchSize, String batchOrder, boolean allowMessageTtl)
+      throws IOException, InterruptedException {
+    return startMigration(skipUnsuitableQueues, batchSize, batchOrder, allowMessageTtl, null);
+  }
+
+  /** Start queue migration with all options; null queueNames migrates every eligible queue */
+  public MigrationResponse startMigration(
+      boolean skipUnsuitableQueues,
+      Integer batchSize,
+      String batchOrder,
+      boolean allowMessageTtl,
+      List<String> queueNames)
       throws IOException, InterruptedException {
     Map<String, Object> options = new HashMap<>();
 
@@ -124,6 +136,10 @@ public class QueueMigrationClient {
 
     if (allowMessageTtl) {
       options.put("allow_message_ttl", true);
+    }
+
+    if (queueNames != null) {
+      options.put("queue_names", queueNames);
     }
 
     if (setDefaultQueueType != null) {
@@ -273,6 +289,7 @@ public class QueueMigrationClient {
     String displayId = migration.get("display_id").asText();
     int completedQueues = migration.get("completed_queues").asInt();
     int totalQueues = migration.get("total_queues").asInt();
+    int skippedQueues = migration.path("skipped_queues").asInt();
 
     java.util.List<QueueMigrationStatus> queueStatuses = new java.util.ArrayList<>();
     JsonNode queues = root.get("queues");
@@ -290,7 +307,7 @@ public class QueueMigrationClient {
     }
 
     return new MigrationDetailResponse(
-        displayId, status, completedQueues, totalQueues, queueStatuses);
+        displayId, status, completedQueues, totalQueues, skippedQueues, queueStatuses);
   }
 
   /** Get current migration status */
@@ -542,6 +559,7 @@ public class QueueMigrationClient {
     private final String status;
     private final int completedQueues;
     private final int totalQueues;
+    private final int skippedQueues;
     private final java.util.List<QueueMigrationStatus> queueStatuses;
 
     public MigrationDetailResponse(
@@ -549,11 +567,13 @@ public class QueueMigrationClient {
         String status,
         int completedQueues,
         int totalQueues,
+        int skippedQueues,
         java.util.List<QueueMigrationStatus> queueStatuses) {
       this.displayId = displayId;
       this.status = status;
       this.completedQueues = completedQueues;
       this.totalQueues = totalQueues;
+      this.skippedQueues = skippedQueues;
       this.queueStatuses = queueStatuses;
     }
 
@@ -571,6 +591,10 @@ public class QueueMigrationClient {
 
     public int getTotalQueues() {
       return totalQueues;
+    }
+
+    public int getSkippedQueues() {
+      return skippedQueues;
     }
 
     public java.util.List<QueueMigrationStatus> getQueueStatuses() {

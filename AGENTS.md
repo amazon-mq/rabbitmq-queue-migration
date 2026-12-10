@@ -538,17 +538,18 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 
 ### Integration Tests
 
-**Test Suite**: 8 integration tests in `test/integration/`
+**Test Suite**: 9 integration tests in `test/integration/`
 
 **Tests:**
 1. **EndToEndMigrationTest** - Happy path migration validation
 2. **InterruptionTest** - Migration interruption handling
 3. **SkipUnsuitableTest** - Skip unsuitable queues feature (25 suitable + 5 unsuitable)
-4. **BatchMigrationTest** - Batch migration with batch_size/batch_order (50 queues in 3 batches)
-5. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
-6. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
-7. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
-8. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that refused requests change nothing
+4. **SkipMultiIssueTest** - Skip unsuitable queues that each have two issues (10 suitable + 2 unsuitable, one queue named in `queue_names`)
+5. **BatchMigrationTest** - Batch migration with batch_size/batch_order (50 queues in 3 batches)
+6. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
+7. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
+8. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
+9. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that refused requests change nothing
 
 **CI Integration:** All tests run automatically in GitHub Actions
 
