@@ -35,11 +35,12 @@ This will:
 1. Build the plugin as an ez file
 2. Create custom Docker images with the plugin
 3. Start a 3-node RabbitMQ cluster
-4. Run nine end-to-end test scenarios against that cluster:
+4. Run ten end-to-end test scenarios against that cluster:
    - `end-to-end` - default migration (10 queues, 1000 messages)
    - `interrupt-test` - interrupting a migration mid-flight and resuming
    - `skip-unsuitable-test` - migration with `skip_unsuitable_queues=true`
    - `skip-multi-issue-test` - skipping queues that each have more than one issue
+   - `unsynchronized-queue-test` - the error for a queue with unsynchronized mirrors
    - `batch-test` - batch migration
    - `empty-queue-test` - migration of zero-message queues (fast path)
    - `already-quorum-test` - migration when destination type is already quorum
@@ -48,14 +49,15 @@ This will:
 5. Validate each scenario's success
 6. Stop the cluster
 
-**Duration:** ~10-15 minutes for the full nine-scenario run; the
+**Duration:** ~10-15 minutes for the full ten-scenario run; the
 `end-to-end` scenario alone is ~2-3 minutes.
 
 ## What Gets Tested
 
-The `integration-test` target runs nine scenarios against the same
+The `integration-test` target runs ten scenarios against the same
 3-node Docker cluster: `end-to-end`, `interrupt-test`,
-`skip-unsuitable-test`, `skip-multi-issue-test`, `batch-test`, `empty-queue-test`,
+`skip-unsuitable-test`, `skip-multi-issue-test`,
+`unsynchronized-queue-test`, `batch-test`, `empty-queue-test`,
 `already-quorum-test`, `allow-message-ttl-test` and
 `authorization-test`. The phase breakdown below describes the
 `end-to-end` scenario, which is the most thorough; the other
