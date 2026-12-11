@@ -155,6 +155,13 @@
     leader_balance_reports_imbalanced_queues_test/1,
     leader_balance_ignores_queues_outside_queue_names_test/1,
     eligible_count_ignores_exclusive_queues_test/1,
+    queue_count_rejects_run_over_limit_test/1,
+    queue_count_counts_only_named_queues_test/1,
+    queue_count_caps_at_batch_size_test/1,
+    queue_count_excludes_skipped_queues_test/1,
+    suitability_does_not_report_too_many_queues_test/1,
+    queue_count_result_reports_run_over_limit_test/1,
+    queue_count_result_excludes_skipped_queues_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -179,6 +186,7 @@ all() ->
         {group, shovel_verification},
         {group, eligible_queue_count},
         {group, migration_queue_scope},
+        {group, queue_count_limit},
         {group, skipped_status_json}
     ].
 
@@ -309,6 +317,16 @@ groups() ->
             leader_balance_ignores_queues_outside_queue_names_test,
             eligible_count_ignores_exclusive_queues_test
         ]},
+        %% Not parallel: meck and application env are node-wide.
+        {queue_count_limit, [], [
+            queue_count_rejects_run_over_limit_test,
+            queue_count_counts_only_named_queues_test,
+            queue_count_caps_at_batch_size_test,
+            queue_count_excludes_skipped_queues_test,
+            suitability_does_not_report_too_many_queues_test,
+            queue_count_result_reports_run_over_limit_test,
+            queue_count_result_excludes_skipped_queues_test
+        ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
             skipped_status_json_with_one_reason_test
@@ -335,6 +353,7 @@ end_per_testcase(_TestCase, _Config) ->
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
+    application:unset_env(rabbitmq_queue_migration, max_queues_for_migration),
     ok.
 
 %% =============================================================================
@@ -1775,6 +1794,99 @@ eligible_count_ignores_exclusive_queues_test(_Config) ->
     ?assertEqual(
         {error, {no_eligible_queues, #{total => 0, unsuitable => 0, skipped => false}}},
         rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+%% Queue count limit tests: three mirrored queues and a limit of two.
+
+mock_three_queues_over_limit() ->
+    mock_mirrored_queues([<<"m.0">>, <<"m.1">>, <<"m.2">>]),
+    ok = application:set_env(rabbitmq_queue_migration, max_queues_for_migration, 2).
+
+queue_count_opts(Fields) ->
+    Opts = #migration_opts{vhost = <<"/">>, mode = validation_only},
+    lists:foldl(
+        fun
+            ({queue_names, V}, O) ->
+                O#migration_opts{queue_names = V};
+            ({batch_size, V}, O) ->
+                O#migration_opts{batch_size = V};
+            ({unsuitable, Names}, O) ->
+                O#migration_opts{
+                    skip_unsuitable_queues = true,
+                    unsuitable_queues = [
+                        #unsuitable_queue{
+                            resource = rabbit_misc:r(<<"/">>, queue, N),
+                            reason = queue_expires,
+                            details = #{}
+                        }
+                     || N <- Names
+                    ]
+                }
+        end,
+        Opts,
+        Fields
+    ).
+
+%% The /check queue_count result, with the synchronization and suitability
+%% results check_system_migration_readiness/2 would pass it.
+queue_count_result(Opts) ->
+    QueueNames = maps:get(queue_names, Opts, undefined),
+    rqm_checks:check_queue_count_result(
+        <<"/">>,
+        Opts,
+        rqm_checks:check_queue_synchronization(<<"/">>, QueueNames),
+        rqm_checks:check_queue_suitability(<<"/">>, Opts)
+    ).
+
+queue_count_rejects_run_over_limit_test(_Config) ->
+    mock_three_queues_over_limit(),
+    ?assertEqual(
+        {error, {too_many_queues, #{queue_count => 3, max_queues => 2}}},
+        rqm_checks:check_eligible_queue_count(queue_count_opts([]))
+    ).
+
+queue_count_counts_only_named_queues_test(_Config) ->
+    mock_three_queues_over_limit(),
+    Opts = queue_count_opts([{queue_names, [<<"m.0">>]}]),
+    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+
+queue_count_caps_at_batch_size_test(_Config) ->
+    mock_three_queues_over_limit(),
+    Opts = queue_count_opts([{batch_size, 2}]),
+    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+
+queue_count_excludes_skipped_queues_test(_Config) ->
+    mock_three_queues_over_limit(),
+    Opts = queue_count_opts([{unsuitable, [<<"m.2">>]}]),
+    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+
+%% The limit applies to the run, not to each queue, so skipping cannot get
+%% past it.
+suitability_does_not_report_too_many_queues_test(_Config) ->
+    mock_three_queues_over_limit(),
+    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+
+queue_count_result_reports_run_over_limit_test(_Config) ->
+    mock_three_queues_over_limit(),
+    ?assertMatch(
+        #{check_type := queue_count, status := failed},
+        queue_count_result(#{skip_unsuitable_queues => true})
+    ).
+
+queue_count_result_excludes_skipped_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.0">>, #{}),
+        scope_queue(<<"m.1">>, #{}),
+        scope_queue(<<"m.2">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    ok = application:set_env(rabbitmq_queue_migration, max_queues_for_migration, 2),
+    ?assertMatch(
+        #{check_type := queue_count, status := passed},
+        queue_count_result(#{skip_unsuitable_queues => true})
+    ),
+    ?assertMatch(
+        #{check_type := queue_count, status := failed},
+        queue_count_result(#{})
     ).
 
 %% `error` keeps the first reason so existing clients still get one value.
