@@ -301,8 +301,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_shovel_plugin/0` - Verify shovel plugin enabled
 - `check_khepri_disabled/0` - Verify Khepri not enabled
 - `check_relaxed_checks_setting/0` - Verify `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled
-- `check_leader_balance/1` - Verify queue leaders balanced
-- `check_disk_space/2` - Verify sufficient disk space (signature: `(VHost, UnsuitableQueues)`)
+- `check_leader_balance/2` - Verify queue leaders balanced (signature: `(VHost, QueueNames)`)
+- `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
 - `check_active_alarms/0` - Check for memory/disk alarms
 - `check_memory_usage/0` - Verify memory usage acceptable
 - `check_snapshot_not_in_progress/0` - Verify no concurrent snapshots
@@ -393,10 +393,11 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_shovel_plugin/0` - Validate rabbitmq_shovel plugin is enabled
 - `check_khepri_disabled/0` - Validate Khepri database is disabled
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
-- `check_leader_balance/1` - Ensure balanced queue distribution
-- `check_queue_synchronization/1` - Verify all mirrors are synchronized
-- `check_queue_suitability/1` - Comprehensive queue eligibility
-- `check_disk_space/2` - Disk space estimation and validation (signature: `(VHost, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
+- `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
+- `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
+- `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
+- `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`
+- `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
 - `check_memory_usage/0` - Validate memory usage is within limits
 - `check_snapshot_not_in_progress/0` - Verify no concurrent EBS snapshots (delegates to `rqm_snapshot`)
@@ -538,19 +539,20 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 
 ### Integration Tests
 
-**Test Suite**: 10 integration tests in `test/integration/`
+**Test Suite**: 11 integration tests in `test/integration/`
 
 **Tests:**
 1. **EndToEndMigrationTest** - Happy path migration validation
 2. **InterruptionTest** - Migration interruption handling
 3. **SkipUnsuitableTest** - Skip unsuitable queues feature (25 suitable + 5 unsuitable)
-4. **SkipMultiIssueTest** - Skip unsuitable queues that each have two issues (10 suitable + 2 unsuitable, one queue named in `queue_names`)
+4. **SkipMultiIssueTest** - Skip unsuitable queues that each have two issues (10 suitable + 2 unsuitable, one suitable and both unsuitable queues named in `queue_names`)
 5. **UnsynchronizedQueueTest** - The 400 for a queue with unsynchronized mirrors (1 queue with manual sync)
-6. **BatchMigrationTest** - Batch migration with batch_size/batch_order (50 queues in 3 batches)
-7. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
-8. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
-9. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
-10. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that refused requests change nothing
+6. **MigrationScopeTest** - Non-mirrored, exclusive and unnamed queues do not block a migration or get skipped records
+7. **BatchMigrationTest** - Batch migration with batch_size/batch_order (50 queues in 3 batches)
+8. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
+9. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
+10. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
+11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that refused requests change nothing
 
 **CI Integration:** All tests run automatically in GitHub Actions
 

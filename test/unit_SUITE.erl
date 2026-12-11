@@ -143,6 +143,18 @@
     eligible_count_named_queues_all_unsuitable_test/1,
     eligible_count_named_queues_not_found_test/1,
     eligible_count_named_queues_unsuitable_or_not_found_test/1,
+    migration_queues_excludes_unmigratable_queues_test/1,
+    migration_queues_filters_by_queue_names_test/1,
+    migration_eligibility_reasons_test/1,
+    suitability_ignores_non_mirrored_queue_test/1,
+    suitability_ignores_queue_outside_queue_names_test/1,
+    suitability_ignores_exclusive_queue_test/1,
+    suitability_reports_named_unsuitable_queue_test/1,
+    synchronization_ignores_queue_outside_queue_names_test/1,
+    synchronization_reports_named_unsynchronized_queue_test/1,
+    leader_balance_reports_imbalanced_queues_test/1,
+    leader_balance_ignores_queues_outside_queue_names_test/1,
+    eligible_count_ignores_exclusive_queues_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -166,6 +178,7 @@ all() ->
         {group, http_authorization},
         {group, shovel_verification},
         {group, eligible_queue_count},
+        {group, migration_queue_scope},
         {group, skipped_status_json}
     ].
 
@@ -280,6 +293,21 @@ groups() ->
             eligible_count_named_queues_all_unsuitable_test,
             eligible_count_named_queues_not_found_test,
             eligible_count_named_queues_unsuitable_or_not_found_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {migration_queue_scope, [], [
+            migration_queues_excludes_unmigratable_queues_test,
+            migration_queues_filters_by_queue_names_test,
+            migration_eligibility_reasons_test,
+            suitability_ignores_non_mirrored_queue_test,
+            suitability_ignores_queue_outside_queue_names_test,
+            suitability_ignores_exclusive_queue_test,
+            suitability_reports_named_unsuitable_queue_test,
+            synchronization_ignores_queue_outside_queue_names_test,
+            synchronization_reports_named_unsynchronized_queue_test,
+            leader_balance_reports_imbalanced_queues_test,
+            leader_balance_ignores_queues_outside_queue_names_test,
+            eligible_count_ignores_exclusive_queues_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -1491,18 +1519,76 @@ eligible_count_no_eligible_queues_test(_Config) ->
     ).
 
 mock_mirrored_queues(Names) ->
-    Queues = [
-        amqqueue:new(
-            rabbit_misc:r(<<"/">>, queue, Name), none, true, false, none, [], <<"/">>, #{}
-        )
-     || Name <- Names
-    ],
+    mock_classic_queues([scope_queue(Name, #{}) || Name <- Names]).
+
+mock_classic_queues(Queues) ->
     ok = meck:new(rqm_db_queue, [no_link]),
     ok = meck:expect(
         rqm_db_queue, get_all_by_vhost_and_type, fun(<<"/">>, rabbit_classic_queue) -> Queues end
+    ).
+
+%% A classic queue in vhost "/". Options: `durable` (default true),
+%% `mirrored` (default true) applies an ha-mode policy, `exclusive` gives it an owner, `args` sets arguments,
+%% `unsynchronized` gives it a mirror that is not synchronized, and `leader`
+%% puts its leader on the given node.
+scope_queue(Name, Opts) ->
+    Owner =
+        case maps:get(exclusive, Opts, false) of
+            true -> self();
+            false -> none
+        end,
+    Pid =
+        case maps:get(leader, Opts, undefined) of
+            undefined -> none;
+            Node -> remote_pid(Node)
+        end,
+    Q0 = amqqueue:new(
+        rabbit_misc:r(<<"/">>, queue, Name),
+        Pid,
+        maps:get(durable, Opts, true),
+        false,
+        Owner,
+        maps:get(args, Opts, []),
+        <<"/">>,
+        #{}
     ),
-    ok = meck:new(rqm_util, [passthrough, no_link]),
-    ok = meck:expect(rqm_util, has_ha_policy, fun(_) -> true end).
+    Q1 =
+        case maps:get(mirrored, Opts, true) of
+            true ->
+                amqqueue:set_policy(Q0, [
+                    {name, <<"ha">>}, {definition, [{<<"ha-mode">>, <<"all">>}]}
+                ]);
+            false ->
+                Q0
+        end,
+    case maps:get(unsynchronized, Opts, false) of
+        true -> amqqueue:set_sync_slave_pids(amqqueue:set_slave_pids(Q1, [self()]), []);
+        false -> Q1
+    end.
+
+%% A pid on another node, for amqqueue:qnode/1. NEW_PID_EXT with the node
+%% name as a SMALL_ATOM_UTF8_EXT.
+remote_pid(Node) ->
+    NodeBin = atom_to_binary(Node),
+    binary_to_term(
+        <<131, 88, 119, (byte_size(NodeBin)), NodeBin/binary, 1:32, 0:32, 0:32>>
+    ).
+
+%% Eleven leaders on one node and one on another: imbalanced when all twelve
+%% are in scope.
+mock_imbalanced_leaders() ->
+    Queues = [
+        scope_queue(integer_to_binary(N), #{leader => Node})
+     || {N, Node} <- lists:zip(
+            lists:seq(1, 12), lists:duplicate(11, 'a@host') ++ ['b@host']
+        )
+    ],
+    mock_classic_queues(Queues),
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> ['a@host', 'b@host'] end).
+
+queue_names(Queues) ->
+    [(amqqueue:get_name(Q))#resource.name || Q <- Queues].
 
 %% Two issue records per unsuitable queue, as for a queue with both
 %% x-expires and x-message-ttl.
@@ -1558,6 +1644,136 @@ eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
             {unsuitable_named_queues, #{
                 specified => [<<"bad1">>, <<"typo">>], unsuitable => 1, not_found => [<<"typo">>]
             }}},
+        rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+%% Migration queue scope tests
+
+migration_queues_excludes_unmigratable_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"p.plain">>, #{mirrored => false}),
+        scope_queue(<<"m.transient">>, #{durable => false}),
+        scope_queue(<<"m.excl">>, #{exclusive => true})
+    ]),
+    ?assertEqual([<<"m.ok">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))).
+
+migration_queues_filters_by_queue_names_test(_Config) ->
+    mock_mirrored_queues([<<"m.a">>, <<"m.b">>, <<"m.c">>]),
+    ?assertEqual(
+        [<<"m.a">>, <<"m.c">>],
+        queue_names(rqm_checks:migration_queues(<<"/">>, [<<"m.c">>, <<"m.a">>]))
+    ).
+
+migration_eligibility_reasons_test(_Config) ->
+    ?assertEqual(ok, rqm_util:migration_eligibility(scope_queue(<<"m.ok">>, #{}))),
+    ?assertEqual(
+        {error, not_classic},
+        rqm_util:migration_eligibility(
+            amqqueue:new(
+                rabbit_misc:r(<<"/">>, queue, <<"qq">>),
+                none,
+                true,
+                false,
+                none,
+                [],
+                <<"/">>,
+                #{},
+                rabbit_quorum_queue
+            )
+        )
+    ),
+    ?assertEqual(
+        {error, transient},
+        rqm_util:migration_eligibility(scope_queue(<<"m.transient">>, #{durable => false}))
+    ),
+    ?assertEqual(
+        {error, exclusive},
+        rqm_util:migration_eligibility(scope_queue(<<"m.excl">>, #{exclusive => true}))
+    ),
+    ?assertEqual(
+        {error, no_ha_policy},
+        rqm_util:migration_eligibility(scope_queue(<<"p.plain">>, #{mirrored => false}))
+    ).
+
+suitability_ignores_non_mirrored_queue_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"p.ttl">>, #{
+            mirrored => false, args => [{<<"x-message-ttl">>, long, 60000}]
+        })
+    ]),
+    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+
+suitability_ignores_queue_outside_queue_names_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    ?assertEqual(
+        ok, rqm_checks:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.a">>]})
+    ).
+
+suitability_ignores_exclusive_queue_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"m.excl">>, #{
+            exclusive => true, args => [{<<"x-expires">>, long, 3600000}]
+        })
+    ]),
+    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+
+suitability_reports_named_unsuitable_queue_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    {error, {unsuitable_queues, #{problematic_queues := Issues}}} =
+        rqm_checks:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.b">>]}),
+    ?assertEqual(
+        [{<<"m.b">>, queue_expires}],
+        [{R#resource.name, Reason} || #unsuitable_queue{resource = R, reason = Reason} <- Issues]
+    ).
+
+synchronization_ignores_queue_outside_queue_names_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"u.q">>, #{unsynchronized => true})
+    ]),
+    ?assertEqual(ok, rqm_checks:check_queue_synchronization(<<"/">>, [<<"m.a">>])).
+
+synchronization_reports_named_unsynchronized_queue_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"u.q">>, #{unsynchronized => true})
+    ]),
+    {error, {unsynchronized_queues, Issues}} =
+        rqm_checks:check_queue_synchronization(<<"/">>, [<<"u.q">>]),
+    ?assertEqual(
+        [<<"u.q">>], [R#resource.name || #unsuitable_queue{resource = R} <- Issues]
+    ).
+
+leader_balance_reports_imbalanced_queues_test(_Config) ->
+    mock_imbalanced_leaders(),
+    ?assertMatch(
+        {error, {imbalanced, #{total_queues := 12}}},
+        rqm_checks:check_leader_balance(<<"/">>, undefined)
+    ).
+
+%% Ten named queues, all with leaders on one node: balanced, because the two
+%% queues outside queue_names are left out.
+leader_balance_ignores_queues_outside_queue_names_test(_Config) ->
+    mock_imbalanced_leaders(),
+    Named = [integer_to_binary(N) || N <- lists:seq(1, 10)],
+    ?assertEqual({ok, balanced}, rqm_checks:check_leader_balance(<<"/">>, Named)).
+
+eligible_count_ignores_exclusive_queues_test(_Config) ->
+    mock_classic_queues([scope_queue(<<"m.excl">>, #{exclusive => true})]),
+    Opts = #migration_opts{
+        vhost = <<"/">>, mode = validation_only, skip_unsuitable_queues = false
+    },
+    ?assertEqual(
+        {error, {no_eligible_queues, #{total => 0, unsuitable => 0, skipped => false}}},
         rqm_checks:check_eligible_queue_count(Opts)
     ).
 

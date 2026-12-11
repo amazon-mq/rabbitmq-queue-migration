@@ -24,6 +24,9 @@ public class Main {
     } else if (args.length > 0 && args[0].equals("unsynchronized-queue-test")) {
       String[] testArgs = Arrays.copyOfRange(args, 1, args.length);
       UnsynchronizedQueueTest.main(testArgs);
+    } else if (args.length > 0 && args[0].equals("migration-scope-test")) {
+      String[] testArgs = Arrays.copyOfRange(args, 1, args.length);
+      MigrationScopeTest.main(testArgs);
     } else if (args.length > 0 && args[0].equals("batch-test")) {
       String[] testArgs = Arrays.copyOfRange(args, 1, args.length);
       BatchMigrationTest.main(testArgs);

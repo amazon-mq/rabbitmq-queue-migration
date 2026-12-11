@@ -831,7 +831,7 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 ```json
 {
   "error": "bad_request",
-  "reason": "No mirrored classic queues found in this vhost. Only classic queues with an HA policy can be migrated.",
+  "reason": "No mirrored classic queues found in this vhost. Only durable, non-exclusive classic queues with an HA policy can be migrated.",
   "total_queues": 0,
   "unsuitable_queues": 0
 }

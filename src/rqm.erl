@@ -119,24 +119,37 @@ pre_migration_validation(khepri_disabled, Opts) ->
     handle_check_khepri_disabled(rqm_checks:check_khepri_disabled(), Opts);
 pre_migration_validation(relaxed_checks_setting, Opts) ->
     handle_check_relaxed_checks_setting(rqm_checks:check_relaxed_checks_setting(), Opts);
-pre_migration_validation(balanced_queue_leaders, #migration_opts{vhost = VHost} = Opts) ->
-    handle_check_leader_balance(rqm_checks:check_leader_balance(VHost), Opts);
-pre_migration_validation(queue_synchronization, #migration_opts{vhost = VHost} = Opts) ->
+pre_migration_validation(
+    balanced_queue_leaders, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
+) ->
+    handle_check_leader_balance(rqm_checks:check_leader_balance(VHost, QueueNames), Opts);
+pre_migration_validation(
+    queue_synchronization, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
+) ->
     handle_check_queue_synchronization(
-        rqm_checks:check_queue_synchronization(VHost), Opts
+        rqm_checks:check_queue_synchronization(VHost, QueueNames), Opts
     );
 pre_migration_validation(
     queue_suitability,
-    #migration_opts{vhost = VHost, allow_message_ttl = AllowMessageTtl} = Opts
+    #migration_opts{
+        vhost = VHost, allow_message_ttl = AllowMessageTtl, queue_names = QueueNames
+    } = Opts
 ) ->
     handle_check_queue_suitability(
-        rqm_checks:check_queue_suitability(VHost, #{allow_message_ttl => AllowMessageTtl}),
+        rqm_checks:check_queue_suitability(VHost, #{
+            allow_message_ttl => AllowMessageTtl, queue_names => QueueNames
+        }),
         Opts
     );
 pre_migration_validation(
-    disk_space, #migration_opts{vhost = VHost, unsuitable_queues = UnsuitableQueues} = Opts
+    disk_space,
+    #migration_opts{
+        vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
+    } = Opts
 ) ->
-    handle_check_disk_space(rqm_checks:check_disk_space(VHost, UnsuitableQueues), Opts);
+    handle_check_disk_space(
+        rqm_checks:check_disk_space(VHost, QueueNames, UnsuitableQueues), Opts
+    );
 pre_migration_validation(active_alarms, Opts) ->
     handle_check_active_alarms(rqm_checks:check_active_alarms(), Opts);
 pre_migration_validation(memory_usage, Opts) ->
@@ -1835,32 +1848,23 @@ is_queue_to_migrate(Q) ->
     is_queue_to_migrate(check_local_node, Q).
 
 is_queue_to_migrate(check_local_node, Q) when ?amqqueue_pid_runs_on_local_node(Q) ->
-    is_queue_to_migrate(check_is_classic, Q);
-is_queue_to_migrate(check_local_node, Q) ->
-    ?LOG_WARNING("rqm: skipping ~tp, not local to node ~tp", [qstr(Q), node()]),
-    false;
-is_queue_to_migrate(check_is_classic, Q) when
-    ?amqqueue_pid_runs_on_local_node(Q) andalso ?amqqueue_is_classic(Q)
-->
-    is_queue_to_migrate(check_exclusive_and_policy, Q);
-is_queue_to_migrate(check_is_classic, Q) ->
-    ?LOG_WARNING("rqm: skipping ~tp, not a classic queue", [qstr(Q), node()]),
-    false;
-is_queue_to_migrate(check_exclusive_and_policy, Q) when
-    ?amqqueue_pid_runs_on_local_node(Q) andalso
-        ?amqqueue_is_classic(Q) andalso
-        ?amqqueue_exclusive_owner_is(Q, none)
-->
-    case rqm_util:has_ha_policy(Q) of
-        true ->
+    %% The same rule as rqm_checks:migration_queues/2, so the pre-migration
+    %% checks cover exactly the queues the workers move.
+    case rqm_util:migration_eligibility(Q) of
+        ok ->
             true;
-        _ ->
-            ?LOG_WARNING("rqm: skipping ~tp, no HA policy", [qstr(Q)]),
+        {error, Reason} ->
+            ?LOG_WARNING(skipped_queue_format(Reason), [qstr(Q)]),
             false
     end;
-is_queue_to_migrate(check_exclusive_and_policy, Q) ->
-    ?LOG_WARNING("rqm: skipping exclusive queue ~tp", [qstr(Q)]),
+is_queue_to_migrate(check_local_node, Q) ->
+    ?LOG_WARNING("rqm: skipping ~tp, not local to node ~tp", [qstr(Q), node()]),
     false.
+
+skipped_queue_format(not_classic) -> "rqm: skipping ~tp, not a classic queue";
+skipped_queue_format(transient) -> "rqm: skipping ~tp, not durable";
+skipped_queue_format(exclusive) -> "rqm: skipping exclusive queue ~tp";
+skipped_queue_format(no_ha_policy) -> "rqm: skipping ~tp, no HA policy".
 
 qstr(Q) when ?is_amqqueue(Q) ->
     Res = amqqueue:get_name(Q),

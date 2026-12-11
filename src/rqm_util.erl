@@ -11,6 +11,8 @@
 %% Public API
 -export([
     has_ha_policy/1,
+    is_migratable_queue/1,
+    migration_eligibility/1,
     has_all_mirrors_synchronized/1,
     filter_by_queue_names/2,
     base64url_encode/1,
@@ -36,6 +38,29 @@ has_ha_policy(Q) ->
             proplists:lookup(<<"ha-mode">>, EffectivePolicies) =/= none;
         _ ->
             false
+    end.
+
+%% @doc Whether a migration moves this queue: a durable, non-exclusive
+%% classic queue with an HA policy. Exclusive queues can match an HA policy
+%% but are never mirrored, and quorum queues must be durable. Every
+%% pre-migration check and the migration worker use this.
+-spec is_migratable_queue(amqqueue:amqqueue()) -> boolean().
+is_migratable_queue(Q) ->
+    migration_eligibility(Q) =:= ok.
+
+%% @doc As is_migratable_queue/1, with the reason a queue is not migrated.
+-spec migration_eligibility(amqqueue:amqqueue()) ->
+    ok | {error, not_classic | transient | exclusive | no_ha_policy}.
+migration_eligibility(Q) ->
+    Rules = [
+        {not_classic, fun(Q0) -> amqqueue:get_type(Q0) =:= rabbit_classic_queue end},
+        {transient, fun amqqueue:is_durable/1},
+        {exclusive, fun(Q0) -> amqqueue:get_exclusive_owner(Q0) =:= none end},
+        {no_ha_policy, fun has_ha_policy/1}
+    ],
+    case lists:search(fun({_Reason, Rule}) -> not Rule(Q) end, Rules) of
+        {value, {Reason, _Rule}} -> {error, Reason};
+        false -> ok
     end.
 
 %% @doc Check if all mirrors of a mirrored classic queue are synchronized

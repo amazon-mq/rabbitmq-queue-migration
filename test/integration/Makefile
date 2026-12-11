@@ -29,7 +29,7 @@ run-example: compile
 
 .PHONY: integration-test start-cluster stop-cluster \
 	integration-end-to-end integration-interrupt integration-skip-unsuitable \
-	integration-skip-multi-issue integration-unsynchronized-queue \
+	integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope \
 	integration-batch integration-empty-queue integration-already-quorum \
 	integration-allow-message-ttl integration-authorization
 
@@ -41,7 +41,7 @@ start-cluster: rabbitmq-queue-migration-plugin
 stop-cluster:
 	$(MAKE) -C $(CURDIR)/docker stop-cluster
 
-integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-authorization
+integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-authorization
 
 integration-end-to-end: package
 	java -jar $(JAR) end-to-end \
@@ -69,6 +69,11 @@ integration-skip-multi-issue: package
 
 integration-unsynchronized-queue: package
 	java -jar $(JAR) unsynchronized-queue-test \
+		--hostname=localhost \
+		--port=15672
+
+integration-migration-scope: package
+	java -jar $(JAR) migration-scope-test \
 		--hostname=localhost \
 		--port=15672
 
