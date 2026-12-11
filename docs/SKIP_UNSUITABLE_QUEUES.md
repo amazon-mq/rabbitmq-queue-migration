@@ -68,7 +68,13 @@ This shows which queues would be unsuitable without starting migration.
 
 ## Skip Reasons
 
-Queues can be skipped for the following reasons:
+Queues can be skipped for the following reasons.
+
+The queue count limit (`max_queues_for_migration`) is not a skip
+reason. It applies to the queues a run will migrate, after skipped
+queues are left out, so skip mode cannot get past it. A run over the
+limit fails with a 400 `too_many_queues` error. Use `batch_size` or
+`queue_names` to migrate fewer queues per run.
 
 ### 1. `unsynchronized`
 
@@ -89,27 +95,7 @@ rabbitmqctl sync_queue <queue_name>
 
 ---
 
-### 2. `too_many_queues`
-
-**Cause:** Too many queues in the vhost to migrate safely at once
-
-**Resolution:**
-
-**Option A:** Use batch migration
-```bash
-curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"batch_size": 50, "batch_order": "smallest_first"}' \
-  http://localhost:15672/api/queue-migration/start
-```
-
-**Option B:** Migration with skip mode automatically handles this
-- Queues exceeding safe limit are skipped
-- Can be migrated in subsequent runs
-
----
-
-### 3. `unsuitable_overflow`
+### 2. `unsuitable_overflow`
 
 **Cause:** Queue has `overflow: reject-publish-dlx` argument
 
@@ -129,7 +115,7 @@ rabbitmqctl set_policy overflow-policy "^<queue_pattern>$" \
 
 ---
 
-### 4. `queue_expires`
+### 3. `queue_expires`
 
 **Cause:** Queue has `x-expires` argument or `expires` policy
 
@@ -151,7 +137,7 @@ rabbitmqctl clear_policy <policy_name>
 
 ---
 
-### 5. `message_ttl`
+### 4. `message_ttl`
 
 **Cause:** Queue has `x-message-ttl` argument or `message-ttl` policy
 
@@ -189,7 +175,7 @@ curl -u guest:guest -X POST \
 
 ---
 
-### 6. `interrupted`
+### 5. `interrupted`
 
 **Cause:** Migration was manually interrupted
 
@@ -228,8 +214,8 @@ Response includes:
         "vhost": "/"
       },
       "status": "skipped",
-      "error": "too_many_queues",
-      "skip_reasons": ["too_many_queues"]
+      "error": "unsuitable_overflow",
+      "skip_reasons": ["unsuitable_overflow"]
     },
     {
       "resource": {

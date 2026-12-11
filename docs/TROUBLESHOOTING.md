@@ -149,26 +149,16 @@ Unsynchronized queues will be skipped and can be migrated later after synchroniz
 
 **Variant from the `/check/:vhost` HTTP endpoint:** `{unsuitable_overflow_behavior, Details}` is returned when the only blocker is overflow behavior (`rqm_mgmt.erl` returns this distinct shape with a `queue_name` and `overflow_behavior` field).
 
-**Cause:** One or more queues in the vhost have characteristics that prevent migration. The `Details` map contains a `problematic_queues` list, where each entry has a `reason` field. Common reasons:
+**Cause:** One or more queues the migration would move have characteristics that prevent migration. The `Details` map contains a `problematic_queues` list, where each entry has a `reason` field. Common reasons:
 
-- `too_many_queues` - The vhost has more classic queues than the plugin will migrate in a single run (limit configured by `queue_migration.max_queues_for_migration`).
 - `unsuitable_overflow` - A queue uses `x-overflow=reject-publish-dlx`, which is not supported in quorum queues. Quorum queues support `drop-head` and `reject-publish` only.
 - `queue_expires` - A queue has an `x-expires` argument or `expires` policy, so the queue itself could expire during migration.
-- `message_ttl` - A queue has a queue-level `x-message-ttl` argument or `message-ttl` policy. **Deleting the policy to clear this reason does not make the queue safe to migrate:** the expiry it already stamped onto buffered messages survives removal and still causes `message_count_mismatch`. Migrate with `allow_message_ttl`, set a `tolerance`, or drain first. See [`message_ttl`](SKIP_UNSUITABLE_QUEUES.md#5-message_ttl) and [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
+- `message_ttl` - A queue has a queue-level `x-message-ttl` argument or `message-ttl` policy. **Deleting the policy to clear this reason does not make the queue safe to migrate:** the expiry it already stamped onto buffered messages survives removal and still causes `message_count_mismatch`. Migrate with `allow_message_ttl`, set a `tolerance`, or drain first. See [`message_ttl`](SKIP_UNSUITABLE_QUEUES.md#4-message_ttl) and [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
 - `unsynchronized` - A mirrored classic queue is not fully synchronized across its replicas.
 
 **Solutions:**
 
-**Option A:** Use batch migration to handle a high queue count:
-
-```bash
-curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
-  -d '{"batch_size": 50, "batch_order": "smallest_first"}' \
-  http://localhost:15672/api/queue-migration/start
-```
-
-**Option B:** Use skip mode to skip individual unsuitable queues (the migration proceeds with the suitable ones):
+**Option A:** Use skip mode to skip individual unsuitable queues (the migration proceeds with the suitable ones):
 
 ```bash
 curl -u guest:guest -X POST \
@@ -177,11 +167,30 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
 ```
 
-**Option C:** For `unsuitable_overflow` specifically, change the queue's overflow behavior before migration. Quorum queues support `drop-head` and `reject-publish`. Either redeclare the queue with the supported value, or set a policy that overrides `x-overflow`.
+**Option B:** For `unsuitable_overflow` specifically, change the queue's overflow behavior before migration. Quorum queues support `drop-head` and `reject-publish`. Either redeclare the queue with the supported value, or set a policy that overrides `x-overflow`.
 
 ---
 
-#### 6. Plugin Not Ready On Some Nodes
+#### 6. Too Many Queues
+
+**Error term:** `{too_many_queues, #{queue_count => N, max_queues => Max}}`
+
+**Cause:** The run would migrate more queues than `queue_migration.max_queues_for_migration` allows (default 10000). The count covers only the queues this run will migrate: skipped queues are left out, `queue_names` limits it to the named queues, and `batch_size` caps it. Skip mode does not help, because the limit applies to the run, not to any one queue.
+
+**Solution:** Migrate in batches, or name the queues:
+
+```bash
+curl -u guest:guest -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"batch_size": 5000, "batch_order": "smallest_first"}' \
+  http://localhost:15672/api/queue-migration/start
+```
+
+`/check` reports the same limit as the `queue_count` system check.
+
+---
+
+#### 7. Plugin Not Ready On Some Nodes
 
 **Error:** `plugin_not_ready_on_nodes`
 

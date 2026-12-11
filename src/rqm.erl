@@ -332,6 +332,9 @@ handle_check_eligible_queue_count({ok, #migration_opts{mode = validation_only}},
 handle_check_eligible_queue_count({ok, #migration_opts{vhost = VHost} = Opts}, Nodes) ->
     MigrationResult = start_migration(Nodes, Opts),
     handle_migration_result(MigrationResult, VHost);
+handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_too_many_queues_error(Details)]),
+    Error;
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
 

@@ -252,6 +252,16 @@ Unsynchronized mirrors (when skip mode not enabled):
 }
 ```
 
+More queues than `max_queues_for_migration` (use `batch_size` or `queue_names`):
+```json
+{
+  "error": "bad_request",
+  "reason": "This migration would move 12000 queues, more than the limit of 10000 (max_queues_for_migration). Use batch_size or queue_names to migrate fewer queues per run.",
+  "queue_count": 12000,
+  "max_queues": 10000
+}
+```
+
 Insufficient disk space:
 ```json
 {
@@ -603,6 +613,11 @@ curl -u guest:guest -X POST \
         "check_type": "disk_space",
         "status": "passed",
         "message": "Sufficient disk space available for migration"
+      },
+      {
+        "check_type": "queue_count",
+        "status": "passed",
+        "message": "Queue count is within the limit for one migration"
       },
       {
         "check_type": "active_alarms",

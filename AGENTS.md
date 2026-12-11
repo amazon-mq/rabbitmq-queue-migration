@@ -719,7 +719,7 @@ Performance varies significantly based on:
 
 ### Skip Unsuitable Queues Feature
 - **Skip Mode**: `skip_unsuitable_queues` parameter allows migration to proceed by skipping problematic queues
-- **Skip Reasons**: Tracks why queues were skipped. Validation produces five reasons via `#unsuitable_queue{reason = ...}` (`unsynchronized`, `too_many_queues`, `unsuitable_overflow`, `queue_expires`, `message_ttl`); a sixth `interrupted` status is recorded for queues from a previously interrupted migration
+- **Skip Reasons**: Tracks why queues were skipped. Validation produces four reasons via `#unsuitable_queue{reason = ...}` (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`); a fifth, `interrupted`, is recorded for queues from a previously interrupted migration
 - **Integration Tests**: SkipUnsuitableTest validates feature works correctly
 
 ### Batch Migration Feature

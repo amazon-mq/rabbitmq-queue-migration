@@ -363,6 +363,14 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsynchronized_queues => QueueNames
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues} = Details}} ->
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => rqm_checks:format_too_many_queues_error(Details),
+                queue_count => QueueCount,
+                max_queues => MaxQueues
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, nodes_down} ->
             Message =
                 <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>,

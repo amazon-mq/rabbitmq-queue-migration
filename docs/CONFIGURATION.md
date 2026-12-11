@@ -135,7 +135,7 @@ queue_migration.max_memory_usage_percent = 50
 
 **Type:** Positive integer\
 **Default:** 10000\
-**Description:** Maximum number of queues allowed in a single migration
+**Description:** Maximum number of queues a single migration run may move. The count leaves out skipped queues and is capped by `batch_size`, or limited to `queue_names` when given. A run over the limit fails with a 400 `too_many_queues` error; skip mode does not get past it.
 
 **Usage:**
 ```erlang

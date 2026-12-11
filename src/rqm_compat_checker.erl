@@ -161,19 +161,10 @@ extract_queue_suitability_issues(Queue, SuitabilityResult) ->
                         #unsuitable_queue{
                             resource = QueueName,
                             reason = IssueType,
-                            details = IssueDetails
+                            details = _
                         }
                     ) when QueueName =:= QueueResource ->
                         case IssueType of
-                            too_many_queues ->
-                                QueueCount = maps:get(queue_count, IssueDetails),
-                                MaxQueues = maps:get(max_queues, IssueDetails),
-                                {true,
-                                    {too_many_queues,
-                                        io_lib:format(
-                                            "Too many queues for migration (~p found, max ~p)",
-                                            [QueueCount, MaxQueues]
-                                        )}};
                             unsuitable_overflow ->
                                 {true,
                                     {unsuitable_overflow,
