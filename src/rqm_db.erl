@@ -411,7 +411,10 @@ update_queue_status_failed(
                 Status;
             [] ->
                 #queue_migration_status{
-                    key = Key, queue_resource = Resource, migration_id = MigrationId
+                    key = Key,
+                    queue_resource = Resource,
+                    migration_id = MigrationId,
+                    status = failed
                 }
         end,
     QueueStatus = Status0#queue_migration_status{
