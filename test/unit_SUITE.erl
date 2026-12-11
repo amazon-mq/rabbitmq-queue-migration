@@ -197,6 +197,13 @@
     suitability_does_not_report_too_many_queues_test/1,
     queue_count_result_reports_run_over_limit_test/1,
     queue_count_result_excludes_skipped_queues_test/1,
+    wait_for_migration_timeout_names_queue_test/1,
+    crashed_worker_reports_once_test/1,
+    timed_out_worker_reports_once_test/1,
+    crashed_child_reports_once_test/1,
+    late_child_result_is_kept_test/1,
+    failed_status_write_reports_once_test/1,
+    aborted_worker_reports_once_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -226,7 +233,8 @@ all() ->
         {group, skipped_status_json},
         {group, queue_selection},
         {group, compat_check_scope},
-        {group, validation_error_text}
+        {group, validation_error_text},
+        {group, worker_outcome}
     ].
 
 groups() ->
@@ -409,6 +417,15 @@ groups() ->
             node_queue_names_override_batch_size_test,
             node_applies_batch_size_test,
             skipped_records_written_before_preparation_test
+        ]},
+        {worker_outcome, [], [
+            wait_for_migration_timeout_names_queue_test,
+            crashed_worker_reports_once_test,
+            timed_out_worker_reports_once_test,
+            crashed_child_reports_once_test,
+            late_child_result_is_kept_test,
+            failed_status_write_reports_once_test,
+            aborted_worker_reports_once_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -2493,3 +2510,147 @@ queue_names_non_string_rejected_test(_Config) ->
         {ok, #{queue_names := [<<"a">>]}},
         rqm_mgmt:parse_all_options(#{}, #{<<"queue_names">> => [<<"a">>]})
     ).
+
+%% Worker outcome tests: every queue a worker takes on reports exactly one
+%% result to the gatherer, or the coordinator waits forever.
+
+wait_for_migration_timeout_names_queue_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual(
+        {error, Resource, timeout},
+        rqm:wait_for_migration(self(), make_ref(), Resource, 0)
+    ).
+
+crashed_worker_reports_once_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(rqm_db, store_original_queue_metadata, fun(_, _, _, _) ->
+        error(boom)
+    end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertMatch([{error, Resource, {error, boom, _}}], run_worker(Resource)),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% The child process hangs in its own status check, so the worker's wait
+%% runs out.
+timed_out_worker_reports_once_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([true, meck:exec(fun(_, _) -> timer:sleep(infinity) end)])
+    ),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% The child process crashes outside its own try, in its status check. It is
+%% linked to the worker, so without a guard the worker dies with it.
+crashed_child_reports_once_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([true, meck:raise(error, boom)])
+    ),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertMatch([{error, Resource, {error, boom, _}}], run_worker(Resource)),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% A child that reports just as the worker's last wait runs out. Its result
+%% is used, and nothing is left in the worker's mailbox: a pool worker stops
+%% on any message it does not expect.
+late_child_result_is_kept_test(_Config) ->
+    Ref = make_ref(),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Self = self(),
+    CPid = spawn_link(fun() ->
+        Self ! {self(), Ref, {ok, Resource, "q"}},
+        timer:sleep(infinity)
+    end),
+    wait_for_message_queue_len(1),
+    ?assertEqual(
+        {ok, Resource, "q"}, rqm:stop_child(CPid, Ref, {error, Resource, timeout})
+    ),
+    ?assertNot(is_process_alive(CPid)),
+    ?assertEqual({message_queue_len, 0}, erlang:process_info(self(), message_queue_len)).
+
+%% Marking the queue failed can itself fail. The worker still reports the
+%% original error once, and does not mark the queue a second time.
+failed_status_write_reports_once_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([true, meck:exec(fun(_, _) -> timer:sleep(infinity) end)])
+    ),
+    ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {error, not_found} end),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')).
+
+aborted_worker_reports_once_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> false end),
+    ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> interrupted end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{aborted, Resource, interrupted}], run_worker(Resource)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')).
+
+wait_for_message_queue_len(N) ->
+    case erlang:process_info(self(), message_queue_len) of
+        {message_queue_len, N} ->
+            ok;
+        _ ->
+            timer:sleep(10),
+            wait_for_message_queue_len(N)
+    end.
+
+mock_worker_db() ->
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> true end),
+    ok = meck:expect(rqm_db, store_original_queue_metadata, fun(_, _, _, _) -> {ok, stored} end),
+    ok = meck:expect(rqm_db, get_message_count, fun(_) -> {ok, 0} end),
+    ok = meck:expect(rqm_db, update_queue_status_started, fun(R, M, N) ->
+        {ok, #queue_migration_status{
+            key = {R, M}, queue_resource = R, migration_id = M, total_messages = N
+        }}
+    end),
+    ok = meck:expect(rqm_db, update_queue_status_failed, fun(_, _, _, _, _, _) -> {ok, failed} end),
+    ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {ok, pending} end),
+    ok = meck:new(rabbit_binding, [non_strict, no_link]),
+    ok = meck:expect(rabbit_binding, list_for_destination, fun(_) -> [] end).
+
+%% Runs one queue's migration as a worker pool task would, and returns every
+%% value the gatherer received, or fails if the gatherer never hears back.
+run_worker(Resource) ->
+    Q = amqqueue:new(Resource, none, true, false, none, [], <<"/">>, #{}),
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = {erlang:system_time(), node()}},
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(Gatherer),
+    _ = spawn(fun() -> catch rqm:do_migration(Q, Gatherer, Opts) end),
+    Self = self(),
+    Collector = spawn(fun() -> Self ! {gathered, collect_gathered(Gatherer, [])} end),
+    receive
+        {gathered, Values} -> Values
+    after 5000 ->
+        exit(Collector, kill),
+        ct:fail(gatherer_never_finished)
+    end.
+
+collect_gathered(Gatherer, Acc) ->
+    case rqm_gatherer:out(Gatherer) of
+        empty -> lists:reverse(Acc);
+        {value, V} -> collect_gathered(Gatherer, [V | Acc])
+    end.
