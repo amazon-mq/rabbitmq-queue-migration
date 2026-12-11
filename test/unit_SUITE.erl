@@ -207,6 +207,8 @@
     completed_queue_keeps_measured_count_test/1,
     completed_queue_keeps_rollback_metadata_test/1,
     completed_queue_without_record_test/1,
+    failed_queue_keeps_rollback_metadata_test/1,
+    failed_queue_without_record_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -435,7 +437,9 @@ groups() ->
         {queue_status_records, [], [
             completed_queue_keeps_measured_count_test,
             completed_queue_keeps_rollback_metadata_test,
-            completed_queue_without_record_test
+            completed_queue_without_record_test,
+            failed_queue_keeps_rollback_metadata_test,
+            failed_queue_without_record_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -2715,5 +2719,42 @@ completed_queue_without_record_test(_Config) ->
     {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
     ?assertMatch(
         {ok, #queue_migration_status{status = completed}},
+        rqm_db:get_queue_status(Resource, MigrationId)
+    ).
+
+failed_queue_keeps_rollback_metadata_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"failed-metadata">>),
+    MigrationId = {erlang:system_time(), node()},
+    {ok, Started} = rqm_db:update_queue_status_started(Resource, MigrationId, 10),
+    Args = [{<<"x-queue-type">>, longstr, <<"classic">>}],
+    {ok, _} = rqm_db:store_original_queue_metadata(Resource, MigrationId, Args, [binding]),
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource, MigrationId, undefined, 10, 4, {error, boom, []}
+    ),
+    {ok, Status} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertMatch(
+        #queue_migration_status{
+            status = failed,
+            total_messages = 10,
+            migrated_messages = 4,
+            original_queue_args = Args,
+            original_bindings = [binding]
+        },
+        Status
+    ),
+    %% A caller that does not know the start time keeps the recorded one.
+    ?assertEqual(
+        Started#queue_migration_status.started_at, Status#queue_migration_status.started_at
+    ),
+    ?assertNotEqual(undefined, Status#queue_migration_status.error).
+
+failed_queue_without_record_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"failed-no-record">>),
+    MigrationId = {erlang:system_time(), node()},
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource, MigrationId, undefined, 0, 0, {error, boom, []}
+    ),
+    ?assertMatch(
+        {ok, #queue_migration_status{status = failed, error = <<"error: boom">>}},
         rqm_db:get_queue_status(Resource, MigrationId)
     ).
