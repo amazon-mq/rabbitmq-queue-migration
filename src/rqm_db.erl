@@ -356,7 +356,8 @@ update_queue_status_completed(Resource, MigrationId) ->
                     queue_resource = Resource,
                     migration_id = MigrationId,
                     total_messages = 0,
-                    migrated_messages = 0
+                    migrated_messages = 0,
+                    status = completed
                 }
         end,
     QueueStatus = Status0#queue_migration_status{
