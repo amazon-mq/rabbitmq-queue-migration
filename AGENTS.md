@@ -372,7 +372,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### `rqm_db_queue.erl`
 - `get_all_by_vhost_and_type/2` - Query queues by vhost and type (supports Mnesia and Khepri)
-- `get_all_by_type_and_node/2` - Query queues by type and node (supports Mnesia and Khepri)
 
 ### `rqm_util.erl`
 - `has_ha_policy/1` - Check if queue has HA policy applied
@@ -394,6 +393,9 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_khepri_disabled/0` - Validate Khepri database is disabled
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
 - `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
+- `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
+- `exclude_skipped/2` - Remove the queues a run skips, given its `unsuitable_queue` records
+- `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
 - `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
 - `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
 - `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`

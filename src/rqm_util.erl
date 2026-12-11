@@ -11,7 +11,6 @@
 %% Public API
 -export([
     has_ha_policy/1,
-    is_migratable_queue/1,
     migration_eligibility/1,
     has_all_mirrors_synchronized/1,
     filter_by_queue_names/2,
@@ -43,12 +42,9 @@ has_ha_policy(Q) ->
 %% @doc Whether a migration moves this queue: a durable, non-exclusive
 %% classic queue with an HA policy. Exclusive queues can match an HA policy
 %% but are never mirrored, and quorum queues must be durable. Every
-%% pre-migration check and the migration worker use this.
--spec is_migratable_queue(amqqueue:amqqueue()) -> boolean().
-is_migratable_queue(Q) ->
-    migration_eligibility(Q) =:= ok.
-
-%% @doc As is_migratable_queue/1, with the reason a queue is not migrated.
+%% pre-migration check and the migration worker use this, through
+%% rqm_checks:select_migration_queues/3. Returns the reason a queue is not
+%% migrated.
 -spec migration_eligibility(amqqueue:amqqueue()) ->
     ok | {error, not_classic | transient | exclusive | no_ha_policy}.
 migration_eligibility(Q) ->

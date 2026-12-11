@@ -28,7 +28,8 @@
 -ifdef(TEST).
 -export([
     message_ttl_opts/1,
-    format_migration_error/2
+    format_migration_error/2,
+    start_with_lock/3
 ]).
 -endif.
 
@@ -405,6 +406,10 @@ start_with_lock(
         ]
     ),
     try
+        %% Written now, not after preparation: the migration record already
+        %% counts these queues as skipped.
+        ok = create_skipped_queue_records(MigrationId, UnsuitableQueues),
+
         {ok, PreparationState} = pre_migration_preparation(Nodes, VHost),
 
         {ok, MigrationDuration, CompletionStatus} = mcq_qq_migration(
@@ -767,7 +772,6 @@ mcq_qq_migration(
     #migration_opts{
         migration_id = MigrationId,
         vhost = VHost,
-        unsuitable_queues = UnsuitableQueues,
         batch_size = BatchSize
     } = Opts
 ) ->
@@ -778,8 +782,6 @@ mcq_qq_migration(
     Start = erlang:system_time(second),
 
     ok = store_snapshot_information(MigrationId, PreparationState),
-
-    ok = create_skipped_queue_records(MigrationId, UnsuitableQueues),
 
     ?LOG_DEBUG("rqm: starting rqm_gatherer for migration ~s", [format_migration_id(MigrationId)]),
     {ok, Gatherer} = rqm_gatherer:start_link(),
@@ -940,7 +942,8 @@ start_migration_on_node(
         vhost = VHost,
         migration_id = MigrationId,
         batch_order = BatchOrder,
-        queue_names = QueueNames
+        queue_names = QueueNames,
+        unsuitable_queues = UnsuitableQueues
     } = Opts
 ) ->
     ?LOG_DEBUG(
@@ -948,35 +951,22 @@ start_migration_on_node(
         [node(), format_migration_id(MigrationId), VHost, NodeBatchSize, BatchOrder]
     ),
 
-    % TODO all of this getting/filtering of queues needs to be in its own function
-    %
-    % Get all classic queues for this vhost on this node
+    % The same selection as the pre-migration checks, scoped to the queues
+    % led from this node. Skipped queues are the ones the checks recorded.
+    % Only durable queues can be migrated, so read the durable queues, as
+    % before: reading every queue would log a warning for each transient one.
     AllQueues = rabbit_db_queue:get_all_by_type_and_node(VHost, rabbit_classic_queue, node()),
-
-    % Filter eligible queues
-    EligibleQueues0 = [Q || Q <- AllQueues, is_queue_to_migrate(Q)],
-
-    % Filter by queue_names if specified
-    EligibleQueues1 = rqm_util:filter_by_queue_names(EligibleQueues0, QueueNames),
-
-    % Filter out queues that already have status records for this migration (e.g., skipped queues)
-    EligibleQueues2 = lists:filter(
-        fun(Q) ->
-            Resource = amqqueue:get_name(Q),
-            case rqm_db:get_queue_status(Resource, MigrationId) of
-                {ok, _Status} -> false;
-                {error, not_found} -> true
-            end
-        end,
-        EligibleQueues1
+    SelectedQueues = rqm_checks:select_migration_queues(
+        AllQueues, QueueNames, fun log_ineligible_queue/2
+    ),
+    UnskippedQueues = rqm_checks:exclude_skipped(SelectedQueues, UnsuitableQueues),
+    QueuesToMigrate = sort_and_limit_queues(
+        UnskippedQueues, rqm_checks:batch_limit(NodeBatchSize, QueueNames), BatchOrder
     ),
 
-    % Sort and limit queues based on batch settings (ignored if queue_names specified)
-    EligibleQueues3 = sort_and_limit_queues(EligibleQueues2, NodeBatchSize, BatchOrder, QueueNames),
-
-    QueueCount = length(EligibleQueues3),
-    SkippedByStatus = length(EligibleQueues0) - length(EligibleQueues1),
-    SkippedByBatch = length(EligibleQueues2) - QueueCount,
+    QueueCount = length(QueuesToMigrate),
+    SkippedByStatus = length(SelectedQueues) - length(UnskippedQueues),
+    SkippedByBatch = length(UnskippedQueues) - QueueCount,
 
     ?LOG_INFO(
         "rqm: node ~tp queue summary for migration ~s: ~w total classic, ~w eligible, ~w skipped (status), ~w excluded (batch), ~w to migrate",
@@ -984,7 +974,7 @@ start_migration_on_node(
             node(),
             format_migration_id(MigrationId),
             length(AllQueues),
-            length(EligibleQueues0),
+            length(SelectedQueues),
             SkippedByStatus,
             SkippedByBatch,
             QueueCount
@@ -996,7 +986,7 @@ start_migration_on_node(
         case QueueCount > 0 of
             true ->
                 % Update total queue count in the migration record and create queue status records
-                case rqm_db:update_migration_with_queues(MigrationId, EligibleQueues3, VHost) of
+                case rqm_db:update_migration_with_queues(MigrationId, QueuesToMigrate, VHost) of
                     {atomic, {ok, UpdatedQueueCount}} ->
                         ?LOG_DEBUG("rqm: updated migration record with ~w queues", [
                             UpdatedQueueCount
@@ -1007,7 +997,7 @@ start_migration_on_node(
                         ])
                 end,
                 % Process the eligible queues
-                process_queues_for_migration(EligibleQueues3, Gatherer, Opts),
+                process_queues_for_migration(QueuesToMigrate, Gatherer, Opts),
                 {ok, {node_queue_count, QueueCount}};
             false ->
                 {ok, {node_queue_count, 0}}
@@ -1847,22 +1837,8 @@ check_within_tolerance(
         [Direction, TolerancePercent, ExpectedTotal, ActualTotal, LostMessages]
     ),
     error({message_count_mismatch, ExpectedTotal, ActualTotal, LostMessages}).
-is_queue_to_migrate(Q) ->
-    is_queue_to_migrate(check_local_node, Q).
-
-is_queue_to_migrate(check_local_node, Q) when ?amqqueue_pid_runs_on_local_node(Q) ->
-    %% The same rule as rqm_checks:migration_queues/2, so the pre-migration
-    %% checks cover exactly the queues the workers move.
-    case rqm_util:migration_eligibility(Q) of
-        ok ->
-            true;
-        {error, Reason} ->
-            ?LOG_WARNING(skipped_queue_format(Reason), [qstr(Q)]),
-            false
-    end;
-is_queue_to_migrate(check_local_node, Q) ->
-    ?LOG_WARNING("rqm: skipping ~tp, not local to node ~tp", [qstr(Q), node()]),
-    false.
+log_ineligible_queue(Q, Reason) ->
+    ?LOG_WARNING(skipped_queue_format(Reason), [qstr(Q)]).
 
 skipped_queue_format(not_classic) -> "rqm: skipping ~tp, not a classic queue";
 skipped_queue_format(transient) -> "rqm: skipping ~tp, not durable";
@@ -1978,11 +1954,9 @@ compute_node_allocations(Nodes, BatchSize) when is_integer(BatchSize), BatchSize
     Allocations.
 
 %% Helper function to sort queues by size and limit to batch count
-sort_and_limit_queues(Queues, _Limit, _BatchOrder, QueueNames) when is_list(QueueNames) ->
+sort_and_limit_queues(Queues, all, _BatchOrder) ->
     Queues;
-sort_and_limit_queues(Queues, all, _BatchOrder, _QueueNames) ->
-    Queues;
-sort_and_limit_queues(Queues, Limit, BatchOrder, _QueueNames) when is_integer(Limit) ->
+sort_and_limit_queues(Queues, Limit, BatchOrder) when is_integer(Limit) ->
     SortedQueues = sort_queues_by_size(Queues, BatchOrder),
     lists:sublist(SortedQueues, Limit).
 

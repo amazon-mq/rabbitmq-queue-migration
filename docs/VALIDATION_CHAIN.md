@@ -30,11 +30,16 @@ The validation chain is implemented as a series of recursive function calls. Eac
 Steps 4-7 and 14 check only the queues the migration would move:
 durable, non-exclusive classic queues with an HA policy, limited to
 `queue_names` when given. `rqm_checks:migration_queues/2` returns this
-set, and the migration workers use the same rule
-(`rqm_util:migration_eligibility/1`, which also gives the reason a queue
-is left out).
+set. Each migration worker selects with the same function,
+`rqm_checks:select_migration_queues/3`, over the queues led from its
+node, and logs the reason for each queue it leaves out.
 Other queues in the vhost never block a migration and never get
 `skipped` records.
+
+The checks and the workers also share how a run narrows that set:
+`rqm_checks:exclude_skipped/2` removes skipped queues, and
+`rqm_checks:batch_limit/2` applies `batch_size` unless `queue_names` is
+given.
 
 ### Terminal Behavior (Step 14)
 
