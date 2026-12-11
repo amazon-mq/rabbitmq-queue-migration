@@ -17,6 +17,7 @@ A RabbitMQ plugin for migrating mirrored classic queues to quorum queues in Rabb
 - `rabbitmq_management` plugin enabled
 - `rabbitmq_shovel` plugin enabled
 - **Mnesia metadata store** (Khepri must NOT be enabled)
+- The same `rabbitmq_queue_migration` version on every node. Running a migration while nodes run different plugin versions, such as partway through a rolling upgrade, is not supported, and the pre-migration checks do not detect it.
 
 **Note:** The setting `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration = true` must be enabled in `rabbitmq.conf` **before** starting migration; this is validated during pre-migration checks. See [Client Redeclaration](docs/MIGRATION_GUIDE.md#client-redeclaration-after-migration) for why.
 

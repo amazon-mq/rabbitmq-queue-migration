@@ -92,6 +92,7 @@ The `queue_migration` and `queue_migration_status` records are persisted as Mnes
 4. **Khepri Disabled**: Classic Mnesia required (Khepri not compatible)
 5. **AWS Configuration**: For EBS snapshots, AWS credentials and region must be configured
 6. **EBS Volume**: RabbitMQ data directory must be on EBS volume (configurable device path)
+7. **Same Plugin Version**: Every node must run the same `rabbitmq_queue_migration` version. Migrations in mixed-version clusters (for example, partway through a rolling upgrade) are a non-goal: the validation chain does not detect them, and code changes need not keep cross-node calls compatible with other plugin versions. Upgrading over existing Mnesia tables still matters; see the record notes above.
 
 **Note:** The plugin suspends non-HTTP listeners and closes client connections during migration. Active connections are not a prerequisite - they are handled automatically.
 
@@ -413,12 +414,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_all_vhosts/0` - Check compatibility across all vhosts
 - `check_vhost/1,2,3` - Per-queue results for the queues a migration of the vhost would move (`queue_names` honoured), with the suitability check's reasons
 - `check_migration_readiness/1,2,3` - Complete migration readiness assessment; `/3` takes `rqm_checks:cluster_check_results/0`, so checking every vhost runs the cluster-wide checks once
-
-### `rqm_compat_checker_mgmt.erl`
-- `to_json/2` - Format compatibility check results for API
-- `format_migration_readiness_response/1` - Format readiness check response
-- `format_system_checks_for_ui/1` - Format system checks for web UI
-- `format_queue_checks_for_ui/1` - Format queue checks for web UI
 
 ## Configuration Parameters
 

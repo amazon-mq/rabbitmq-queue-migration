@@ -147,8 +147,6 @@ Unsynchronized queues will be skipped and can be migrated later after synchroniz
 
 **Error term:** `{unsuitable_queues, Details}` (returned from the validation chain in `rqm:start/1` and `rqm:validate_migration/1`)
 
-**Variant from the `/check/:vhost` HTTP endpoint:** `{unsuitable_overflow_behavior, Details}` is returned when the only blocker is overflow behavior (`rqm_mgmt.erl` returns this distinct shape with a `queue_name` and `overflow_behavior` field).
-
 **Cause:** One or more queues the migration would move have characteristics that prevent migration. The `Details` map contains a `problematic_queues` list, where each entry has a `reason` field. Common reasons:
 
 - `unsuitable_overflow` - A queue uses `x-overflow=reject-publish-dlx`, which is not supported in quorum queues. Quorum queues support `drop-head` and `reject-publish` only.
