@@ -21,6 +21,7 @@
     check_plugin_ready_on_all_nodes/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
+    format_too_many_queues_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
     migration_queues/2,
@@ -32,7 +33,8 @@
 -export([
     check_balance/3,
     determine_insufficient_space_reason/4,
-    format_queue_suitability_error/1
+    format_queue_suitability_error/1,
+    check_queue_count_result/4
 ]).
 -endif.
 
@@ -656,14 +658,17 @@ determine_insufficient_space_reason(
 %% {error, Details} if one or more queues are not suitable.
 -spec check_eligible_queue_count(#migration_opts{}) ->
     {ok, #migration_opts{}}
-    | {error, {no_eligible_queues | no_matching_queues | unsuitable_named_queues, map()}}.
+    | {error, {
+        no_eligible_queues | no_matching_queues | unsuitable_named_queues | too_many_queues, map()
+    }}.
 check_eligible_queue_count(
     #migration_opts{
         vhost = VHost,
         mode = Mode,
         unsuitable_queues = UnsuitableQueues,
         skip_unsuitable_queues = Skipped,
-        queue_names = QueueNames
+        queue_names = QueueNames,
+        batch_size = BatchSize
     } = Opts
 ) ->
     AllQueues = migration_queues(VHost, undefined),
@@ -692,7 +697,10 @@ check_eligible_queue_count(
     ),
     case Eligible of
         [_ | _] ->
-            {ok, Opts};
+            case check_queue_count(length(Eligible), BatchSize, QueueNames) of
+                ok -> {ok, Opts};
+                {error, _} = Error -> Error
+            end;
         [] when QueueNames =/= undefined, Unsuitable =:= [] ->
             {error,
                 {no_matching_queues, #{
@@ -713,6 +721,30 @@ check_eligible_queue_count(
                     unsuitable => length(Unsuitable),
                     skipped => Skipped
                 }}}
+    end.
+
+%% @doc Check that the number of queues this run will migrate is within
+%% max_queues_for_migration. EligibleCount excludes skipped queues. A run
+%% migrates at most batch_size queues, unless queue_names is given, which
+%% overrides batch_size. This is an upper bound: each node migrates at most
+%% its share of batch_size, so a run whose queue leaders are uneven can move
+%% fewer queues than counted here, and the check errs towards rejecting it.
+%% The limit applies to the run, so skipping queues cannot get past it;
+%% batch_size or queue_names can.
+-spec check_queue_count(non_neg_integer(), all | pos_integer(), undefined | [binary()]) ->
+    ok | {error, {too_many_queues, map()}}.
+check_queue_count(EligibleCount, BatchSize, QueueNames) ->
+    QueueCount =
+        case {BatchSize, QueueNames} of
+            {N, undefined} when is_integer(N) -> min(EligibleCount, N);
+            _ -> EligibleCount
+        end,
+    MaxQueues = rqm_config:max_queues_for_migration(),
+    case QueueCount > MaxQueues of
+        true ->
+            {error, {too_many_queues, #{queue_count => QueueCount, max_queues => MaxQueues}}};
+        false ->
+            ok
     end.
 
 %% @doc Warn about specified queue names that match no queue in the cluster-wide
@@ -780,30 +812,9 @@ collect_all_suitability_issues(Queues, Opts) ->
             false -> collect_message_ttl_issues(Queues)
         end,
 
-    MirroredQueueCount = length(Queues),
-
-    % Check if there are too many mirrored queues
-    TooManyQueuesIssues =
-        case MirroredQueueCount > rqm_config:max_queues_for_migration() of
-            true ->
-                % Mark all mirrored queues as having too_many_queues issue
-                [
-                    #unsuitable_queue{
-                        resource = amqqueue:get_name(Q),
-                        reason = too_many_queues,
-                        details = #{
-                            queue_count => MirroredQueueCount,
-                            max_queues => rqm_config:max_queues_for_migration()
-                        }
-                    }
-                 || Q <- Queues
-                ];
-            false ->
-                []
-        end,
-
-    % Combine all issues
-    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ TooManyQueuesIssues.
+    % Combine all issues. The queue count limit applies to the run, not to
+    % each queue: see check_queue_count/3.
+    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues.
 
 %% @doc Collect reject-publish-dlx issues from queues
 -spec collect_reject_publish_dlx_issues([amqqueue:amqqueue()]) -> list().
@@ -907,9 +918,14 @@ check_system_migration_readiness(VHost, Opts) ->
     % Run all checks independently and collect results
     RelaxedChecksResult = check_relaxed_checks_result(),
     LeaderBalanceResult = check_leader_balance_result(VHost, QueueNames),
-    QueueSynchronizationResult = check_queue_synchronization_result(VHost, QueueNames),
-    QueueSuitabilityResult = check_queue_suitability_result(VHost, Opts),
+    %% Computed once: the queue count check needs both to leave out skipped
+    %% queues, and the synchronization check logs every unsynchronized queue.
+    Synchronization = check_queue_synchronization(VHost, QueueNames),
+    Suitability = check_queue_suitability(VHost, Opts),
+    QueueSynchronizationResult = check_queue_synchronization_result(Synchronization),
+    QueueSuitabilityResult = check_queue_suitability_result(Suitability),
     DiskSpaceResult = check_disk_space_result(VHost, QueueNames),
+    QueueCountResult = check_queue_count_result(VHost, Opts, Synchronization, Suitability),
     ActiveAlarmsResult = check_active_alarms_result(),
     MemoryUsageResult = check_memory_usage_result(),
     SnapshotResult = check_snapshot_not_in_progress_result(),
@@ -920,6 +936,7 @@ check_system_migration_readiness(VHost, Opts) ->
         QueueSynchronizationResult,
         QueueSuitabilityResult,
         DiskSpaceResult,
+        QueueCountResult,
         ActiveAlarmsResult,
         MemoryUsageResult,
         SnapshotResult
@@ -959,8 +976,8 @@ check_leader_balance_result(VHost, QueueNames) ->
             }
     end.
 
-check_queue_synchronization_result(VHost, QueueNames) ->
-    case check_queue_synchronization(VHost, QueueNames) of
+check_queue_synchronization_result(Synchronization) ->
+    case Synchronization of
         ok ->
             #{
                 check_type => queue_synchronization,
@@ -984,8 +1001,8 @@ check_queue_synchronization_result(VHost, QueueNames) ->
             }
     end.
 
-check_queue_suitability_result(VHost, Opts) ->
-    case check_queue_suitability(VHost, Opts) of
+check_queue_suitability_result(Suitability) ->
+    case Suitability of
         ok ->
             #{
                 check_type => queue_suitability,
@@ -999,6 +1016,57 @@ check_queue_suitability_result(VHost, Opts) ->
                 message => format_queue_suitability_error(ErrorDetails)
             }
     end.
+
+%% The same count as check_eligible_queue_count/1: with skip_unsuitable_queues,
+%% unsuitable and unsynchronized queues are skipped, so they do not count.
+check_queue_count_result(VHost, Opts, Synchronization, Suitability) ->
+    QueueNames = maps:get(queue_names, Opts, undefined),
+    Queues = migration_queues(VHost, QueueNames),
+    Skipped =
+        case maps:get(skip_unsuitable_queues, Opts, false) of
+            true -> skipped_queue_resources(Synchronization, Suitability);
+            false -> sets:new([{version, 2}])
+        end,
+    EligibleCount = length([Q || Q <- Queues, not sets:is_element(amqqueue:get_name(Q), Skipped)]),
+    case check_queue_count(EligibleCount, maps:get(batch_size, Opts, all), QueueNames) of
+        ok ->
+            #{
+                check_type => queue_count,
+                status => passed,
+                message => <<"Queue count is within the limit for one migration">>
+            };
+        {error, {too_many_queues, Details}} ->
+            #{
+                check_type => queue_count,
+                status => failed,
+                message => format_too_many_queues_error(Details)
+            }
+    end.
+
+skipped_queue_resources(Synchronization, Suitability) ->
+    Unsuitable =
+        case Suitability of
+            ok -> [];
+            {error, {unsuitable_queues, #{problematic_queues := P}}} -> P
+        end,
+    Unsynchronized =
+        case Synchronization of
+            ok -> [];
+            {error, {unsynchronized_queues, U}} -> U
+        end,
+    sets:from_list(
+        [R#unsuitable_queue.resource || R <- Unsuitable ++ Unsynchronized], [{version, 2}]
+    ).
+
+%% @doc A readable reason for a too_many_queues error.
+-spec format_too_many_queues_error(map()) -> binary().
+format_too_many_queues_error(#{queue_count := QueueCount, max_queues := MaxQueues}) ->
+    rqm_util:unicode_format(
+        "This migration would move ~p queues, more than the limit of ~p "
+        "(max_queues_for_migration). Use batch_size or queue_names to migrate "
+        "fewer queues per run.",
+        [QueueCount, MaxQueues]
+    ).
 
 check_disk_space_result(VHost, QueueNames) ->
     case check_disk_space(VHost, QueueNames, []) of
