@@ -143,6 +143,13 @@
     eligible_count_named_queues_all_unsuitable_test/1,
     eligible_count_named_queues_not_found_test/1,
     eligible_count_named_queues_unsuitable_or_not_found_test/1,
+    select_migration_queues_reports_ineligible_test/1,
+    exclude_skipped_test/1,
+    batch_limit_test/1,
+    node_selects_local_unskipped_queues_test/1,
+    node_queue_names_override_batch_size_test/1,
+    node_applies_batch_size_test/1,
+    skipped_records_written_before_preparation_test/1,
     migration_queues_excludes_unmigratable_queues_test/1,
     migration_queues_filters_by_queue_names_test/1,
     migration_eligibility_reasons_test/1,
@@ -187,7 +194,8 @@ all() ->
         {group, eligible_queue_count},
         {group, migration_queue_scope},
         {group, queue_count_limit},
-        {group, skipped_status_json}
+        {group, skipped_status_json},
+        {group, queue_selection}
     ].
 
 groups() ->
@@ -326,6 +334,16 @@ groups() ->
             suitability_does_not_report_too_many_queues_test,
             queue_count_result_reports_run_over_limit_test,
             queue_count_result_excludes_skipped_queues_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {queue_selection, [], [
+            select_migration_queues_reports_ineligible_test,
+            exclude_skipped_test,
+            batch_limit_test,
+            node_selects_local_unskipped_queues_test,
+            node_queue_names_override_batch_size_test,
+            node_applies_batch_size_test,
+            skipped_records_written_before_preparation_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -1909,3 +1927,123 @@ skipped_status(Error) ->
         status = skipped,
         error = Error
     }.
+
+%% Queue selection tests: the checks and the workers pick a run's queues
+%% with the same functions.
+
+select_migration_queues_reports_ineligible_test(_Config) ->
+    Self = self(),
+    Queues = [
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"m.b">>, #{}),
+        scope_queue(<<"p.plain">>, #{mirrored => false}),
+        scope_queue(<<"m.transient">>, #{durable => false})
+    ],
+    Selected = rqm_checks:select_migration_queues(
+        Queues, [<<"m.b">>, <<"p.plain">>], fun(Q, Reason) ->
+            Self ! {ineligible, (amqqueue:get_name(Q))#resource.name, Reason}
+        end
+    ),
+    ?assertEqual([<<"m.b">>], queue_names(Selected)),
+    ?assertEqual(
+        [{ineligible, <<"p.plain">>, no_ha_policy}, {ineligible, <<"m.transient">>, transient}],
+        flush_ineligible()
+    ).
+
+exclude_skipped_test(_Config) ->
+    Queues = [scope_queue(N, #{}) || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]],
+    #migration_opts{unsuitable_queues = Unsuitable} = eligible_count_opts(undefined, [<<"m.b">>]),
+    ?assertEqual(
+        [<<"m.a">>, <<"m.c">>], queue_names(rqm_checks:exclude_skipped(Queues, Unsuitable))
+    ),
+    ?assertEqual(Queues, rqm_checks:exclude_skipped(Queues, [])).
+
+batch_limit_test(_Config) ->
+    ?assertEqual(5, rqm_checks:batch_limit(5, undefined)),
+    ?assertEqual(all, rqm_checks:batch_limit(5, [<<"q">>])),
+    ?assertEqual(all, rqm_checks:batch_limit(all, undefined)),
+    ?assertEqual(all, rqm_checks:batch_limit(all, [<<"q">>])).
+
+%% A worker migrates the eligible queues led from its node, less those the
+%% checks skipped. It reads the same queue source as the checks, and takes
+%% the skipped queues from the options rather than from status records.
+node_selects_local_unskipped_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.local">>, #{leader => node()}),
+        scope_queue(<<"m.skipped">>, #{leader => node()}),
+        scope_queue(<<"p.local">>, #{leader => node(), mirrored => false}),
+        scope_queue(<<"m.remote">>, #{leader => 'other@host'})
+    ]),
+    #migration_opts{unsuitable_queues = Unsuitable} =
+        eligible_count_opts(undefined, [<<"m.skipped">>]),
+    Opts = node_opts(#migration_opts{vhost = <<"/">>, unsuitable_queues = Unsuitable}),
+    ?assertEqual({ok, [<<"m.local">>]}, run_node_selection(all, Opts)).
+
+node_queue_names_override_batch_size_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(N, #{leader => node()})
+     || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]
+    ]),
+    Opts = node_opts(#migration_opts{vhost = <<"/">>, queue_names = [<<"m.a">>, <<"m.c">>]}),
+    ?assertEqual({ok, [<<"m.a">>, <<"m.c">>]}, run_node_selection(1, Opts)).
+
+node_applies_batch_size_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(N, #{leader => node()})
+     || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]
+    ]),
+    ok = meck:new(rabbit_amqqueue, [non_strict, no_link]),
+    ok = meck:expect(rabbit_amqqueue, info, fun(Q, [message_bytes]) ->
+        case (amqqueue:get_name(Q))#resource.name of
+            <<"m.b">> -> [{message_bytes, 1}];
+            _ -> [{message_bytes, 100}]
+        end
+    end),
+    Opts = node_opts(#migration_opts{vhost = <<"/">>}),
+    ?assertEqual({ok, [<<"m.b">>]}, run_node_selection(1, Opts)).
+
+%% The migration record counts the skipped queues when it is created, so
+%% their status records must exist from then on, even if preparation fails.
+skipped_records_written_before_preparation_test(_Config) ->
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) -> {ok, created} end),
+    ok = meck:expect(rqm_db, create_skipped_queue_status, fun(_, _, _) -> {ok, skipped} end),
+    ok = meck:expect(rqm_db, get_migration, fun(_) -> {error, not_found} end),
+    ok = meck:expect(rqm_db, update_migration_failed, fun(_, _) -> {ok, failed} end),
+    %% Preparation starts by starting a gatherer; make that fail.
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, start_link, fun() -> {error, preparation_test} end),
+    Opts0 = eligible_count_opts(undefined, [<<"m.a">>, <<"m.b">>]),
+    Opts = node_opts(Opts0#migration_opts{skip_unsuitable_queues = true}),
+    ?assertMatch({error, _}, rqm:start_with_lock({?MODULE, self()}, [], Opts)),
+    ?assertEqual(2, meck:num_calls(rqm_db, create_skipped_queue_status, '_')),
+    ?assertMatch([{_, {rqm_db, create_migration, _}, _} | _], meck:history(rqm_db)).
+
+node_opts(Opts) ->
+    Opts#migration_opts{mode = migration, migration_id = {erlang:system_time(), node()}}.
+
+%% Runs one node's queue selection and returns the names of the queues it
+%% would migrate. Workers are not started.
+run_node_selection(NodeBatchSize, Opts) ->
+    ok = meck:new(rqm_db, [no_link]),
+    Self = self(),
+    ok = meck:expect(rqm_db, update_migration_with_queues, fun(_, Queues, _) ->
+        Self ! {selected, queue_names(Queues)},
+        {atomic, {ok, length(Queues)}}
+    end),
+    ok = meck:new(worker_pool, [non_strict, no_link]),
+    ok = meck:expect(worker_pool, submit_async, fun(_, _) -> ok end),
+    {ok, QueueCountGatherer} = rqm_gatherer:start_link(),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(QueueCountGatherer),
+    ok = rqm:start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts),
+    receive
+        {selected, Names} -> {ok, Names}
+    after 0 -> {ok, []}
+    end.
+
+flush_ineligible() ->
+    receive
+        {ineligible, _, _} = M -> [M | flush_ineligible()]
+    after 0 -> []
+    end.
