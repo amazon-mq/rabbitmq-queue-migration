@@ -390,7 +390,9 @@ update_queue_status_failed(
                 rqm_util:unicode_format("Migration failed: ~p", [Other])
         end,
     %% Update the existing record, so the queue keeps its original arguments
-    %% and bindings, and its start time when the caller does not know it.
+    %% and bindings, its message counts, including the migrated count that
+    %% verification measured, and its start time when the caller does not know
+    %% it. The caller's counts are used only when there is no record.
     Key = {Resource, MigrationId},
     Status0 =
         case mnesia:dirty_read(queue_migration_status, Key) of
@@ -401,6 +403,8 @@ update_queue_status_failed(
                     key = Key,
                     queue_resource = Resource,
                     migration_id = MigrationId,
+                    total_messages = TotalMessages,
+                    migrated_messages = MigratedMessages,
                     status = failed
                 }
         end,
@@ -411,8 +415,6 @@ update_queue_status_failed(
                 _ -> StartedAt
             end,
         completed_at = os:timestamp(),
-        total_messages = TotalMessages,
-        migrated_messages = MigratedMessages,
         status = failed,
         error = ErrorMsg
     },
