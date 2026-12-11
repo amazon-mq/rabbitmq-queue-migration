@@ -1936,7 +1936,7 @@ snapshot_error_hint(_) ->
 %% run's queues it leads, and the spare goes to nodes that lead more. Splitting
 %% without that cap could give every share to nodes that lead none of the
 %% queues. Each node then picks its share in batch_order among the queues it
-%% leads, which keeps leaders balanced from one batch to the next.
+%% leads.
 compute_node_allocations(
     Nodes,
     #migration_opts{
