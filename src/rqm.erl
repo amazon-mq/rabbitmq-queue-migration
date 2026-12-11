@@ -772,8 +772,7 @@ mcq_qq_migration(
     Nodes,
     #migration_opts{
         migration_id = MigrationId,
-        vhost = VHost,
-        batch_size = BatchSize
+        vhost = VHost
     } = Opts
 ) ->
     ?LOG_INFO(
@@ -793,7 +792,7 @@ mcq_qq_migration(
         [length(Nodes), format_migration_id(MigrationId)]
     ),
 
-    NodeAllocations = compute_node_allocations(Nodes, BatchSize),
+    NodeAllocations = compute_node_allocations(Nodes, Opts),
     {ok, PidsAndRefs} = start_migration_on_each_node(
         NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
     ),
@@ -1932,27 +1931,49 @@ snapshot_error_hint("UnauthorizedOperation") ->
 snapshot_error_hint(_) ->
     "".
 
-%% Helper function to compute per-node batch allocations
-%% Returns list of {Node, AllocationCount} tuples
-compute_node_allocations(Nodes, all) ->
-    [{Node, all} || Node <- Nodes];
-compute_node_allocations(Nodes, BatchSize) when is_integer(BatchSize), BatchSize > 0 ->
-    NodeCount = length(Nodes),
-    Base = BatchSize div NodeCount,
-    Remainder = BatchSize rem NodeCount,
-    {Allocations, _} = lists:mapfoldl(
-        fun(Node, Rem) ->
-            Extra =
-                case Rem > 0 of
-                    true -> 1;
-                    false -> 0
-                end,
-            {{Node, Base + Extra}, Rem - Extra}
-        end,
-        Remainder,
-        Nodes
-    ),
-    Allocations.
+%% Each node's share of the run. With a batch size, the batch is split evenly
+%% across the nodes, as before, but no node gets more than the number of the
+%% run's queues it leads, and the spare goes to nodes that lead more. Splitting
+%% without that cap could give every share to nodes that lead none of the
+%% queues. Each node then picks its share in batch_order among the queues it
+%% leads, which keeps leaders balanced from one batch to the next.
+compute_node_allocations(
+    Nodes,
+    #migration_opts{
+        vhost = VHost,
+        batch_size = BatchSize,
+        queue_names = QueueNames,
+        unsuitable_queues = UnsuitableQueues
+    }
+) ->
+    case rqm_checks:batch_limit(BatchSize, QueueNames) of
+        all ->
+            [{Node, all} || Node <- Nodes];
+        Limit ->
+            Queues = rqm_checks:exclude_skipped(
+                rqm_checks:migration_queues(VHost, QueueNames), UnsuitableQueues
+            ),
+            Led = lists:foldl(
+                fun(Q, Acc) -> maps:update_with(amqqueue:qnode(Q), fun(C) -> C + 1 end, 1, Acc) end,
+                #{},
+                Queues
+            ),
+            spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0))
+    end.
+
+%% Hand out the batch one queue per node per round, in node order, skipping
+%% nodes that have no more queues to give.
+spread_batch(Nodes, Led, Left, Shares) ->
+    case [N || N <- Nodes, maps:get(N, Shares) < maps:get(N, Led, 0)] of
+        Open when Left > 0, Open =/= [] ->
+            Given = lists:sublist(Open, Left),
+            Shares1 = lists:foldl(
+                fun(N, Acc) -> maps:update_with(N, fun(C) -> C + 1 end, Acc) end, Shares, Given
+            ),
+            spread_batch(Nodes, Led, Left - length(Given), Shares1);
+        _ ->
+            [{N, maps:get(N, Shares)} || N <- Nodes]
+    end.
 
 %% Helper function to sort queues by size and limit to batch count
 sort_and_limit_queues(Queues, all, _BatchOrder) ->
