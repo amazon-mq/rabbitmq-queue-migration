@@ -25,6 +25,17 @@ The validation chain is implemented as a series of recursive function calls. Eac
 13. `cluster_partitions` - Check no cluster partitions
 14. `eligible_queue_count` - Check at least one queue eligible for migration
 
+### Queue Scope
+
+Steps 4-7 and 14 check only the queues the migration would move:
+durable, non-exclusive classic queues with an HA policy, limited to
+`queue_names` when given. `rqm_checks:migration_queues/2` returns this
+set, and the migration workers use the same rule
+(`rqm_util:migration_eligibility/1`, which also gives the reason a queue
+is left out).
+Other queues in the vhost never block a migration and never get
+`skipped` records.
+
 ### Terminal Behavior (Step 14)
 
 The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the end of the chain. It has different behavior based on mode:
@@ -148,13 +159,18 @@ validation_checks() ->
         {khepri_disabled, fun rqm_checks:check_khepri_disabled/0},
         {relaxed_checks, fun rqm_checks:check_relaxed_checks_setting/0},
         {leader_balance, fun(Opts) ->
-            rqm_checks:check_leader_balance(Opts#migration_opts.vhost) end},
+            rqm_checks:check_leader_balance(Opts#migration_opts.vhost,
+                                            Opts#migration_opts.queue_names) end},
         {queue_sync, fun(Opts) ->
-            rqm_checks:check_queue_synchronization(Opts#migration_opts.vhost) end},
+            rqm_checks:check_queue_synchronization(Opts#migration_opts.vhost,
+                                                   Opts#migration_opts.queue_names) end},
         {queue_suitability, fun(Opts) ->
-            rqm_checks:check_queue_suitability(Opts#migration_opts.vhost) end},
+            rqm_checks:check_queue_suitability(
+                Opts#migration_opts.vhost,
+                #{queue_names => Opts#migration_opts.queue_names}) end},
         {disk_space, fun(Opts) ->
             rqm_checks:check_disk_space(Opts#migration_opts.vhost,
+                                        Opts#migration_opts.queue_names,
                                         Opts#migration_opts.unsuitable_queues) end},
         {active_alarms, fun rqm_checks:check_active_alarms/0},
         {memory_usage, fun rqm_checks:check_memory_usage/0},

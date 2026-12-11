@@ -90,6 +90,7 @@ A queue is eligible for migration only if it meets all of these criteria:
 | Queue type | Must be a classic queue (`rabbit_classic_queue`). Existing quorum queues are filtered out automatically, which keeps migration idempotent. |
 | HA policy | Must have a high-availability policy applied so the queue is mirrored across cluster nodes. Non-mirrored classic queues are not eligible. |
 | Not exclusive | Must not be exclusive, because exclusive queues are tied to the lifetime of a specific connection. |
+| Durable | Must be durable, because quorum queues are always durable. Transient queues are not eligible. |
 
 ### Checking Eligibility
 

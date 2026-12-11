@@ -310,7 +310,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             Message =
                 case TotalQueues of
                     0 ->
-                        <<"No mirrored classic queues found in this vhost. Only classic queues with an HA policy can be migrated.">>;
+                        <<"No mirrored classic queues found in this vhost. Only durable, non-exclusive classic queues with an HA policy can be migrated.">>;
                     _ ->
                         <<"All mirrored classic queues in this vhost are unsuitable for migration.">>
                 end,

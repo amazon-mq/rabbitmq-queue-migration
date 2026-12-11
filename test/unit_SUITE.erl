@@ -145,6 +145,7 @@
     eligible_count_named_queues_unsuitable_or_not_found_test/1,
     migration_queues_excludes_unmigratable_queues_test/1,
     migration_queues_filters_by_queue_names_test/1,
+    migration_eligibility_reasons_test/1,
     suitability_ignores_non_mirrored_queue_test/1,
     suitability_ignores_queue_outside_queue_names_test/1,
     suitability_ignores_exclusive_queue_test/1,
@@ -297,6 +298,7 @@ groups() ->
         {migration_queue_scope, [], [
             migration_queues_excludes_unmigratable_queues_test,
             migration_queues_filters_by_queue_names_test,
+            migration_eligibility_reasons_test,
             suitability_ignores_non_mirrored_queue_test,
             suitability_ignores_queue_outside_queue_names_test,
             suitability_ignores_exclusive_queue_test,
@@ -1525,8 +1527,8 @@ mock_classic_queues(Queues) ->
         rqm_db_queue, get_all_by_vhost_and_type, fun(<<"/">>, rabbit_classic_queue) -> Queues end
     ).
 
-%% A classic queue in vhost "/". Options: `mirrored` (default true) applies
-%% an ha-mode policy, `exclusive` gives it an owner, `args` sets arguments,
+%% A classic queue in vhost "/". Options: `durable` (default true),
+%% `mirrored` (default true) applies an ha-mode policy, `exclusive` gives it an owner, `args` sets arguments,
 %% `unsynchronized` gives it a mirror that is not synchronized, and `leader`
 %% puts its leader on the given node.
 scope_queue(Name, Opts) ->
@@ -1543,7 +1545,7 @@ scope_queue(Name, Opts) ->
     Q0 = amqqueue:new(
         rabbit_misc:r(<<"/">>, queue, Name),
         Pid,
-        true,
+        maps:get(durable, Opts, true),
         false,
         Owner,
         maps:get(args, Opts, []),
@@ -1651,6 +1653,7 @@ migration_queues_excludes_unmigratable_queues_test(_Config) ->
     mock_classic_queues([
         scope_queue(<<"m.ok">>, #{}),
         scope_queue(<<"p.plain">>, #{mirrored => false}),
+        scope_queue(<<"m.transient">>, #{durable => false}),
         scope_queue(<<"m.excl">>, #{exclusive => true})
     ]),
     ?assertEqual([<<"m.ok">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))).
@@ -1660,6 +1663,37 @@ migration_queues_filters_by_queue_names_test(_Config) ->
     ?assertEqual(
         [<<"m.a">>, <<"m.c">>],
         queue_names(rqm_checks:migration_queues(<<"/">>, [<<"m.c">>, <<"m.a">>]))
+    ).
+
+migration_eligibility_reasons_test(_Config) ->
+    ?assertEqual(ok, rqm_util:migration_eligibility(scope_queue(<<"m.ok">>, #{}))),
+    ?assertEqual(
+        {error, not_classic},
+        rqm_util:migration_eligibility(
+            amqqueue:new(
+                rabbit_misc:r(<<"/">>, queue, <<"qq">>),
+                none,
+                true,
+                false,
+                none,
+                [],
+                <<"/">>,
+                #{},
+                rabbit_quorum_queue
+            )
+        )
+    ),
+    ?assertEqual(
+        {error, transient},
+        rqm_util:migration_eligibility(scope_queue(<<"m.transient">>, #{durable => false}))
+    ),
+    ?assertEqual(
+        {error, exclusive},
+        rqm_util:migration_eligibility(scope_queue(<<"m.excl">>, #{exclusive => true}))
+    ),
+    ?assertEqual(
+        {error, no_ha_policy},
+        rqm_util:migration_eligibility(scope_queue(<<"p.plain">>, #{mirrored => false}))
     ).
 
 suitability_ignores_non_mirrored_queue_test(_Config) ->

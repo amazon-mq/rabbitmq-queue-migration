@@ -9,12 +9,12 @@
     check_shovel_plugin/0,
     check_khepri_disabled/0,
     check_relaxed_checks_setting/0,
-    check_leader_balance/1,
     check_leader_balance/2,
-    check_queue_synchronization/1,
+    check_leader_balance/3,
+    check_queue_synchronization/2,
     check_queue_suitability/2,
     check_eligible_queue_count/1,
-    check_disk_space/2,
+    check_disk_space/3,
     check_system_migration_readiness/2,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
@@ -23,7 +23,7 @@
     format_snapshot_not_permitted_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
-    get_mirrored_classic_queues/1,
+    migration_queues/2,
     unsuitable_queue_count/1
 ]).
 
@@ -74,20 +74,20 @@ check_relaxed_checks_setting() ->
         false -> {error, disabled}
     end.
 
-%% @doc Check if mirrored classic queue leaders are relatively well balanced
-%% across cluster nodes for the default virtual host.
+%% @doc Check if the leaders of the queues this migration would move are
+%% relatively well balanced across cluster nodes.
 %% Returns {ok, balanced} if leaders are well distributed,
 %% {error, {imbalanced, Details}} if not balanced enough for migration.
--spec check_leader_balance(rabbit_types:vhost()) ->
+-spec check_leader_balance(rabbit_types:vhost(), undefined | [binary()]) ->
     {ok, balanced} | {error, {imbalanced, map()}}.
-check_leader_balance(VHost) ->
-    check_leader_balance(VHost, rqm_config:max_imbalance_ratio()).
+check_leader_balance(VHost, QueueNames) ->
+    check_leader_balance(VHost, QueueNames, rqm_config:max_imbalance_ratio()).
 
 %% @doc Check leader balance with custom imbalance ratio threshold.
--spec check_leader_balance(rabbit_types:vhost(), float()) ->
+-spec check_leader_balance(rabbit_types:vhost(), undefined | [binary()], float()) ->
     {ok, balanced} | {error, {imbalanced, map()}}.
-check_leader_balance(VHost, MaxImbalanceRatio) ->
-    ClassicQueues = get_mirrored_classic_queues(VHost),
+check_leader_balance(VHost, QueueNames, MaxImbalanceRatio) ->
+    ClassicQueues = migration_queues(VHost, QueueNames),
     QueueCount = length(ClassicQueues),
     case QueueCount < rqm_config:min_queues_for_balance_check() of
         true ->
@@ -105,10 +105,10 @@ check_leader_balance(VHost, MaxImbalanceRatio) ->
 %% @doc Check if all mirrored classic queues are fully synchronized
 %% Returns ok if all queues have all mirrors synchronized,
 %% {error, {unsynchronized_queues, QueueNames}} if any queues are not fully synchronized.
--spec check_queue_synchronization(rabbit_types:vhost()) ->
+-spec check_queue_synchronization(rabbit_types:vhost(), undefined | [binary()]) ->
     ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}}.
-check_queue_synchronization(VHost) ->
-    MigratableQueues = get_mirrored_classic_queues(VHost),
+check_queue_synchronization(VHost, QueueNames) ->
+    MigratableQueues = migration_queues(VHost, QueueNames),
     UnsynchronizedQueues = lists:filter(
         fun(Queue) ->
             not rqm_util:has_all_mirrors_synchronized(Queue)
@@ -149,11 +149,16 @@ check_queue_synchronization(VHost) ->
 %% Internal functions
 %%----------------------------------------------------------------------------
 
-%% @doc Get all mirrored classic queues in the specified virtual host
--spec get_mirrored_classic_queues(rabbit_types:vhost()) -> [amqqueue:amqqueue()].
-get_mirrored_classic_queues(VHost) ->
+%% @doc The queues a migration of this vhost would move, cluster-wide: see
+%% rqm_util:is_migratable_queue/1, limited to QueueNames when given. Every
+%% pre-migration check uses this set, so queues the migration would not move
+%% never block it or get skipped records.
+-spec migration_queues(rabbit_types:vhost(), undefined | [binary()]) -> [amqqueue:amqqueue()].
+migration_queues(VHost, QueueNames) ->
     AllQueues = rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-    lists:filter(fun rqm_util:has_ha_policy/1, AllQueues).
+    rqm_util:filter_by_queue_names(
+        lists:filter(fun rqm_util:is_migratable_queue/1, AllQueues), QueueNames
+    ).
 
 %% @doc Analyze the distribution of queue leaders across cluster nodes
 -spec analyze_leader_distribution([amqqueue:amqqueue()]) -> #{node() => non_neg_integer()}.
@@ -248,9 +253,9 @@ check_balance(Distribution, MaxImbalanceRatio, TotalQueues) ->
 %% for the default virtual host.
 %% Returns {ok, sufficient} if there is enough disk space,
 %% {error, {insufficient_disk_space, Details}} if not enough space available.
--spec check_disk_space(rabbit_types:vhost(), list()) ->
+-spec check_disk_space(rabbit_types:vhost(), undefined | [binary()], list()) ->
     {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
-check_disk_space(VHost, UnsuitableQueues) ->
+check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
     FreeResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free, []),
     LimitResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free_limit, []),
@@ -275,7 +280,7 @@ check_disk_space(VHost, UnsuitableQueues) ->
                     message => "Unable to determine current free disk space"
                 }}};
         {CurrentFree, DiskFreeLimit} ->
-            EstimatedUsage = estimate_migration_disk_usage(VHost, UnsuitableQueues),
+            EstimatedUsage = estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues),
             RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
             check_disk_space_sufficiency(
                 CurrentFree,
@@ -325,9 +330,10 @@ find_most_constrained_node(NodeResults) ->
 %%----------------------------------------------------------------------------
 
 %% @doc Estimate the disk space required for migration
--spec estimate_migration_disk_usage(rabbit_types:vhost(), list()) -> non_neg_integer().
-estimate_migration_disk_usage(VHost, UnsuitableQueues) ->
-    AllMigratableQueues = get_mirrored_classic_queues(VHost),
+-spec estimate_migration_disk_usage(rabbit_types:vhost(), undefined | [binary()], list()) ->
+    non_neg_integer().
+estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
+    AllMigratableQueues = migration_queues(VHost, QueueNames),
 
     % Filter out unsuitable queues that will be skipped
     UnsuitableResources = [R#unsuitable_queue.resource || R <- UnsuitableQueues],
@@ -660,7 +666,7 @@ check_eligible_queue_count(
         queue_names = QueueNames
     } = Opts
 ) ->
-    AllQueues = get_mirrored_classic_queues(VHost),
+    AllQueues = migration_queues(VHost, undefined),
     FilteredQueues =
         case QueueNames of
             undefined ->
@@ -736,23 +742,21 @@ warn_unmatched_queue_names(migration, FilteredQueues, QueueNames) ->
 -spec check_queue_suitability(rabbit_types:vhost(), map()) ->
     ok | {error, {unsuitable_queues, map()}}.
 check_queue_suitability(VHost, Opts) ->
-    % Get ALL classic queues in the vhost (not just mirrored ones)
-    % because any classic queue could have unsuitable arguments
-    AllClassicQueues = rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-    QueueCount = length(AllClassicQueues),
+    Queues = migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
+    QueueCount = length(Queues),
 
     % Handle empty cluster case
     case QueueCount of
         0 ->
             ?LOG_DEBUG(
-                "rqm: no classic queues found in vhost ~ts, all queues suitable for migration", [
+                "rqm: no queues to migrate in vhost ~ts, all queues suitable for migration", [
                     VHost
                 ]
             ),
             ok;
         _ ->
             % Collect ALL issues instead of stopping at the first one
-            AllIssues = collect_all_suitability_issues(AllClassicQueues, Opts),
+            AllIssues = collect_all_suitability_issues(Queues, Opts),
             case AllIssues of
                 [] -> ok;
                 _ -> {error, {unsuitable_queues, #{problematic_queues => AllIssues}}}
@@ -761,24 +765,22 @@ check_queue_suitability(VHost, Opts) ->
 
 %% @doc Collect all suitability issues from all queues
 -spec collect_all_suitability_issues([amqqueue:amqqueue()], map()) -> list().
-collect_all_suitability_issues(AllClassicQueues, Opts) ->
+collect_all_suitability_issues(Queues, Opts) ->
     % Check for reject-publish-dlx issues
-    RejectPublishDlxIssues = collect_reject_publish_dlx_issues(AllClassicQueues),
+    RejectPublishDlxIssues = collect_reject_publish_dlx_issues(Queues),
 
     % Check for queue expiry issues
-    QueueExpiresIssues = collect_queue_expires_issues(AllClassicQueues),
+    QueueExpiresIssues = collect_queue_expires_issues(Queues),
 
     % Check for message TTL issues, unless the caller opted in to migrating
     % queues with a queue-level message TTL.
     MessageTtlIssues =
         case maps:get(allow_message_ttl, Opts, false) of
             true -> [];
-            false -> collect_message_ttl_issues(AllClassicQueues)
+            false -> collect_message_ttl_issues(Queues)
         end,
 
-    % For remaining checks, only consider mirrored classic queues
-    MirroredClassicQueues = lists:filter(fun rqm_util:has_ha_policy/1, AllClassicQueues),
-    MirroredQueueCount = length(MirroredClassicQueues),
+    MirroredQueueCount = length(Queues),
 
     % Check if there are too many mirrored queues
     TooManyQueuesIssues =
@@ -794,7 +796,7 @@ collect_all_suitability_issues(AllClassicQueues, Opts) ->
                             max_queues => rqm_config:max_queues_for_migration()
                         }
                     }
-                 || Q <- MirroredClassicQueues
+                 || Q <- Queues
                 ];
             false ->
                 []
@@ -901,12 +903,13 @@ has_message_ttl_policy(Queue) ->
 %% Returns list of all check results (both passed and failed)
 -spec check_system_migration_readiness(rabbit_types:vhost(), map()) -> [map()].
 check_system_migration_readiness(VHost, Opts) ->
+    QueueNames = maps:get(queue_names, Opts, undefined),
     % Run all checks independently and collect results
     RelaxedChecksResult = check_relaxed_checks_result(),
-    LeaderBalanceResult = check_leader_balance_result(VHost),
-    QueueSynchronizationResult = check_queue_synchronization_result(VHost),
+    LeaderBalanceResult = check_leader_balance_result(VHost, QueueNames),
+    QueueSynchronizationResult = check_queue_synchronization_result(VHost, QueueNames),
     QueueSuitabilityResult = check_queue_suitability_result(VHost, Opts),
-    DiskSpaceResult = check_disk_space_result(VHost),
+    DiskSpaceResult = check_disk_space_result(VHost, QueueNames),
     ActiveAlarmsResult = check_active_alarms_result(),
     MemoryUsageResult = check_memory_usage_result(),
     SnapshotResult = check_snapshot_not_in_progress_result(),
@@ -940,8 +943,8 @@ check_relaxed_checks_result() ->
             }
     end.
 
-check_leader_balance_result(VHost) ->
-    case check_leader_balance(VHost) of
+check_leader_balance_result(VHost, QueueNames) ->
+    case check_leader_balance(VHost, QueueNames) of
         {ok, balanced} ->
             #{
                 check_type => leader_balance,
@@ -956,8 +959,8 @@ check_leader_balance_result(VHost) ->
             }
     end.
 
-check_queue_synchronization_result(VHost) ->
-    case check_queue_synchronization(VHost) of
+check_queue_synchronization_result(VHost, QueueNames) ->
+    case check_queue_synchronization(VHost, QueueNames) of
         ok ->
             #{
                 check_type => queue_synchronization,
@@ -997,8 +1000,8 @@ check_queue_suitability_result(VHost, Opts) ->
             }
     end.
 
-check_disk_space_result(VHost) ->
-    case check_disk_space(VHost, []) of
+check_disk_space_result(VHost, QueueNames) ->
+    case check_disk_space(VHost, QueueNames, []) of
         {ok, sufficient} ->
             #{
                 check_type => disk_space,
