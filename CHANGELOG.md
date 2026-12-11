@@ -1,5 +1,62 @@
 # Changelog
 
+## [2.1.0](https://github.com/amazon-mq/rabbitmq-queue-migration/tree/2.1.0) (2026-12-11)
+
+[Full Changelog](https://github.com/amazon-mq/rabbitmq-queue-migration/compare/2.0.0...2.1.0)
+
+**Closed issues:**
+
+- A batch run can close connections and then migrate no queues [\#185](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/185)
+- A failed queue's status record resets its migrated count to 0 [\#180](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/180)
+- A malformed or misspelled start body starts a migration of the whole vhost [\#179](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/179)
+- Concurrent updates to the migration record can undo rollback\_pending [\#178](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/178)
+- A failed queue's status record loses its original arguments and bindings [\#172](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/172)
+- Compute the queues a run migrates in one place [\#165](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/165)
+- Integration tests do not treat rollback\_pending as terminal [\#164](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/164)
+- Completed queue records report every message as migrated [\#163](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/163)
+- Some start errors return raw Erlang terms [\#162](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/162)
+- A crashed queue worker hangs the migration [\#161](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/161)
+- Unsynchronized queues give a raw Erlang term in the 400 [\#153](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/153)
+- Shovel start check misreads the starting status and duplicates messages [\#150](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/150)
+- Unclear 400 when every queue in queue\_names is unsuitable [\#149](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/149)
+- Pre-migration checks use different queue sets than the migration [\#148](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/148)
+- Skipped queue status keeps only the last skip reason [\#147](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/147)
+- Unsuitable-queue errors count issues instead of queues [\#146](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/146)
+- Skipping unsuitable queues miscounts eligible queues [\#144](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/144)
+- Per-queue worker timeout crashes with case\_clause and hangs the migration with listeners suspended [\#143](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/143)
+- Docs: management HTTP API stays available during a migration [\#142](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/142)
+- Management UI: expose allow\_message\_ttl and set\_default\_queue\_type [\#141](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/141)
+- `InterruptionTest` fails on hosts with 16 or more schedulers [\#137](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/137)
+
+**Merged pull requests:**
+
+- Bring AGENTS.md up to date with 2.1.0 [\#195](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/195) ([lukebakken](https://github.com/lukebakken))
+- Offer allow\_message\_ttl and set\_default\_queue\_type in the UI [\#194](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/194) ([lukebakken](https://github.com/lukebakken))
+- Document that the HTTP API stays available during a migration [\#193](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/193) ([lukebakken](https://github.com/lukebakken))
+- Correct comments and a log message that misdescribe the code [\#192](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/192) ([lukebakken](https://github.com/lukebakken))
+- Keep a failed queue's measured migrated count [\#190](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/190) ([lukebakken](https://github.com/lukebakken))
+- Update the migration record in a transaction [\#189](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/189) ([lukebakken](https://github.com/lukebakken))
+- Reject request bodies that can't be used [\#187](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/187) ([lukebakken](https://github.com/lukebakken))
+- Cap each node's batch share at the queues it leads [\#186](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/186) ([lukebakken](https://github.com/lukebakken))
+- Fix docs that no longer match the code [\#184](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/184) ([lukebakken](https://github.com/lukebakken))
+- Give every validation failure a readable reason [\#177](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/177) ([lukebakken](https://github.com/lukebakken))
+- Share one terminal-status rule across the integration tests [\#175](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/175) ([lukebakken](https://github.com/lukebakken))
+- Keep a failed queue's original arguments and bindings [\#174](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/174) ([lukebakken](https://github.com/lukebakken))
+- Keep the measured migrated count when a queue completes [\#173](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/173) ([lukebakken](https://github.com/lukebakken))
+- Make /check agree with a migration start [\#171](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/171) ([lukebakken](https://github.com/lukebakken))
+- Select the queues a run migrates in one place [\#170](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/170) ([lukebakken](https://github.com/lukebakken))
+- Report every queue worker's result to the gatherer exactly once [\#169](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/169) ([lukebakken](https://github.com/lukebakken))
+- Apply max\_queues\_for\_migration to the run, not to each queue [\#167](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/167) ([lukebakken](https://github.com/lukebakken))
+- Check only the queues a migration would move [\#160](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/160) ([lukebakken](https://github.com/lukebakken))
+- Upload the full broker logs when integration tests fail [\#159](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/159) ([lukebakken](https://github.com/lukebakken))
+- List every skip reason of a skipped queue [\#157](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/157) ([lukebakken](https://github.com/lukebakken))
+- Report unsynchronized queues with a readable 400 [\#156](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/156) ([lukebakken](https://github.com/lukebakken))
+- Report unsuitable named queues with a readable 400 [\#155](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/155) ([lukebakken](https://github.com/lukebakken))
+- Count distinct queues in unsuitable-queue errors [\#154](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/154) ([lukebakken](https://github.com/lukebakken))
+- Pin the worker pool size of the integration test brokers [\#152](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/152) ([lukebakken](https://github.com/lukebakken))
+- Accept a starting shovel in the start check [\#151](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/151) ([lukebakken](https://github.com/lukebakken))
+- Count unsuitable queues by name when skipping them [\#145](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/145) ([lukebakken](https://github.com/lukebakken))
+
 ## [2.0.0](https://github.com/amazon-mq/rabbitmq-queue-migration/tree/2.0.0) (2026-11-20)
 
 [Full Changelog](https://github.com/amazon-mq/rabbitmq-queue-migration/compare/1.2.1...2.0.0)
@@ -11,6 +68,7 @@
 
 **Merged pull requests:**
 
+- rabbitmq-queue-migration 2.0.0 [\#138](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/138) ([lukebakken](https://github.com/lukebakken))
 - Require the administrator tag to start, interrupt or change a migration [\#133](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/133) ([lukebakken](https://github.com/lukebakken))
 - Publish an existing draft release from `release.sh publish` [\#132](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/132) ([lukebakken](https://github.com/lukebakken))
 - Tag migration snapshots with the data volume's tags [\#118](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/118) ([laperlej](https://github.com/laperlej))
