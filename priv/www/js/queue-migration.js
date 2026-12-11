@@ -21,10 +21,7 @@ dispatcher_add(function(sammy) {
 
     sammy.post('#/queue-migration/check', function() {
         var vhost = $('#migration-vhost').val() || '/';
-        var requestBody = {};
-        if ($('#skip_unsuitable_queues').is(':checked')) {
-            requestBody.skip_unsuitable_queues = true;
-        }
+        var requestBody = rqm_migration_options();
 
         rqm_with_req('POST', '/queue-migration/check/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
             var data = JSON.parse(resp.responseText);
@@ -170,8 +167,9 @@ $(document).on('change', 'input[name="batch_mode"]', function() {
     $('#batch_size').prop('disabled', $('#batch_all').is(':checked'));
 });
 
-$(document).on('click', '#start-migration-btn', function() {
-    var vhost = $('#migration-vhost').val() || '/';
+// The options a migration start sends. The compatibility check sends the
+// same ones, so it passes or fails as the start would.
+function rqm_migration_options() {
     var requestBody = {};
     if ($('#skip_unsuitable_queues').is(':checked')) {
         requestBody.skip_unsuitable_queues = true;
@@ -190,6 +188,12 @@ $(document).on('click', '#start-migration-btn', function() {
     if (!isNaN(tolerance) && tolerance >= 0 && tolerance <= 100) {
         requestBody.tolerance = tolerance;
     }
+    return requestBody;
+}
+
+$(document).on('click', '#start-migration-btn', function() {
+    var vhost = $('#migration-vhost').val() || '/';
+    var requestBody = rqm_migration_options();
 
     rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
         if (resp && resp.migration_id) {
@@ -312,16 +316,20 @@ function fmt_sort_desc_by_default(display, sort) {
 
 function fmt_check_type_name(checkType) {
     var nameMap = {
+        'shovel_plugin': 'Shovel Plugin',
+        'khepri_disabled': 'Khepri Disabled',
         'relaxed_checks_setting': 'Relaxed Checks Setting',
         'leader_balance': 'Queue Leader Balance',
         'queue_synchronization': 'Queue Synchronization',
         'queue_suitability': 'Queue Suitability',
-        'message_count': 'Message Count Limits',
         'disk_space': 'Disk Space',
-        'queue_count': 'Queue Count Limit',
+        'queue_count': 'Queue Count',
         'active_alarms': 'Active Alarms',
         'memory_usage': 'Memory Usage',
-        'snapshot_not_in_progress': 'EBS Snapshot Status'
+        'snapshot_not_in_progress': 'EBS Snapshot Status',
+        'plugin_ready_on_all_nodes': 'Plugin Ready on All Nodes',
+        'snapshot_permitted': 'Snapshot Permitted',
+        'cluster_partitions': 'Cluster Partitions'
     };
     return nameMap[checkType] || checkType;
 }

@@ -543,6 +543,10 @@ The check endpoint accepts the **same** request body options as the start endpoi
 
 - `skip_unsuitable_queues` (optional, boolean) - When `true`, unsuitable queues are shown as informational and don't affect overall readiness. Defaults to `false`.
 - `allow_message_ttl` (optional, boolean) - When `true`, queues with a queue-level message TTL are reported as suitable rather than unsuitable, matching how a migration started with the same option would treat them. Defaults to `false`.
+- `queue_names` (optional, array) - Check only the named queues, as a start with the same option would migrate only those.
+- `batch_size` (optional) - Counted against `max_queues_for_migration` in the `queue_count` check, as for a start.
+
+The check runs the same checks as a start, over the same queues: durable, non-exclusive classic queues with an HA policy, limited to `queue_names` when given. Other queues in the vhost are not listed. With skip mode, the disk space and queue count checks leave out the queues a start would skip.
 
 **Request:**
 ```bash
@@ -590,6 +594,16 @@ curl -u guest:guest -X POST \
     "all_passed": true,
     "checks": [
       {
+        "check_type": "shovel_plugin",
+        "status": "passed",
+        "message": "rabbitmq_shovel plugin is enabled"
+      },
+      {
+        "check_type": "khepri_disabled",
+        "status": "passed",
+        "message": "Khepri is disabled"
+      },
+      {
         "check_type": "relaxed_checks_setting",
         "status": "passed",
         "message": "Relaxed checks setting is enabled"
@@ -615,11 +629,6 @@ curl -u guest:guest -X POST \
         "message": "Sufficient disk space available for migration"
       },
       {
-        "check_type": "queue_count",
-        "status": "passed",
-        "message": "Queue count is within the limit for one migration"
-      },
-      {
         "check_type": "active_alarms",
         "status": "passed",
         "message": "No active alarms"
@@ -633,6 +642,26 @@ curl -u guest:guest -X POST \
         "check_type": "snapshot_not_in_progress",
         "status": "passed",
         "message": "No EBS snapshots in progress"
+      },
+      {
+        "check_type": "plugin_ready_on_all_nodes",
+        "status": "passed",
+        "message": "The queue migration plugin is ready on every node"
+      },
+      {
+        "check_type": "snapshot_permitted",
+        "status": "passed",
+        "message": "Snapshots are permitted on every node"
+      },
+      {
+        "check_type": "cluster_partitions",
+        "status": "passed",
+        "message": "All cluster nodes are running, with no partitions"
+      },
+      {
+        "check_type": "queue_count",
+        "status": "passed",
+        "message": "There are queues to migrate, within the limit for one migration"
       }
     ]
   }
@@ -651,6 +680,11 @@ curl -u guest:guest -X POST \
   - `checks` - Array of individual check results
 
 **System Check Types:**
+
+These are the checks a start runs, in the same order. A check of `all` vhosts runs the checks that do not depend on the vhost once and reports the same result for each vhost.
+
+- `shovel_plugin` - rabbitmq_shovel plugin enabled
+- `khepri_disabled` - Khepri database disabled
 - `relaxed_checks_setting` - Relaxed argument checks enabled
 - `leader_balance` - Queue leaders balanced across nodes
 - `queue_synchronization` - All mirrored queues synchronized
@@ -659,6 +693,10 @@ curl -u guest:guest -X POST \
 - `active_alarms` - No active memory or disk alarms
 - `memory_usage` - Memory usage within configured threshold
 - `snapshot_not_in_progress` - No EBS snapshots currently in progress
+- `plugin_ready_on_all_nodes` - The queue migration plugin is ready on every running node
+- `snapshot_permitted` - In `ebs` mode, EC2 permits each node's snapshot (a DryRun request)
+- `cluster_partitions` - All cluster nodes running and booted, with no partitions
+- `queue_count` - At least one queue to migrate, and no more than `max_queues_for_migration`
 
 **Response (200 OK) - all vhosts (`/api/queue-migration/check/all`):**
 ```json

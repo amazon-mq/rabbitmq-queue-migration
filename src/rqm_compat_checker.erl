@@ -13,61 +13,45 @@
 -export([
     check_all_vhosts/0, check_all_vhosts/1,
     check_vhost/1, check_vhost/2, check_vhost/3,
-    check_queue/1,
     check_migration_readiness/1,
-    check_migration_readiness/2
+    check_migration_readiness/2,
+    check_migration_readiness/3
 ]).
 
-%% Check all queues in all vhosts
+%% Check the queues a migration would move in every vhost that has any
 check_all_vhosts() ->
     check_all_vhosts(all).
 
 check_all_vhosts(FilterMode) ->
-    % Get all classic queues directly using rabbit_db_queue:get_all_by_type/1
-    ClassicQueues = rabbit_db_queue:get_all_by_type(rabbit_classic_queue),
-
-    % Group queues by vhost
-    QueuesByVHost = group_by_vhost(ClassicQueues),
-
-    % Check each vhost's queues
     [
-        {VHost, Results, Summary}
-     || {VHost, Results, Summary} <- [
-            check_vhost_internal(VHost, Queues, FilterMode, #{})
-         || {VHost, Queues} <- QueuesByVHost
-        ]
+        Result
+     || VHost <- rabbit_vhost:list(),
+        {_, _, #{total_queues := Total}} = Result <- [check_vhost(VHost, FilterMode, #{})],
+        Total > 0
     ].
 
-%% Check all queues in a specific vhost
+%% Check the queues a migration of this vhost would move
 check_vhost(VHost) ->
     check_vhost(VHost, all, #{}).
 
 check_vhost(VHost, FilterMode) ->
     check_vhost(VHost, FilterMode, #{}).
 
+%% The same queues and the same rules as a migration start: the migration
+%% set, limited to queue_names when given, and the reasons the suitability
+%% check gives for each queue.
 check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
-    % Get all classic queues directly using rqm_db_queue:get_all_by_vhost_and_type/2
-    VHostClassicQueues = rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-
-    % Check queues with the specified filter mode
-    check_vhost_internal(VHost, VHostClassicQueues, FilterMode, Opts).
-
-%% Check a specific queue for compatibility with quorum queues
-check_queue(Queue) ->
-    VHost = vhost_from_queue(Queue),
-    SuitabilityResult = rqm_checks:check_queue_suitability(VHost, #{}),
-    check_queue_internal(Queue, SuitabilityResult, #{}).
+    Queues = rqm_checks:migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
+    check_vhost_internal(VHost, Queues, FilterMode, Opts).
 
 %% Private functions
 
 %% Helper function to check all queues in a vhost and return summary statistics
 check_vhost_internal(VHost, Queues, FilterMode, Opts) ->
-    % FIRST: Check overall queue suitability (operational constraints)
     SuitabilityResult = rqm_checks:check_queue_suitability(VHost, Opts),
 
-    % THEN: Check all queues with both technical and operational criteria
     AllResults = [
-        {amqqueue:get_name(Q), check_queue_internal(Q, SuitabilityResult, Opts)}
+        {amqqueue:get_name(Q), check_queue_internal(Q, SuitabilityResult)}
      || Q <- Queues
     ],
 
@@ -113,200 +97,33 @@ count_compatible_queues(Results) ->
         Results
     ).
 
-%% Internal function to check a queue's compatibility, considering suitability results
-check_queue_internal(Queue, SuitabilityResult, Opts) ->
-    % Standard per-queue compatibility issues
-    StandardIssues = lists:flatten([
-        check_exclusive(Queue),
-        check_critical_arguments(Queue, Opts)
-    ]),
-
-    % Add suitability issues if they apply to this queue
-    SuitabilityIssues = extract_queue_suitability_issues(Queue, SuitabilityResult),
-
-    % Combine and deduplicate issues by type
-    AllIssues = deduplicate_issues(StandardIssues ++ SuitabilityIssues),
-
-    case AllIssues of
+%% A queue's issues are the suitability check's records for it, one per reason
+check_queue_internal(Queue, SuitabilityResult) ->
+    case queue_issues(amqqueue:get_name(Queue), SuitabilityResult) of
         [] -> {compatible, []};
-        _ -> {unsuitable, AllIssues}
+        Issues -> {unsuitable, Issues}
     end.
 
-%% Deduplicate issues by keeping only the first occurrence of each type
-deduplicate_issues(Issues) ->
-    deduplicate_issues(Issues, sets:new(), []).
-
-deduplicate_issues([], _Seen, Acc) ->
-    lists:reverse(Acc);
-deduplicate_issues([{Type, _Reason} = Issue | Rest], Seen, Acc) ->
-    case sets:is_element(Type, Seen) of
-        true ->
-            deduplicate_issues(Rest, Seen, Acc);
-        false ->
-            deduplicate_issues(Rest, sets:add_element(Type, Seen), [Issue | Acc])
-    end.
-
-%% Extract suitability issues that apply to a specific queue
-extract_queue_suitability_issues(Queue, SuitabilityResult) ->
-    case SuitabilityResult of
-        ok ->
-            [];
-        {error, {unsuitable_queues, Details}} ->
-            % Check if this specific queue is in the problematic queues list
-            ProblematicQueues = maps:get(problematic_queues, Details, []),
-            QueueResource = amqqueue:get_name(Queue),
-            lists:filtermap(
-                fun
-                    (
-                        #unsuitable_queue{
-                            resource = QueueName,
-                            reason = IssueType,
-                            details = _
-                        }
-                    ) when QueueName =:= QueueResource ->
-                        case IssueType of
-                            unsuitable_overflow ->
-                                {true,
-                                    {unsuitable_overflow,
-                                        "reject-publish-dlx overflow behavior not supported in quorum queues"}};
-                            _ ->
-                                false
-                        end;
-                    (_) ->
-                        false
-                end,
-                ProblematicQueues
-            )
-    end.
-
-%% Helper function to extract vhost from queue
-vhost_from_queue(Queue) ->
-    Resource = amqqueue:get_name(Queue),
-    Resource#resource.virtual_host.
-
-%% Helper function to group queues by vhost
-group_by_vhost(Queues) ->
-    lists:foldl(
-        fun(Queue, Acc) ->
-            VHost = vhost_from_queue(Queue),
-            case lists:keyfind(VHost, 1, Acc) of
-                {VHost, QList} ->
-                    lists:keyreplace(VHost, 1, Acc, {VHost, [Queue | QList]});
-                false ->
-                    [{VHost, [Queue]} | Acc]
-            end
-        end,
-        [],
-        Queues
-    ).
-
-%% Check if queue is exclusive (not supported in quorum queues)
-check_exclusive(Queue) ->
-    case amqqueue:is_exclusive(Queue) of
-        true -> [{exclusive, "Exclusive queues are not supported by quorum queues"}];
-        false -> []
-    end.
-
-%% Check critical arguments that will be validated even with relaxed checks
-%% These are the arguments checked in perform_limited_equivalence_checks_on_qq_redeclaration
-check_critical_arguments(Queue, Opts) ->
-    Args = amqqueue:get_arguments(Queue),
-    CriticalArgChecks = [
-        check_critical_overflow_behavior(Args),
-        check_critical_dead_letter_args(Args),
-        check_critical_expires(Args, Queue),
-        check_critical_max_length_args(Args),
-        check_critical_single_active_consumer(Args),
-        check_critical_message_ttl(Args, Queue, Opts)
-    ],
-    lists:flatten(CriticalArgChecks).
-
-%% Check overflow behavior - reject-publish-dlx is unsuitable with quorum queues
-check_critical_overflow_behavior(Args) ->
-    case rabbit_misc:table_lookup(Args, <<"x-overflow">>) of
-        {_, <<"reject-publish-dlx">>} ->
-            [
-                {unsuitable_overflow,
-                    "x-overflow=reject-publish-dlx is not supported in quorum queues. Quorum queues support drop-head and reject-publish, but reject-publish does not provide dead lettering like reject-publish-dlx does in classic queues."}
-            ];
-        _ ->
-            []
-    end.
-
-%% Check dead letter arguments for quorum queue compatibility
-check_critical_dead_letter_args(_Args) ->
-    Issues = [],
-    % x-dead-letter-exchange and x-dead-letter-routing-key are supported in quorum queues
-    % No specific compatibility issues to check
-    Issues.
-
-%% Check expires argument or policy - queues with expiry are unsuitable for migration
-%% because the queue could expire and be deleted during the migration process
-check_critical_expires(Args, Queue) ->
-    HasExpiresArg = rabbit_misc:table_lookup(Args, <<"x-expires">>) =/= undefined,
-    HasExpiresPolicy = has_expires_policy(Queue),
-    case HasExpiresArg orelse HasExpiresPolicy of
-        true ->
-            [
-                {queue_expires,
-                    "Queues with x-expires argument or expires policy are unsuitable "
-                    "for migration because the queue could expire during the process"}
-            ];
-        false ->
-            []
-    end.
-
-%% Check if queue has expires policy
-has_expires_policy(Queue) ->
-    case rabbit_policy:effective_definition(Queue) of
-        Policies when is_list(Policies) ->
-            proplists:lookup(<<"expires">>, Policies) =/= none;
-        _ ->
-            false
-    end.
-
-%% Check max length arguments
-check_critical_max_length_args(_Args) ->
-    Issues = [],
-    % x-max-length and x-max-length-bytes are supported in quorum queues
-    % No specific compatibility issues to check
-    Issues.
-
-%% Check single active consumer
-check_critical_single_active_consumer(Args) ->
-    case rabbit_misc:table_lookup(Args, <<"x-single-active-consumer">>) of
-        undefined -> [];
-        % x-single-active-consumer is supported in quorum queues
-        {_, _} -> []
-    end.
-
-%% Check message TTL argument or policy - queues with message TTL are unsuitable for migration
-%% because messages could expire during the migration process, causing count mismatches.
-%% Skipped when the caller opted in to migrating message-TTL queues.
-check_critical_message_ttl(_Args, _Queue, #{allow_message_ttl := true}) ->
+queue_issues(_Resource, ok) ->
     [];
-check_critical_message_ttl(Args, Queue, _Opts) ->
-    HasTtlArg = rabbit_misc:table_lookup(Args, <<"x-message-ttl">>) =/= undefined,
-    HasTtlPolicy = has_message_ttl_policy(Queue),
-    case HasTtlArg orelse HasTtlPolicy of
-        true ->
-            [
-                {message_ttl,
-                    "Queues with x-message-ttl argument or message-ttl policy are unsuitable "
-                    "for migration because messages could expire during the process"}
-            ];
-        false ->
-            []
-    end.
+queue_issues(Resource, {error, {unsuitable_queues, Details}}) ->
+    Reasons = [
+        Reason
+     || #unsuitable_queue{resource = R, reason = Reason} <- maps:get(
+            problematic_queues, Details, []
+        ),
+        R =:= Resource
+    ],
+    [{Reason, issue_message(Reason)} || Reason <- lists:usort(Reasons)].
 
-%% Check if queue has message-ttl policy
-has_message_ttl_policy(Queue) ->
-    case rabbit_policy:effective_definition(Queue) of
-        Policies when is_list(Policies) ->
-            proplists:lookup(<<"message-ttl">>, Policies) =/= none;
-        _ ->
-            false
-    end.
+issue_message(unsuitable_overflow) ->
+    "x-overflow=reject-publish-dlx is not supported in quorum queues. Quorum queues support drop-head and reject-publish, but reject-publish does not provide dead lettering like reject-publish-dlx does in classic queues.";
+issue_message(queue_expires) ->
+    "Queues with x-expires argument or expires policy are unsuitable "
+    "for migration because the queue could expire during the process";
+issue_message(message_ttl) ->
+    "Queues with x-message-ttl argument or message-ttl policy are unsuitable "
+    "for migration because messages could expire during the process".
 
 %% @doc Run complete migration readiness check (system + queues)
 -spec check_migration_readiness(rabbit_types:vhost()) -> map().
@@ -315,13 +132,19 @@ check_migration_readiness(VHost) ->
 
 -spec check_migration_readiness(rabbit_types:vhost(), map()) -> map().
 check_migration_readiness(VHost, OptsMap) ->
+    check_migration_readiness(VHost, OptsMap, rqm_checks:cluster_check_results()).
+
+%% ClusterResults comes from rqm_checks:cluster_check_results/0, so a check of
+%% several vhosts runs the cluster-wide checks once.
+-spec check_migration_readiness(rabbit_types:vhost(), map(), #{atom() => map()}) -> map().
+check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     SkipUnsuitableQueues = maps:get(skip_unsuitable_queues, OptsMap, false),
 
     % Run all system checks (never stops early)
-    AllChecks = rqm_checks:check_system_migration_readiness(VHost, OptsMap),
+    AllChecks = rqm_checks:check_system_migration_readiness(VHost, OptsMap, ClusterResults),
 
     % Separate true system checks from queue-level checks
-    QueueLevelCheckTypes = [queue_synchronization, queue_suitability, message_count],
+    QueueLevelCheckTypes = [queue_synchronization, queue_suitability],
     {SystemChecks, QueueLevelChecks} = lists:partition(
         fun(#{check_type := CheckType}) ->
             not lists:member(CheckType, QueueLevelCheckTypes)
@@ -338,11 +161,11 @@ check_migration_readiness(VHost, OptsMap) ->
         fun(#{status := Status}) -> Status =:= passed end, QueueLevelChecks
     ),
     QueueReady = maps:get(unsuitable_queues, QueueSummary) =:= 0,
-    HasQueues = maps:get(total_queues, QueueSummary) > 0,
+    %% The queue_count system check fails when there is nothing to migrate.
     OverallReady =
         case SkipUnsuitableQueues of
-            true -> TrueSystemReady andalso HasQueues;
-            false -> TrueSystemReady andalso QueueChecksReady andalso QueueReady andalso HasQueues
+            true -> TrueSystemReady;
+            false -> TrueSystemReady andalso QueueChecksReady andalso QueueReady
         end,
 
     % Format combined results (include all checks for display)

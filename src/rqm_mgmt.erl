@@ -227,23 +227,15 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             }),
             ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
             {true, ReqData2, {EndpointType, Context}};
-        {error, shovel_plugin_not_enabled} ->
-            Message =
-                <<
-                    "rabbitmq_shovel plugin must be enabled for migration. "
-                    "Enable the plugin with: rabbitmq-plugins enable rabbitmq_shovel"
-                >>,
+        {error, shovel_plugin_not_enabled} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, khepri_enabled} ->
-            Message =
-                <<
-                    "khepri_db must be disabled for migration. "
-                    "Khepri is not compatible with classic queue migration."
-                >>,
+        {error, khepri_enabled} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
@@ -304,16 +296,10 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 suggested_values => [<<"drop-head">>, <<"reject-publish">>]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {no_eligible_queues, Details}} ->
+        {error, {no_eligible_queues, Details}} = Error ->
             TotalQueues = maps:get(total, Details, 0),
             UnsuitableQueues = maps:get(unsuitable, Details, 0),
-            Message =
-                case TotalQueues of
-                    0 ->
-                        <<"No mirrored classic queues found in this vhost. Only durable, non-exclusive classic queues with an HA policy can be migrated.">>;
-                    _ ->
-                        <<"All mirrored classic queues in this vhost are unsuitable for migration.">>
-                end,
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message,
@@ -321,28 +307,18 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsuitable_queues => UnsuitableQueues
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {no_matching_queues, #{specified := Specified}}} ->
+        {error, {no_matching_queues, #{specified := Specified}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason =>
-                    <<"No queue in queue_names is a mirrored classic queue in this vhost.">>,
+                reason => rqm_checks:format_validation_error(Error),
                 queue_names => Specified
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error,
             {unsuitable_named_queues, #{
                 specified := Specified, unsuitable := Count, not_found := NotFound
-            }}} ->
-            Reason =
-                case NotFound of
-                    [] ->
-                        <<"Every queue in queue_names is unsuitable for migration.">>;
-                    _ ->
-                        <<
-                            "No queue in queue_names can be migrated: each is unsuitable "
-                            "or is not a mirrored classic queue in this vhost."
-                        >>
-                end,
+            }}} = Error ->
+            Reason = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Reason,
@@ -363,40 +339,37 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsynchronized_queues => QueueNames
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues} = Details}} ->
+        {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_too_many_queues_error(Details),
+                reason => rqm_checks:format_validation_error(Error),
                 queue_count => QueueCount,
                 max_queues => MaxQueues
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, nodes_down} ->
-            Message =
-                <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>,
+        {error, nodes_down} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, nodes_not_booted} ->
-            Message =
-                <<"Some cluster nodes are not fully booted. Wait for all nodes to complete startup before migration.">>,
+        {error, nodes_not_booted} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {snapshot_not_permitted_on_nodes, BadNodes}} ->
-            Message = rqm_checks:format_snapshot_not_permitted_error(BadNodes),
+        {error, {snapshot_not_permitted_on_nodes, _}} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, partitions_detected} ->
-            Message =
-                <<"Cluster partitions detected. Resolve network partitions before migration.">>,
+        {error, partitions_detected} = Error ->
+            Message = rqm_checks:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message
@@ -768,8 +741,9 @@ do_accept_compatibility_check(VHost, ReqData, {EndpointType, Context} = ContextA
 
 run_compatibility_check(all_vhosts, OptsMap, ReqData, {EndpointType, Context}) ->
     AllVhosts = rabbit_vhost:list(),
+    ClusterResults = rqm_checks:cluster_check_results(),
     Results = [
-        format_readiness(rqm_compat_checker:check_migration_readiness(VH, OptsMap))
+        format_readiness(rqm_compat_checker:check_migration_readiness(VH, OptsMap, ClusterResults))
      || VH <- AllVhosts
     ],
     Json = rabbit_json:encode(#{vhost => <<"all">>, vhost_results => Results}),
