@@ -40,6 +40,8 @@ These checks apply to the cluster as a whole and always block migration if they 
 | Snapshot Permissions | In `ebs` snapshot mode, EC2 does not refuse a `DryRun` of any node's `CreateSnapshot` request, tags included, with `UnauthorizedOperation`. Other dry-run failures are logged and do not block. This check runs only when a migration starts, not in the compatibility check, to spare the account's EC2 request rate. |
 | Cluster Health | No network partitions exist and all cluster nodes are running. |
 
+All nodes must run the same `rabbitmq_queue_migration` version. Migrations in a mixed-version cluster, such as partway through a rolling upgrade, are not supported, and these checks do not detect a version mismatch. Finish the upgrade on every node before starting a migration.
+
 ### Queue-Level Checks
 
 These checks apply per queue and can be skipped with the `skip_unsuitable_queues` option:
