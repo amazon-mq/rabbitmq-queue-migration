@@ -522,18 +522,31 @@ queue_status_to_json(#queue_migration_status{
     total_messages = TotalMsgs,
     migrated_messages = MigratedMsgs,
     status = Status,
-    error = Error
+    error = Error0
 }) ->
-    #{
-        resource => format_resource(Resource),
-        started_at => format_timestamp(StartedAt),
-        completed_at => format_timestamp(CompletedAt),
-        total_messages => TotalMsgs,
-        migrated_messages => MigratedMsgs,
-        progress_percentage => calculate_progress_percentage(MigratedMsgs, TotalMsgs),
-        status => Status,
-        error => error_to_json(Error)
-    }.
+    {Error, SkipReasons} = skip_reasons_json(Status, Error0),
+    maps:merge(
+        #{
+            resource => format_resource(Resource),
+            started_at => format_timestamp(StartedAt),
+            completed_at => format_timestamp(CompletedAt),
+            total_messages => TotalMsgs,
+            migrated_messages => MigratedMsgs,
+            progress_percentage => calculate_progress_percentage(MigratedMsgs, TotalMsgs),
+            status => Status,
+            error => error_to_json(Error)
+        },
+        SkipReasons
+    ).
+
+%% A skipped status holds a list of reasons, or a single reason in records
+%% written by earlier versions. `error` keeps one reason for existing clients.
+skip_reasons_json(skipped, [First | _] = Reasons) ->
+    {First, #{skip_reasons => [error_to_json(R) || R <- Reasons]}};
+skip_reasons_json(skipped, Reason) ->
+    {Reason, #{skip_reasons => [error_to_json(Reason)]}};
+skip_reasons_json(_Status, Error) ->
+    {Error, #{}}.
 
 format_display_id({Timestamp, Node}, VHost, _StartedAt) ->
     {{Year, Month, Day}, {Hour, Minute, Second}} =

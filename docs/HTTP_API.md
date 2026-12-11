@@ -443,7 +443,8 @@ curl -u guest:guest \
 - `total_messages` - Total messages in queue at start
 - `migrated_messages` - Messages migrated so far
 - `progress_percentage` - Queue progress (0-100)
-- `error` - Error details (if status is `failed`) or skip reason (if status is `skipped`)
+- `error` - Error details (if status is `failed`) or the first skip reason (if status is `skipped`)
+- `skip_reasons` - Every skip reason (only if status is `skipped`)
 
 **Error Response (404 Not Found):**
 
