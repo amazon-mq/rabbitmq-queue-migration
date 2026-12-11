@@ -12,6 +12,7 @@ import com.rabbitmq.http.client.domain.PolicyInfo;
 import com.rabbitmq.http.client.domain.QueueInfo;
 import com.rabbitmq.http.client.domain.UserPermissions;
 import java.io.IOException;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashSet;
@@ -94,6 +95,9 @@ public class MigrationScopeTest {
       logger.info("=== Phase 6: A batch whose queues are all led by one node ===");
       boolean batchFollowsLeaders = batchFollowsLeaders(config);
 
+      logger.info("=== Phase 7: Malformed request bodies are rejected ===");
+      boolean malformed = rejectsMalformedBodies(config, client);
+
       passed =
           checkWithoutSkip
               && withoutSkip
@@ -101,7 +105,8 @@ public class MigrationScopeTest {
               && withSkip
               && exclusive
               && allSkipped
-              && batchFollowsLeaders;
+              && batchFollowsLeaders
+              && malformed;
     } catch (Exception e) {
       logger.error("❌ Migration scope test failed", e);
     } finally {
@@ -489,6 +494,52 @@ public class MigrationScopeTest {
       logger.info("✅ batch_size 1 migrated one queue led by {}", leaders);
     }
     return valid;
+  }
+
+  /**
+   * A body the plugin can't use must return 400 from start and check, never fall back to the
+   * defaults, which would migrate every eligible queue in the vhost (#179).
+   */
+  private static boolean rejectsMalformedBodies(
+      TestConfiguration config, QueueMigrationClient client) throws Exception {
+    Client httpClient = config.createHttpClient();
+    String vhost = config.getAmqpEndpoint(0).getVirtualHost();
+    long quorumBefore = countQuorumQueues(httpClient, vhost);
+    String queue2 = config.getQueuePrefix() + "2";
+    List<String> bodies =
+        List.of(
+            "{\"queue_names\": [\"" + queue2 + "\"]",
+            "[\"" + queue2 + "\"]",
+            "{\"queue_name\": [\"" + queue2 + "\"]}",
+            "{\"queue_names\": [1]}");
+    boolean valid = true;
+    for (String endpoint : List.of("check", "start")) {
+      for (String body : bodies) {
+        HttpResponse<String> response = client.postRawBody(endpoint, body);
+        if (response.statusCode() != 400) {
+          logger.error(
+              "❌ {} with body {} returned {}: {}",
+              endpoint,
+              body,
+              response.statusCode(),
+              response.body());
+          valid = false;
+        }
+      }
+    }
+    long quorumAfter = countQuorumQueues(httpClient, vhost);
+    if (quorumAfter != quorumBefore) {
+      logger.error("❌ Quorum queues went from {} to {}", quorumBefore, quorumAfter);
+      valid = false;
+    }
+    if (valid) {
+      logger.info("✅ Malformed bodies were rejected with 400 and nothing migrated");
+    }
+    return valid;
+  }
+
+  private static long countQuorumQueues(Client httpClient, String vhost) {
+    return httpClient.getQueues(vhost).stream().filter(q -> "quorum".equals(q.getType())).count();
   }
 
   private static Connection connect(

@@ -93,6 +93,15 @@
     parse_options_set_default_queue_type_test/1,
     message_ttl_opts_forces_tolerance_test/1,
     message_ttl_opts_without_flag_test/1,
+    request_body_empty_test/1,
+    request_body_object_test/1,
+    request_body_invalid_json_test/1,
+    request_body_not_object_test/1,
+    request_body_error_rejects_request_test/1,
+    unknown_option_rejected_test/1,
+    vhost_key_ignored_test/1,
+    every_option_accepted_test/1,
+    queue_names_non_string_rejected_test/1,
 
     % EBS snapshot credential refresh tests
     delete_snapshot_uses_api_get_request_test/1,
@@ -204,6 +213,7 @@ all() ->
         {group, migration_checks},
         {group, queue_naming},
         {group, allow_message_ttl_options},
+        {group, request_body},
         {group, ebs_snapshot_credentials},
         {group, plugin_version},
         {group, ebs_snapshot_tags},
@@ -278,6 +288,17 @@ groups() ->
             parse_options_set_default_queue_type_test,
             message_ttl_opts_forces_tolerance_test,
             message_ttl_opts_without_flag_test
+        ]},
+        {request_body, [parallel], [
+            request_body_empty_test,
+            request_body_object_test,
+            request_body_invalid_json_test,
+            request_body_not_object_test,
+            request_body_error_rejects_request_test,
+            unknown_option_rejected_test,
+            vhost_key_ignored_test,
+            every_option_accepted_test,
+            queue_names_non_string_rejected_test
         ]},
         {ebs_snapshot_credentials, [], [
             delete_snapshot_uses_api_get_request_test,
@@ -2378,4 +2399,97 @@ other_errors_keep_fallback_text_test(_Config) ->
     ?assertEqual(
         <<"Migration validation failed: in_progress">>,
         rqm_checks:format_validation_error({error, in_progress})
+    ).
+
+%%--------------------------------------------------------------------
+%% Request body tests (#179)
+%%--------------------------------------------------------------------
+
+%% An empty body, or one with only whitespace, means the defaults.
+request_body_empty_test(_Config) ->
+    ?assertEqual(empty, rqm_mgmt:decode_body(<<>>)),
+    ?assertEqual(empty, rqm_mgmt:decode_body(<<" \r\n\t">>)).
+
+request_body_object_test(_Config) ->
+    ?assertEqual(
+        {ok, #{<<"batch_size">> => 1}},
+        rqm_mgmt:decode_body(<<"{\"batch_size\": 1}">>)
+    ).
+
+request_body_invalid_json_test(_Config) ->
+    lists:foreach(
+        fun(Body) ->
+            {error, Reason} = rqm_mgmt:decode_body(Body),
+            ?assertNotEqual(nomatch, binary:match(Reason, <<"JSON">>))
+        end,
+        [<<"{\"queue_names\": [\"a\"]">>, <<255, 254, " ">>]
+    ).
+
+request_body_not_object_test(_Config) ->
+    lists:foreach(
+        fun(Body) ->
+            {error, Reason} = rqm_mgmt:decode_body(Body),
+            ?assertNotEqual(nomatch, binary:match(Reason, <<"object">>))
+        end,
+        [<<"[\"a\"]">>, <<"\"a\"">>, <<"42">>, <<"null">>, <<"true">>]
+    ).
+
+%% A body that can't be decoded rejects the request instead of meaning the
+%% defaults.
+request_body_error_rejects_request_test(_Config) ->
+    ?assertEqual(
+        {error, <<"bad">>},
+        rqm_mgmt:maybe_parse_json_body(#{vhost => <<"/">>}, {error, <<"bad">>})
+    ),
+    ?assertEqual(
+        {ok, #{vhost => <<"/">>}},
+        rqm_mgmt:maybe_parse_json_body(#{vhost => <<"/">>}, empty)
+    ).
+
+%% A misspelled option must not fall back to the defaults, which would migrate
+%% the whole vhost.
+unknown_option_rejected_test(_Config) ->
+    {error, Reason} = rqm_mgmt:parse_all_options(#{}, #{<<"queue_name">> => [<<"a">>]}),
+    ?assertNotEqual(nomatch, binary:match(Reason, <<"queue_name">>)),
+    ?assertNotEqual(nomatch, binary:match(Reason, <<"queue_names">>)),
+    {error, Reason2} = rqm_mgmt:parse_all_options(#{}, #{
+        <<"batch_size">> => 1, <<"zzz">> => 1, <<"aaa">> => 2
+    }),
+    ?assertNotEqual(nomatch, binary:match(Reason2, <<"aaa, zzz">>)).
+
+%% The HTTP API documents that a "vhost" key in the body is ignored; the vhost
+%% always comes from the URL path.
+vhost_key_ignored_test(_Config) ->
+    {ok, Opts} = rqm_mgmt:parse_all_options(#{vhost => <<"/">>}, #{<<"vhost">> => <<"other">>}),
+    ?assertEqual(<<"/">>, maps:get(vhost, Opts)).
+
+%% Every documented option is accepted together.
+every_option_accepted_test(_Config) ->
+    ?assertMatch(
+        {ok, _},
+        rqm_mgmt:parse_all_options(#{}, #{
+            <<"skip_unsuitable_queues">> => true,
+            <<"batch_size">> => 2,
+            <<"batch_order">> => <<"largest_first">>,
+            <<"queue_names">> => [<<"a">>],
+            <<"tolerance">> => 1.5,
+            <<"allow_message_ttl">> => false,
+            <<"set_default_queue_type">> => <<"quorum">>
+        })
+    ).
+
+%% A queue_names item that isn't a string is a 400, not a crash.
+queue_names_non_string_rejected_test(_Config) ->
+    lists:foreach(
+        fun(Names) ->
+            ?assertMatch(
+                {error, _},
+                rqm_mgmt:parse_all_options(#{}, #{<<"queue_names">> => Names})
+            )
+        end,
+        [[1], [null], [#{}], [[<<"a">>]], [<<"a">>, true]]
+    ),
+    ?assertMatch(
+        {ok, #{queue_names := [<<"a">>]}},
+        rqm_mgmt:parse_all_options(#{}, #{<<"queue_names">> => [<<"a">>]})
     ).
