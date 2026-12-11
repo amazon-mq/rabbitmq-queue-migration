@@ -13,7 +13,8 @@ import org.slf4j.LoggerFactory;
  * Skips unsuitable queues that each have more than one issue. Two queues with both {@code
  * x-expires} and {@code x-message-ttl} yield four issue records, more than the one queue named in
  * {@code queue_names}, so that queue must still migrate and each skipped queue must count once.
- * Without {@code skip_unsuitable_queues}, the 400 must also count each queue once.
+ * Without {@code skip_unsuitable_queues}, the 400 must also count each queue once, and naming only
+ * an unsuitable queue must say that it is unsuitable.
  */
 public class SkipMultiIssueTest {
 
@@ -47,7 +48,13 @@ public class SkipMultiIssueTest {
         System.exit(1);
       }
 
-      logger.info("=== Phase 3: Migrate one queue with skip_unsuitable_queues ===");
+      logger.info("=== Phase 3: Name only an unsuitable queue ===");
+      if (!rejectedAsUnsuitable(client)) {
+        logger.error("❌ Skip multi-issue queues test failed");
+        System.exit(1);
+      }
+
+      logger.info("=== Phase 4: Migrate one queue with skip_unsuitable_queues ===");
       List<String> queueNames = List.of(config.getQueuePrefix() + "0");
       String migrationId =
           client.startMigration(true, null, null, false, queueNames).getMigrationId();
@@ -55,7 +62,7 @@ public class SkipMultiIssueTest {
         throw new RuntimeException("Failed to get migration ID from start response");
       }
 
-      logger.info("=== Phase 4: Validate ===");
+      logger.info("=== Phase 5: Validate ===");
       QueueMigrationClient.MigrationDetailResponse details =
           waitForMigrationComplete(client, migrationId);
       if (validate(details)) {
@@ -83,6 +90,24 @@ public class SkipMultiIssueTest {
         return true;
       }
       logger.error("❌ Expected {} in the error, got: {}", expected, e.getMessage());
+      return false;
+    }
+  }
+
+  /** Naming only unsuitable queues must say so, not that the names matched nothing. */
+  private static boolean rejectedAsUnsuitable(QueueMigrationClient client) throws Exception {
+    List<String> queueNames = List.of(UNSUITABLE_QUEUE_PREFIX + "0");
+    try {
+      client.startMigration(true, null, null, false, queueNames);
+      logger.error("❌ Migration started with only an unsuitable queue named");
+      return false;
+    } catch (IOException e) {
+      String expected = "Every queue in queue_names is unsuitable for migration";
+      if (e.getMessage() != null && e.getMessage().contains(expected)) {
+        logger.info("✅ Migration rejected: {}", e.getMessage());
+        return true;
+      }
+      logger.error("❌ Expected '{}' in the error, got: {}", expected, e.getMessage());
       return false;
     }
   }

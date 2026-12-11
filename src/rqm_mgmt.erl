@@ -321,6 +321,36 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsuitable_queues => UnsuitableQueues
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {no_matching_queues, #{specified := Specified}}} ->
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason =>
+                    <<"No queue in queue_names is a mirrored classic queue in this vhost.">>,
+                queue_names => Specified
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error,
+            {unsuitable_named_queues, #{
+                specified := Specified, unsuitable := Count, not_found := NotFound
+            }}} ->
+            Reason =
+                case NotFound of
+                    [] ->
+                        <<"Every queue in queue_names is unsuitable for migration.">>;
+                    _ ->
+                        <<
+                            "No queue in queue_names can be migrated: each is unsuitable "
+                            "or is not a mirrored classic queue in this vhost."
+                        >>
+                end,
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => Reason,
+                queue_names => Specified,
+                unsuitable_queues => Count,
+                not_found => NotFound
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, nodes_down} ->
             Message =
                 <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>,

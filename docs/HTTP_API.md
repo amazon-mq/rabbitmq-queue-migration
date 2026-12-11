@@ -828,6 +828,30 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 ```
 **Action:** Verify queues are mirrored classic queues with HA policies applied.
 
+**No Matching Queues** (with `queue_names`):
+```json
+{
+  "error": "bad_request",
+  "reason": "No queue in queue_names is a mirrored classic queue in this vhost.",
+  "queue_names": ["queue1"]
+}
+```
+**Action:** Check the queue names, and that the queues are mirrored classic queues.
+
+**Unsuitable Named Queues** (with `queue_names` and `skip_unsuitable_queues`):
+```json
+{
+  "error": "bad_request",
+  "reason": "Every queue in queue_names is unsuitable for migration.",
+  "queue_names": ["queue1"],
+  "unsuitable_queues": 1,
+  "not_found": []
+}
+```
+When some named queues are unsuitable and the others are not mirrored classic queues in the vhost, the reason says so and `not_found` lists the others.
+
+**Action:** Run the compatibility check: each queue is unsuitable, or its mirrors are not synchronized. Check the names in `not_found`.
+
 **Insufficient Disk Space:**
 ```json
 {
