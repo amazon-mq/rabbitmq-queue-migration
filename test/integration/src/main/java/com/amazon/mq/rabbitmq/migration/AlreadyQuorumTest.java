@@ -3,6 +3,7 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.time.Duration;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,7 +61,7 @@ public class AlreadyQuorumTest {
 
       // Phase 4: Wait for completion
       logger.info("=== Phase 4: Waiting for completion ===");
-      waitForMigrationComplete(client, migrationId);
+      client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
 
       // Phase 5: Validate results
       logger.info("=== Phase 5: Validating results ===");
@@ -106,39 +107,6 @@ public class AlreadyQuorumTest {
       throw new RuntimeException(
           String.format("Expected %d quorum queues, found: %d", QUORUM_QUEUE_COUNT, quorumCount));
     }
-  }
-
-  private static void waitForMigrationComplete(QueueMigrationClient client, String migrationId)
-      throws Exception {
-    logger.info("Waiting for migration to complete...");
-
-    long startTime = System.currentTimeMillis();
-    long timeout = 120_000; // 2 minutes
-
-    while (System.currentTimeMillis() - startTime < timeout) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
-
-      if (details == null) {
-        Thread.sleep(2000);
-        continue;
-      }
-
-      String status = details.getStatus();
-      logger.info(
-          "Migration status: {}, completed: {}/{}",
-          status,
-          details.getCompletedQueues(),
-          details.getTotalQueues());
-
-      if ("completed".equals(status) || "failed".equals(status)) {
-        return;
-      }
-
-      Thread.sleep(2000);
-    }
-
-    throw new RuntimeException("Migration did not complete within timeout");
   }
 
   private static void validateResults(

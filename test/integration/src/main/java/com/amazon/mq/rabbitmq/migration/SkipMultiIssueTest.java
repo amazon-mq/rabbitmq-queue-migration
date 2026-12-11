@@ -4,6 +4,7 @@ import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -70,7 +71,7 @@ public class SkipMultiIssueTest {
 
       logger.info("=== Phase 5: Validate ===");
       QueueMigrationClient.MigrationDetailResponse details =
-          waitForMigrationComplete(client, migrationId);
+          client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
       if (validate(details)) {
         logger.info("✅ Skip multi-issue queues test passed!");
       } else {
@@ -131,20 +132,6 @@ public class SkipMultiIssueTest {
     }
     // Lets the ha-all policy mirror the new, empty queues.
     Thread.sleep(5000);
-  }
-
-  private static QueueMigrationClient.MigrationDetailResponse waitForMigrationComplete(
-      QueueMigrationClient client, String migrationId) throws Exception {
-    long deadline = System.currentTimeMillis() + 120_000;
-    while (System.currentTimeMillis() < deadline) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
-      if (details != null && (details.isCompleted() || details.isFailed())) {
-        return details;
-      }
-      Thread.sleep(2000);
-    }
-    throw new RuntimeException("Timeout waiting for migration to complete");
   }
 
   private static boolean validate(QueueMigrationClient.MigrationDetailResponse details) {
