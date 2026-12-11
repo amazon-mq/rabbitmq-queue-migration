@@ -23,6 +23,8 @@
 -ifdef(TEST).
 -export([
     parse_all_options/2,
+    decode_body/1,
+    maybe_parse_json_body/2,
     migration_to_json/1,
     queue_status_to_json/1,
     requires_admin/2
