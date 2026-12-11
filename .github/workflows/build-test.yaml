@@ -67,13 +67,19 @@ jobs:
           echo "127.0.0.1 rmq1" | sudo tee -a /etc/hosts
           echo "127.0.0.1 rmq2" | sudo tee -a /etc/hosts
       - run: make --file ${{ github.workspace }}/integration-test.mk integration-test
-      - if: failure()
+      - name: Maybe collect RabbitMQ logs
+        if: failure()
         run: |
-          echo "=== rmq0 Logs ==="
-          docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs rmq0 --tail 100
-          echo ""
-          echo "=== rmq1 Logs ==="
-          docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs rmq1 --tail 100
-          echo ""
-          echo "=== rmq2 Logs ==="
-          docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs rmq2 --tail 100
+          mkdir -p ${{ github.workspace }}/broker-logs
+          for node in rmq0 rmq1 rmq2; do
+            echo "=== $node logs (last 100 lines; full logs in the rabbitmq-logs-integration artifact) ==="
+            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --tail 100
+            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --no-color | sed 's/\x1b\[[0-9;]*m//g' > ${{ github.workspace }}/broker-logs/"$node".log
+            echo ""
+          done
+      - name: Maybe upload RabbitMQ logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rabbitmq-logs-integration
+          path: ${{ github.workspace }}/broker-logs/
