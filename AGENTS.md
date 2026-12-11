@@ -406,13 +406,13 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_snapshot_permitted_on_all_nodes/0` - Run `rqm_snapshot:check_snapshot_permitted/0` on every running node
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_cluster_partitions/0` - Verify no cluster partitions and all nodes up
-- `check_system_migration_readiness/1` - Overall system readiness
+- `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues
+- `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`
 
 ### `rqm_compat_checker.erl`
 - `check_all_vhosts/0` - Check compatibility across all vhosts
-- `check_vhost/1` - Check compatibility for specific vhost
-- `check_queue/1` - Check individual queue compatibility
-- `check_migration_readiness/1` - Complete migration readiness assessment
+- `check_vhost/1,2,3` - Per-queue results for the queues a migration of the vhost would move (`queue_names` honoured), with the suitability check's reasons
+- `check_migration_readiness/1,2,3` - Complete migration readiness assessment; `/3` takes `rqm_checks:cluster_check_results/0`, so checking every vhost runs the cluster-wide checks once
 
 ### `rqm_compat_checker_mgmt.erl`
 - `to_json/2` - Format compatibility check results for API

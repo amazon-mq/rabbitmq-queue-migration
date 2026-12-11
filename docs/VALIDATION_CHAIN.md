@@ -123,6 +123,7 @@ cluster_partitions -> eligible_queue_count -> queue_suitability -> ... -> cluste
 3. Add `handle_check_your_check` function
 4. Insert into chain by modifying the PREVIOUS step's handler to call your check
 5. Your handler calls the NEXT step on success
+6. Add the check's result, in the same position, to `rqm_checks:check_system_migration_readiness/2`, so `/check` runs it too. Put its failure message in `rqm_checks:format_validation_error/1` and use that in the start endpoint's 400, so both give the same reason.
 
 **Example: Adding a check between `disk_space` and `active_alarms`:**
 

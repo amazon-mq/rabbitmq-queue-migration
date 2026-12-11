@@ -16,12 +16,15 @@
     check_eligible_queue_count/1,
     check_disk_space/3,
     check_system_migration_readiness/2,
+    check_system_migration_readiness/3,
+    cluster_check_results/0,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
     check_plugin_ready_on_all_nodes/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
     format_too_many_queues_error/1,
+    format_validation_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
     migration_queues/2,
@@ -37,7 +40,8 @@
     check_balance/3,
     determine_insufficient_space_reason/4,
     format_queue_suitability_error/1,
-    check_queue_count_result/4
+    check_queue_count_result/3,
+    skipped_queues/3
 ]).
 -endif.
 
@@ -946,33 +950,132 @@ has_message_ttl_policy(Queue) ->
 %% Returns list of all check results (both passed and failed)
 -spec check_system_migration_readiness(rabbit_types:vhost(), map()) -> [map()].
 check_system_migration_readiness(VHost, Opts) ->
+    check_system_migration_readiness(VHost, Opts, cluster_check_results()).
+
+%% @doc The results of the checks that do not depend on the vhost, keyed by
+%% check type. Some call every node, or EC2, so a check of every vhost runs
+%% them once.
+-spec cluster_check_results() -> #{atom() => map()}.
+cluster_check_results() ->
+    #{
+        shovel_plugin => validation_result(
+            shovel_plugin, check_shovel_plugin(), <<"rabbitmq_shovel plugin is enabled">>
+        ),
+        khepri_disabled => validation_result(
+            khepri_disabled, check_khepri_disabled(), <<"Khepri is disabled">>
+        ),
+        relaxed_checks_setting => check_relaxed_checks_result(),
+        active_alarms => check_active_alarms_result(),
+        memory_usage => check_memory_usage_result(),
+        snapshot_not_in_progress => check_snapshot_not_in_progress_result(),
+        plugin_ready_on_all_nodes => validation_result(
+            plugin_ready_on_all_nodes,
+            check_plugin_ready_on_all_nodes(),
+            <<"The queue migration plugin is ready on every node">>
+        ),
+        snapshot_permitted => validation_result(
+            snapshot_permitted,
+            check_snapshot_permitted_on_all_nodes(),
+            <<"Snapshots are permitted on every node">>
+        ),
+        cluster_partitions => validation_result(
+            cluster_partitions,
+            check_cluster_partitions(),
+            <<"All cluster nodes are running, with no partitions">>
+        )
+    }.
+
+%% @doc Every check a start runs, in the same order, as /check results.
+%% ClusterResults comes from cluster_check_results/0.
+-spec check_system_migration_readiness(rabbit_types:vhost(), map(), #{atom() => map()}) ->
+    [map()].
+check_system_migration_readiness(VHost, Opts, ClusterResults) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
-    % Run all checks independently and collect results
-    RelaxedChecksResult = check_relaxed_checks_result(),
-    LeaderBalanceResult = check_leader_balance_result(VHost, QueueNames),
-    %% Computed once: the queue count check needs both to leave out skipped
-    %% queues, and the synchronization check logs every unsynchronized queue.
+    %% Computed once: the disk and queue count checks need both to leave out
+    %% skipped queues, and the synchronization check logs every unsynchronized
+    %% queue.
     Synchronization = check_queue_synchronization(VHost, QueueNames),
     Suitability = check_queue_suitability(VHost, Opts),
-    QueueSynchronizationResult = check_queue_synchronization_result(Synchronization),
-    QueueSuitabilityResult = check_queue_suitability_result(Suitability),
-    DiskSpaceResult = check_disk_space_result(VHost, QueueNames),
-    QueueCountResult = check_queue_count_result(VHost, Opts, Synchronization, Suitability),
-    ActiveAlarmsResult = check_active_alarms_result(),
-    MemoryUsageResult = check_memory_usage_result(),
-    SnapshotResult = check_snapshot_not_in_progress_result(),
-
+    Skipped = skipped_queues(Opts, Synchronization, Suitability),
+    #{
+        shovel_plugin := ShovelPlugin,
+        khepri_disabled := KhepriDisabled,
+        relaxed_checks_setting := RelaxedChecks,
+        active_alarms := ActiveAlarms,
+        memory_usage := MemoryUsage,
+        snapshot_not_in_progress := SnapshotNotInProgress,
+        plugin_ready_on_all_nodes := PluginReady,
+        snapshot_permitted := SnapshotPermitted,
+        cluster_partitions := ClusterPartitions
+    } = ClusterResults,
     [
-        RelaxedChecksResult,
-        LeaderBalanceResult,
-        QueueSynchronizationResult,
-        QueueSuitabilityResult,
-        DiskSpaceResult,
-        QueueCountResult,
-        ActiveAlarmsResult,
-        MemoryUsageResult,
-        SnapshotResult
+        ShovelPlugin,
+        KhepriDisabled,
+        RelaxedChecks,
+        check_leader_balance_result(VHost, QueueNames),
+        check_queue_synchronization_result(Synchronization),
+        check_queue_suitability_result(Suitability),
+        check_disk_space_result(VHost, QueueNames, Skipped),
+        ActiveAlarms,
+        MemoryUsage,
+        SnapshotNotInProgress,
+        PluginReady,
+        SnapshotPermitted,
+        ClusterPartitions,
+        check_queue_count_result(VHost, Opts, Skipped)
     ].
+
+%% A check result for a check whose failures format_validation_error/1 covers
+validation_result(CheckType, Result, PassedMessage) when
+    Result =:= ok; element(1, Result) =:= ok
+->
+    #{check_type => CheckType, status => passed, message => PassedMessage};
+validation_result(CheckType, Error, _PassedMessage) ->
+    #{check_type => CheckType, status => failed, message => format_validation_error(Error)}.
+
+%% @doc A readable reason for a validation failure, shared by the start
+%% endpoint's 400 and /check.
+-spec format_validation_error({error, term()}) -> binary().
+format_validation_error({error, shovel_plugin_not_enabled}) ->
+    <<
+        "rabbitmq_shovel plugin must be enabled for migration. "
+        "Enable the plugin with: rabbitmq-plugins enable rabbitmq_shovel"
+    >>;
+format_validation_error({error, khepri_enabled}) ->
+    <<
+        "khepri_db must be disabled for migration. "
+        "Khepri is not compatible with classic queue migration."
+    >>;
+format_validation_error({error, nodes_down}) ->
+    <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>;
+format_validation_error({error, nodes_not_booted}) ->
+    <<"Some cluster nodes are not fully booted. Wait for all nodes to complete startup before migration.">>;
+format_validation_error({error, partitions_detected}) ->
+    <<"Cluster partitions detected. Resolve network partitions before migration.">>;
+format_validation_error({error, {snapshot_not_permitted_on_nodes, Nodes}}) ->
+    format_snapshot_not_permitted_error(Nodes);
+format_validation_error({error, {plugin_not_ready_on_nodes, BadNodes}}) ->
+    rqm_util:unicode_format(
+        "The queue migration plugin cannot confirm it is ready on ~b node(s): ~ts. "
+        "On each affected node, run 'rabbitmq-plugins disable rabbitmq_queue_migration' "
+        "followed by 'rabbitmq-plugins enable rabbitmq_queue_migration'.",
+        [length(BadNodes), lists:join(", ", [atom_to_list(N) || {N, _} <- BadNodes])]
+    );
+format_validation_error({error, {no_eligible_queues, #{total := 0}}}) ->
+    <<"No mirrored classic queues found in this vhost. Only durable, non-exclusive classic queues with an HA policy can be migrated.">>;
+format_validation_error({error, {no_eligible_queues, _}}) ->
+    <<"All mirrored classic queues in this vhost are unsuitable for migration.">>;
+format_validation_error({error, {no_matching_queues, _}}) ->
+    <<"No queue in queue_names is a mirrored classic queue in this vhost.">>;
+format_validation_error({error, {unsuitable_named_queues, #{not_found := []}}}) ->
+    <<"Every queue in queue_names is unsuitable for migration.">>;
+format_validation_error({error, {unsuitable_named_queues, _}}) ->
+    <<
+        "No queue in queue_names can be migrated: each is unsuitable "
+        "or is not a mirrored classic queue in this vhost."
+    >>;
+format_validation_error({error, {too_many_queues, Details}}) ->
+    format_too_many_queues_error(Details).
 
 %% Helper functions to convert check results to standardized format
 check_relaxed_checks_result() ->
@@ -1049,29 +1152,38 @@ check_queue_suitability_result(Suitability) ->
             }
     end.
 
-%% The same count as check_eligible_queue_count/1: with skip_unsuitable_queues,
-%% unsuitable and unsynchronized queues are skipped, so they do not count.
-check_queue_count_result(VHost, Opts, Synchronization, Suitability) ->
-    QueueNames = maps:get(queue_names, Opts, undefined),
-    Skipped =
-        case maps:get(skip_unsuitable_queues, Opts, false) of
-            true -> skipped_queue_records(Synchronization, Suitability);
-            false -> []
-        end,
-    EligibleCount = length(exclude_skipped(migration_queues(VHost, QueueNames), Skipped)),
-    case check_queue_count(EligibleCount, maps:get(batch_size, Opts, all), QueueNames) of
-        ok ->
+%% The outcome of check_eligible_queue_count/1, the last step of a start:
+%% at least one queue to migrate, and no more than max_queues_for_migration.
+check_queue_count_result(VHost, Opts, Skipped) ->
+    MigrationOpts = #migration_opts{
+        vhost = VHost,
+        mode = validation_only,
+        skip_unsuitable_queues = maps:get(skip_unsuitable_queues, Opts, false),
+        unsuitable_queues = Skipped,
+        queue_names = maps:get(queue_names, Opts, undefined),
+        batch_size = maps:get(batch_size, Opts, all)
+    },
+    case check_eligible_queue_count(MigrationOpts) of
+        {ok, _} ->
             #{
                 check_type => queue_count,
                 status => passed,
-                message => <<"Queue count is within the limit for one migration">>
+                message => <<"There are queues to migrate, within the limit for one migration">>
             };
-        {error, {too_many_queues, Details}} ->
+        {error, _} = Error ->
             #{
                 check_type => queue_count,
                 status => failed,
-                message => format_too_many_queues_error(Details)
+                message => format_validation_error(Error)
             }
+    end.
+
+%% The queues a start with these options would skip: with
+%% skip_unsuitable_queues, the unsuitable and unsynchronized ones.
+skipped_queues(Opts, Synchronization, Suitability) ->
+    case maps:get(skip_unsuitable_queues, Opts, false) of
+        true -> skipped_queue_records(Synchronization, Suitability);
+        false -> []
     end.
 
 skipped_queue_records(Synchronization, Suitability) ->
@@ -1097,8 +1209,8 @@ format_too_many_queues_error(#{queue_count := QueueCount, max_queues := MaxQueue
         [QueueCount, MaxQueues]
     ).
 
-check_disk_space_result(VHost, QueueNames) ->
-    case check_disk_space(VHost, QueueNames, []) of
+check_disk_space_result(VHost, QueueNames, Skipped) ->
+    case check_disk_space(VHost, QueueNames, Skipped) of
         {ok, sufficient} ->
             #{
                 check_type => disk_space,
