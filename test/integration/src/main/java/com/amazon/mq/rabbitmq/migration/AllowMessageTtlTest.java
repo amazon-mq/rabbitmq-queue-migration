@@ -3,6 +3,7 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -83,7 +84,15 @@ public class AllowMessageTtlTest {
 
       // Phase 4: Wait for completion
       logger.info("=== Phase 4: Wait for migration to complete ===");
-      waitForMigrationComplete(client, migrationId);
+      QueueMigrationClient.MigrationDetailResponse finished =
+          client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
+      if (finished.isFailed()) {
+        logger.error("Migration failed: {}", finished.getStatus());
+        throw new RuntimeException("Migration failed");
+      }
+      if (finished.isCompleted()) {
+        logger.info("Migration completed successfully");
+      }
 
       // Phase 5: Validate results
       logger.info("=== Phase 5: Validate results ===");
@@ -126,44 +135,6 @@ public class AllowMessageTtlTest {
       logger.info("Migration started with ID: {}", migrationId);
     }
     return migrationId;
-  }
-
-  private static void waitForMigrationComplete(QueueMigrationClient client, String migrationId)
-      throws Exception {
-    logger.info("Waiting for migration to complete...");
-
-    long startTime = System.currentTimeMillis();
-    long timeout = 120_000; // 2 minutes
-
-    while (System.currentTimeMillis() - startTime < timeout) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
-
-      if (details == null) {
-        Thread.sleep(2000);
-        continue;
-      }
-
-      logger.info(
-          "Migration status: {}, completed: {}/{} queues",
-          details.getStatus(),
-          details.getCompletedQueues(),
-          details.getTotalQueues());
-
-      if (details.isFailed()) {
-        logger.error("Migration failed: {}", details.getStatus());
-        throw new RuntimeException("Migration failed");
-      }
-
-      if (details.isCompleted()) {
-        logger.info("Migration completed successfully");
-        return;
-      }
-
-      Thread.sleep(2000);
-    }
-
-    throw new RuntimeException("Timeout waiting for migration to complete");
   }
 
   private static boolean validateResults(TestConfiguration config) throws Exception {

@@ -3,7 +3,6 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
@@ -14,6 +13,7 @@ import com.rabbitmq.http.client.domain.QueueInfo;
 import com.rabbitmq.http.client.domain.UserPermissions;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -205,7 +205,7 @@ public class MigrationScopeTest {
       throw new RuntimeException("Failed to get migration ID from start response");
     }
     QueueMigrationClient.MigrationDetailResponse details =
-        waitForMigrationComplete(client, migrationId);
+        client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
 
     boolean valid = true;
     if (!details.isCompleted()) {
@@ -276,7 +276,7 @@ public class MigrationScopeTest {
         logger.error("❌ Migration started in a vhost with only exclusive and transient queues");
         rejected = false;
       } catch (IOException e) {
-        rejected = noEligibleQueues(e.getMessage());
+        rejected = noEligibleQueues(e);
       }
       if (!connection.isOpen()) {
         logger.error("❌ The exclusive queue's connection was closed");
@@ -335,7 +335,7 @@ public class MigrationScopeTest {
       return false;
     } catch (IOException e) {
       String message = e.getMessage();
-      if (message == null || !message.contains("Status: 400")) {
+      if (!(e instanceof MigrationApiException api) || api.getStatusCode() != 400) {
         logger.error("❌ Expected a 400 (queue_names={}), got: {}", queueNames, message);
         return false;
       }
@@ -377,16 +377,13 @@ public class MigrationScopeTest {
     return true;
   }
 
-  private static boolean noEligibleQueues(String message) throws Exception {
-    int bodyStart = message == null ? -1 : message.indexOf("Body: ");
-    if (bodyStart >= 0) {
-      JsonNode body = new ObjectMapper().readTree(message.substring(bodyStart + 6));
-      if (body.path("total_queues").asInt(-1) == 0) {
-        logger.info("✅ Migration rejected: {}", message);
-        return true;
-      }
+  private static boolean noEligibleQueues(IOException e) {
+    JsonNode body = e instanceof MigrationApiException api ? api.getBody() : null;
+    if (body != null && body.path("total_queues").asInt(-1) == 0) {
+      logger.info("✅ Migration rejected: {}", e.getMessage());
+      return true;
     }
-    logger.error("❌ Expected a 400 with total_queues 0, got: {}", message);
+    logger.error("❌ Expected a 400 with total_queues 0, got: {}", e.getMessage());
     return false;
   }
 
@@ -403,20 +400,6 @@ public class MigrationScopeTest {
       factory.useSslProtocol(config.getSslContext());
     }
     return factory.newConnection(connectionName);
-  }
-
-  private static QueueMigrationClient.MigrationDetailResponse waitForMigrationComplete(
-      QueueMigrationClient client, String migrationId) throws Exception {
-    long deadline = System.currentTimeMillis() + 120_000;
-    while (System.currentTimeMillis() < deadline) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
-      if (details != null && (details.isCompleted() || details.isFailed())) {
-        return details;
-      }
-      Thread.sleep(2000);
-    }
-    throw new RuntimeException("Timeout waiting for migration to complete");
   }
 
   private static void deleteVhosts(TestConfiguration config) {

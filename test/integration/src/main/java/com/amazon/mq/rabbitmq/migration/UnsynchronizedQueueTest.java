@@ -8,7 +8,6 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.MessageProperties;
 import com.rabbitmq.http.client.Client;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.http.client.domain.PolicyInfo;
 import com.rabbitmq.http.client.domain.QueueInfo;
 import java.io.IOException;
@@ -127,9 +126,8 @@ public class UnsynchronizedQueueTest {
       return false;
     } catch (IOException e) {
       String message = e.getMessage();
-      int bodyStart = message == null ? -1 : message.indexOf("Body: ");
-      if (bodyStart >= 0) {
-        JsonNode body = new ObjectMapper().readTree(message.substring(bodyStart + 6));
+      JsonNode body = e instanceof MigrationApiException api ? api.getBody() : null;
+      if (body != null) {
         JsonNode queues = body.path("unsynchronized_queues");
         boolean listed = false;
         for (JsonNode queue : queues) {

@@ -101,7 +101,7 @@ public class AuthorizationTest {
       Response started = send(adminUser, adminPassword, "POST", startPath, "{}");
       check(started.status == 200, "administrator start returned " + started);
       String migrationId = mapper.readTree(started.body).path("migration_id").asText();
-      waitForStatus(migrationId, "completed");
+      waitForStatus(config.createMigrationClient(), migrationId, "completed");
 
       logger.info("=== Phase 4: Who can call each endpoint ===");
       String statusPath = "/queue-migration/status/" + migrationId;
@@ -268,21 +268,12 @@ public class AuthorizationTest {
     return migration.path("status").asText();
   }
 
-  private static void waitForStatus(String migrationId, String expected) throws Exception {
-    List<String> terminal = List.of("completed", "failed", "interrupted", "rollback_pending");
-    long deadline = System.currentTimeMillis() + 120_000;
-    String status = null;
-    while (System.currentTimeMillis() < deadline) {
-      status = storedStatus(migrationId);
-      if (expected.equals(status)) {
-        return;
-      }
-      if (terminal.contains(status)) {
-        break;
-      }
-      Thread.sleep(2000);
+  private static void waitForStatus(
+      QueueMigrationClient client, String migrationId, String expected) throws Exception {
+    String status = client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2)).getStatus();
+    if (!expected.equals(status)) {
+      throw new RuntimeException("migration " + migrationId + " ended in " + status);
     }
-    throw new RuntimeException("migration " + migrationId + " ended in " + status);
   }
 
   private static void check(boolean condition, String failure) {

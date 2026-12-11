@@ -14,6 +14,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.net.ssl.SSLContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,13 @@ import org.slf4j.LoggerFactory;
 public class QueueMigrationClient {
 
   private static final Logger logger = LoggerFactory.getLogger(QueueMigrationClient.class);
+
+  /** Statuses after which the server does no more work on a migration (see rqm.hrl). */
+  private static final Set<String> TERMINAL_STATUSES =
+      Set.of("completed", "failed", "interrupted", "rollback_pending", "rollback_completed");
+
+  /** Statuses the tests treat as a failed migration. */
+  private static final Set<String> FAILED_STATUSES = Set.of("failed", "rollback_pending");
 
   private final String baseUrl;
   private final String authHeader;
@@ -186,8 +194,7 @@ public class QueueMigrationClient {
     logger.info("Response body: {}", responseBody);
 
     if (statusCode != 200 && statusCode != 202 && statusCode != 204) {
-      throw new IOException(
-          "Failed to start migration. Status: " + statusCode + ", Body: " + responseBody);
+      throw new MigrationApiException("Failed to start migration", statusCode, responseBody);
     }
 
     return parseResponse(responseBody);
@@ -217,8 +224,7 @@ public class QueueMigrationClient {
             .build();
     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
     if (response.statusCode() != 200) {
-      throw new IOException(
-          "Check failed. Status: " + response.statusCode() + ", Body: " + response.body());
+      throw new MigrationApiException("Check failed", response.statusCode(), response.body());
     }
     return objectMapper.readTree(response.body());
   }
@@ -241,11 +247,8 @@ public class QueueMigrationClient {
     if (response.statusCode() != 200
         && response.statusCode() != 202
         && response.statusCode() != 204) {
-      throw new IOException(
-          "Failed to interrupt migration. Status: "
-              + response.statusCode()
-              + ", Body: "
-              + response.body());
+      throw new MigrationApiException(
+          "Failed to interrupt migration", response.statusCode(), response.body());
     }
 
     logger.info("Migration interrupt request completed with status: {}", response.statusCode());
@@ -269,14 +272,55 @@ public class QueueMigrationClient {
     }
 
     if (response.statusCode() != 200) {
-      throw new IOException(
-          "Failed to get migration details. Status: "
-              + response.statusCode()
-              + ", Body: "
-              + response.body());
+      throw new MigrationApiException(
+          "Failed to get migration details", response.statusCode(), response.body());
     }
 
     return parseMigrationDetails(response.body());
+  }
+
+  /**
+   * Poll the migration's details every two seconds until its status is terminal, and return the
+   * final details. A 404 (the record is created asynchronously) counts as not finished yet.
+   *
+   * @throws RuntimeException if the migration is not terminal within the timeout
+   */
+  public MigrationDetailResponse waitForMigrationComplete(String migrationId, Duration timeout)
+      throws IOException, InterruptedException {
+    logger.info("Waiting for migration {} to complete...", migrationId);
+    long deadline = System.nanoTime() + timeout.toNanos();
+    String lastStatus = null;
+    while (System.nanoTime() < deadline) {
+      MigrationDetailResponse details = getMigrationDetails(migrationId);
+      if (details != null) {
+        lastStatus = details.getStatus();
+        logger.info(
+            "Migration status: {}, completed: {}/{} queues",
+            details.getStatus(),
+            details.getCompletedQueues(),
+            details.getTotalQueues());
+        if (details.isTerminal()) {
+          return details;
+        }
+      }
+      Thread.sleep(2000);
+    }
+    throw new RuntimeException(
+        "Timeout waiting for migration "
+            + migrationId
+            + " to complete (last status: "
+            + lastStatus
+            + ")");
+  }
+
+  /** True unless the migration is still pending or in progress. */
+  static boolean isTerminalStatus(String status) {
+    return TERMINAL_STATUSES.contains(status);
+  }
+
+  /** True if the migration failed, including a failure awaiting rollback. */
+  static boolean isFailedStatus(String status) {
+    return FAILED_STATUSES.contains(status);
   }
 
   /**
@@ -297,13 +341,8 @@ public class QueueMigrationClient {
     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
     if (response.statusCode() != 200) {
-      throw new IOException(
-          "Failed to get vhost "
-              + vhostName
-              + ". Status: "
-              + response.statusCode()
-              + ", Body: "
-              + response.body());
+      throw new MigrationApiException(
+          "Failed to get vhost " + vhostName, response.statusCode(), response.body());
     }
 
     JsonNode root = objectMapper.readTree(response.body());
@@ -358,11 +397,8 @@ public class QueueMigrationClient {
     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
     if (response.statusCode() != 200) {
-      throw new IOException(
-          "Failed to get migration status. Status: "
-              + response.statusCode()
-              + ", Body: "
-              + response.body());
+      throw new MigrationApiException(
+          "Failed to get migration status", response.statusCode(), response.body());
     }
 
     return parseMigrationStatus(response.body());
@@ -569,7 +605,11 @@ public class QueueMigrationClient {
     }
 
     public boolean isFailed() {
-      return "failed".equals(status) || "rollback_pending".equals(status);
+      return isFailedStatus(status);
+    }
+
+    public boolean isTerminal() {
+      return isTerminalStatus(status);
     }
 
     public boolean isInProgress() {
@@ -649,7 +689,11 @@ public class QueueMigrationClient {
     }
 
     public boolean isFailed() {
-      return "failed".equals(status);
+      return isFailedStatus(status);
+    }
+
+    public boolean isTerminal() {
+      return isTerminalStatus(status);
     }
   }
 

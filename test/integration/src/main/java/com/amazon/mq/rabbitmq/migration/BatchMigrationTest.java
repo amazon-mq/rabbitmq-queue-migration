@@ -3,6 +3,7 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.time.Duration;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,46 +87,16 @@ public class BatchMigrationTest {
     logger.info("Migration started with ID: {}", migrationId);
 
     // Wait for completion
-    waitForMigrationComplete(client, migrationId);
-
-    return migrationId;
-  }
-
-  private static void waitForMigrationComplete(QueueMigrationClient client, String migrationId)
-      throws Exception {
-    logger.info("Waiting for migration to complete...");
-
-    long startTime = System.currentTimeMillis();
-    long timeout = 120_000; // 2 minutes
-
-    while (System.currentTimeMillis() - startTime < timeout) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
-
-      if (details == null) {
-        Thread.sleep(2000);
-        continue;
-      }
-
-      logger.info(
-          "Migration status: {}, completed: {}/{} queues",
-          details.getStatus(),
-          details.getCompletedQueues(),
-          details.getTotalQueues());
-
-      if (details.isFailed()) {
-        throw new RuntimeException("Migration failed: " + details.getStatus());
-      }
-
-      if (details.isCompleted()) {
-        logger.info("Migration completed successfully");
-        return;
-      }
-
-      Thread.sleep(2000);
+    QueueMigrationClient.MigrationDetailResponse details =
+        client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
+    if (details.isFailed()) {
+      throw new RuntimeException("Migration failed: " + details.getStatus());
+    }
+    if (details.isCompleted()) {
+      logger.info("Migration completed successfully");
     }
 
-    throw new RuntimeException("Timeout waiting for migration to complete");
+    return migrationId;
   }
 
   private static boolean validateBatchResult(

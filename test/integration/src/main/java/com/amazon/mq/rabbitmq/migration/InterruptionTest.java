@@ -3,6 +3,7 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -150,7 +151,7 @@ public class InterruptionTest {
         return false;
       }
 
-      if (details.isCompleted() || details.isInterrupted()) {
+      if (details.isTerminal()) {
         logger.error(
             "Migration finished before we could interrupt (completed {} queues)", completedCount);
         return false;
@@ -172,64 +173,46 @@ public class InterruptionTest {
       throws Exception {
     logger.info("Waiting for migration to finish after interrupt...");
 
-    long startTime = System.currentTimeMillis();
-    long timeout = 120_000; // 2 minutes
+    QueueMigrationClient.MigrationDetailResponse details =
+        client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
+    logger.info("Migration finished with status: {}", details.getStatus());
 
-    while (System.currentTimeMillis() - startTime < timeout) {
-      QueueMigrationClient.MigrationDetailResponse details =
-          client.getMigrationDetails(migrationId);
+    // Wait for all queue statuses to be finalized
+    // Poll until completed + skipped = total
+    long finalizeStart = System.currentTimeMillis();
+    long finalizeTimeout = 30_000; // 30 seconds
 
-      if (details == null) {
-        Thread.sleep(1000);
-        continue;
-      }
+    while (System.currentTimeMillis() - finalizeStart < finalizeTimeout) {
+      details = client.getMigrationDetails(migrationId);
+      if (details == null) break;
 
-      if (!details.isInProgress()) {
-        logger.info("Migration finished with status: {}", details.getStatus());
+      int skippedCount =
+          (int)
+              details.getQueueStatuses().stream()
+                  .filter(q -> "skipped".equals(q.getStatus()))
+                  .count();
+      int accountedFor = details.getCompletedQueues() + skippedCount;
 
-        // Wait for all queue statuses to be finalized
-        // Poll until completed + skipped = total
-        long finalizeStart = System.currentTimeMillis();
-        long finalizeTimeout = 30_000; // 30 seconds
+      logger.info(
+          "Waiting for queue statuses to finalize: {} completed + {} skipped = {} of {} total",
+          details.getCompletedQueues(),
+          skippedCount,
+          accountedFor,
+          details.getTotalQueues());
 
-        while (System.currentTimeMillis() - finalizeStart < finalizeTimeout) {
-          details = client.getMigrationDetails(migrationId);
-          if (details == null) break;
-
-          int skippedCount =
-              (int)
-                  details.getQueueStatuses().stream()
-                      .filter(q -> "skipped".equals(q.getStatus()))
-                      .count();
-          int accountedFor = details.getCompletedQueues() + skippedCount;
-
-          logger.info(
-              "Waiting for queue statuses to finalize: {} completed + {} skipped = {} of {} total",
-              details.getCompletedQueues(),
-              skippedCount,
-              accountedFor,
-              details.getTotalQueues());
-
-          if (accountedFor == details.getTotalQueues()) {
-            logger.info(
-                "All queue statuses finalized: {} completed + {} skipped = {} total",
-                details.getCompletedQueues(),
-                skippedCount,
-                details.getTotalQueues());
-            return;
-          }
-
-          Thread.sleep(2000);
-        }
-
-        logger.warn("Timeout waiting for queue statuses to finalize, proceeding anyway");
+      if (accountedFor == details.getTotalQueues()) {
+        logger.info(
+            "All queue statuses finalized: {} completed + {} skipped = {} total",
+            details.getCompletedQueues(),
+            skippedCount,
+            details.getTotalQueues());
         return;
       }
 
-      Thread.sleep(1000);
+      Thread.sleep(2000);
     }
 
-    logger.warn("Timeout waiting for migration to complete after interrupt");
+    logger.warn("Timeout waiting for queue statuses to finalize, proceeding anyway");
   }
 
   private static boolean validateInterruption(
