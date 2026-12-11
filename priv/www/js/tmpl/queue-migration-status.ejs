@@ -45,6 +45,17 @@ SPDX-License-Identifier: Apache-2.0
                  title="Skip queues that fail validation checks instead of blocking migration" />
         </td>
       </tr>
+      <tr>
+        <th><label for="allow_message_ttl">Allow Message TTL:</label></th>
+        <td>
+          <input type="checkbox" name="allow_message_ttl" id="allow_message_ttl"
+                 title="Migrate queues that have a queue-level message TTL instead of treating them as unsuitable" />
+          <span id="allow-message-ttl-warning" style="display: none;">
+            Forces message count tolerance to 100% for the whole migration, which disables
+            message count verification for every queue. See MESSAGE_LOSS_AND_VERIFICATION.md.
+          </span>
+        </td>
+      </tr>
       <% if (user_administrator) { %>
       <tr>
         <th><label for="tolerance">Message Count Tolerance:</label></th>
@@ -70,6 +81,17 @@ SPDX-License-Identifier: Apache-2.0
           <select name="batch_order" id="batch_order" title="Order in which to migrate queues when using batch size">
             <option value="smallest_first">Smallest first</option>
             <option value="largest_first">Largest first</option>
+          </select>
+        </td>
+      </tr>
+      <tr>
+        <th><label for="set_default_queue_type">Set Default Queue Type:</label></th>
+        <td>
+          <select name="set_default_queue_type" id="set_default_queue_type"
+                  title="After a successful migration, set the virtual host's default queue type">
+            <option value="">Leave unchanged</option>
+            <option value="quorum">quorum</option>
+            <option value="classic">classic</option>
           </select>
         </td>
       </tr>

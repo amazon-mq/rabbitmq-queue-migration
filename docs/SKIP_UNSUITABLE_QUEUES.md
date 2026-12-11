@@ -161,7 +161,7 @@ rabbitmqctl clear_policy <policy_name>
 
 **Option C:** Accept that queue cannot be migrated and handle separately
 
-**Option D:** Migrate anyway with `allow_message_ttl`. Pass `{"allow_message_ttl": true}` in the start (or check) request body to treat `message_ttl` queues as suitable instead of blocking them. This is for callers who accept that any or all messages in these queues may expire during migration. It forces the message-count `tolerance` to 100% for the whole migration, disabling message-count verification for every queue in the run (see [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md)), and the migrated quorum queue keeps its `x-message-ttl`.
+**Option D:** Migrate anyway with `allow_message_ttl`. Pass `{"allow_message_ttl": true}` in the start (or check) request body to treat `message_ttl` queues as suitable instead of blocking them. This is for callers who accept that any or all messages in these queues may expire during migration. It forces the message-count `tolerance` to 100% for the whole migration, disabling message-count verification for every queue in the run (see [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md)), and the migrated quorum queue keeps its `x-message-ttl`. In the management UI, check **Allow Message TTL**; it applies to both the compatibility check and the start.
 
 ```bash
 curl -u guest:guest -X POST \
