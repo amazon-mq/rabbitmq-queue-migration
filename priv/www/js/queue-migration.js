@@ -121,15 +121,17 @@ function rqm_render_init_status_if_applicable(req) {
 // Preserve batch size form state across page refreshes
 $(document).ready(function() {
     // Save state on any change
-    $(document).on('change', 'input[name="batch_mode"], #batch_size, #migration-vhost, #skip_unsuitable_queues, #batch_order, #tolerance', function() {
+    $(document).on('change', 'input[name="batch_mode"], #batch_size, #migration-vhost, #skip_unsuitable_queues, #allow_message_ttl, #batch_order, #tolerance, #set_default_queue_type', function() {
         localStorage.setItem('rqm_vhost', $('#migration-vhost').val() || '/');
         localStorage.setItem('rqm_skip_unsuitable', $('#skip_unsuitable_queues').is(':checked'));
+        localStorage.setItem('rqm_allow_message_ttl', $('#allow_message_ttl').is(':checked'));
         // The start-only options are rendered for administrators only
         if ($('#batch_limited').length > 0) {
             localStorage.setItem('rqm_batch_mode', $('input[name="batch_mode"]:checked').val() || 'limited');
             localStorage.setItem('rqm_batch_size', $('#batch_size').val() || '10');
             localStorage.setItem('rqm_batch_order', $('#batch_order').val() || 'smallest_first');
             localStorage.setItem('rqm_tolerance', $('#tolerance').val() || '');
+            localStorage.setItem('rqm_set_default_queue_type', $('#set_default_queue_type').val() || '');
         }
     });
 
@@ -142,6 +144,8 @@ $(document).ready(function() {
             var savedSkip = localStorage.getItem('rqm_skip_unsuitable') === 'true';
             var savedOrder = localStorage.getItem('rqm_batch_order') || 'smallest_first';
             var savedTolerance = localStorage.getItem('rqm_tolerance') || '';
+            var savedAllowTtl = localStorage.getItem('rqm_allow_message_ttl') === 'true';
+            var savedDefaultType = localStorage.getItem('rqm_set_default_queue_type') || '';
 
             if (savedMode === 'all') {
                 $('#batch_all').prop('checked', true);
@@ -153,6 +157,10 @@ $(document).ready(function() {
             $('#skip_unsuitable_queues').prop('checked', savedSkip);
             $('#batch_order').val(savedOrder);
             $('#tolerance').val(savedTolerance);
+            $('#allow_message_ttl').prop('checked', savedAllowTtl);
+            $('#allow-message-ttl-warning').toggle(savedAllowTtl);
+            $('#tolerance').prop('disabled', savedAllowTtl);
+            $('#set_default_queue_type').val(savedDefaultType);
 
             // Update input disabled state based on radio selection
             $('#batch_size').prop('disabled', $('#batch_all').is(':checked'));
@@ -167,12 +175,23 @@ $(document).on('change', 'input[name="batch_mode"]', function() {
     $('#batch_size').prop('disabled', $('#batch_all').is(':checked'));
 });
 
+// allow_message_ttl forces the tolerance to 100%, so the tolerance field has
+// no effect while it is checked.
+$(document).on('change', '#allow_message_ttl', function() {
+    var allow = $(this).is(':checked');
+    $('#allow-message-ttl-warning').toggle(allow);
+    $('#tolerance').prop('disabled', allow);
+});
+
 // The options a migration start sends. The compatibility check sends the
 // same ones, so it passes or fails as the start would.
 function rqm_migration_options() {
     var requestBody = {};
     if ($('#skip_unsuitable_queues').is(':checked')) {
         requestBody.skip_unsuitable_queues = true;
+    }
+    if ($('#allow_message_ttl').is(':checked')) {
+        requestBody.allow_message_ttl = true;
     }
     if ($('#batch_limited').is(':checked')) {
         var batchSize = parseInt($('#batch_size').val(), 10);
@@ -185,8 +204,12 @@ function rqm_migration_options() {
         requestBody.batch_order = batchOrder;
     }
     var tolerance = parseFloat($('#tolerance').val());
-    if (!isNaN(tolerance) && tolerance >= 0 && tolerance <= 100) {
+    if (!$('#tolerance').prop('disabled') && !isNaN(tolerance) && tolerance >= 0 && tolerance <= 100) {
         requestBody.tolerance = tolerance;
+    }
+    var defaultQueueType = $('#set_default_queue_type').val();
+    if (defaultQueueType) {
+        requestBody.set_default_queue_type = defaultQueueType;
     }
     return requestBody;
 }
