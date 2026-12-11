@@ -30,7 +30,10 @@
     message_ttl_opts/1,
     format_migration_error/2,
     start_with_lock/3,
-    compute_node_allocations/2
+    compute_node_allocations/2,
+    do_migration/3,
+    wait_for_migration/4,
+    stop_child/3
 ]).
 -endif.
 
@@ -1014,9 +1017,22 @@ process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Op
     ok = submit_to_worker_pool(MigrationFun),
     process_queues_for_migration(Rest, Gatherer, Opts).
 
+%% Every queue a worker takes on must report exactly one result to the
+%% gatherer, or the coordinator waits for it forever.
 do_migration(ClassicQ, Gatherer, #migration_opts{migration_id = MigrationId} = Opts) ->
     Resource = amqqueue:get_name(ClassicQ),
+    Result =
+        try
+            migrate_queue(ClassicQ, Resource, Opts)
+        catch
+            Class:Reason:Stack ->
+                worker_crashed(Resource, MigrationId, undefined, Class, Reason, Stack)
+        end,
+    ok = rqm_gatherer:in(Gatherer, Result),
+    ok = rqm_gatherer:finish(Gatherer),
+    Result.
 
+migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
     % TODO could this be a function?
     % CRITICAL: Check migration status before starting any work
     case rqm_db:is_current_status(MigrationId, in_progress) of
@@ -1027,31 +1043,25 @@ do_migration(ClassicQ, Gatherer, #migration_opts{migration_id = MigrationId} = O
                     ?LOG_INFO("rqm: skipping migration for ~ts - migration interrupted", [
                         rabbit_misc:rs(Resource)
                     ]),
-                    ok = rqm_gatherer:in(Gatherer, {aborted, Resource, interrupted}),
-                    ok = rqm_gatherer:finish(Gatherer),
-                    {aborted, interrupted};
+                    {aborted, Resource, interrupted};
                 rollback_pending ->
                     ?LOG_ERROR("rqm: aborting migration for ~ts - rollback pending", [
                         rabbit_misc:rs(Resource)
                     ]),
-                    ok = rqm_gatherer:in(Gatherer, {aborted, Resource, rollback_pending}),
-                    ok = rqm_gatherer:finish(Gatherer),
-                    {aborted, rollback_pending};
+                    {aborted, Resource, rollback_pending};
                 _ ->
                     ?LOG_ERROR(
                         "rqm: aborting migration for ~ts - overall migration no longer in progress",
                         [rabbit_misc:rs(Resource)]
                     ),
-                    ok = rqm_gatherer:in(Gatherer, {aborted, Resource, migration_stopped}),
-                    ok = rqm_gatherer:finish(Gatherer),
-                    {aborted, migration_stopped}
+                    {aborted, Resource, migration_stopped}
             end;
         true ->
             % Proceed with normal migration
-            do_migration_work(ClassicQ, Gatherer, Resource, Opts)
+            do_migration_work(ClassicQ, Resource, Opts)
     end.
 
-do_migration_work(ClassicQ, Gatherer, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
+do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
     ?LOG_DEBUG(
         "rqm: starting work on ~ts (migration ~s, node ~tp)",
         [rabbit_misc:rs(Resource), format_migration_id(MigrationId), node()]
@@ -1092,7 +1102,7 @@ do_migration_work(ClassicQ, Gatherer, Resource, #migration_opts{migration_id = M
             [rabbit_misc:rs(Resource), format_migration_id(MigrationId)]
         ),
         % Double-check migration status inside the worker process
-        _ =
+        try
             % TODO duplicated check, it seems
             case rqm_db:is_current_status(MigrationId, in_progress) of
                 false ->
@@ -1163,32 +1173,22 @@ do_migration_work(ClassicQ, Gatherer, Resource, #migration_opts{migration_id = M
                                     ])
                             end,
 
-                            ?LOG_DEBUG("rqm: marking ~ts as failed", [rabbit_misc:rs(Resource)]),
-                            {ok, _} = rqm_db:update_queue_status_failed(
-                                Resource,
-                                MigrationId,
-                                Status#queue_migration_status.started_at,
-                                Status#queue_migration_status.total_messages,
-                                Status#queue_migration_status.migrated_messages,
-                                {Class, Reason, Stack}
-                            ),
-
-                            % CRITICAL: Set migration status to rollback_pending on first failure
-                            ?LOG_CRITICAL(
-                                "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
-                                [rabbit_misc:rs(Resource)]
-                            ),
-                            ErrorReason = format_migration_error(Class, Reason),
-                            {ok, _} = rqm_db:update_migration_rollback_pending(
-                                MigrationId, ErrorReason
-                            ),
-                            ?LOG_DEBUG("rqm: migration ~tp status updated to rollback_pending", [
-                                MigrationId
-                            ]),
-
+                            ok = fail_queue(Resource, MigrationId, Status, Class, Reason, Stack),
                             PPid ! {self(), Ref, {error, Resource, {Class, Reason, Stack}}}
                     end
-            end,
+            end
+        catch
+            CrashClass:CrashReason:CrashStack ->
+                % A crash here would kill the linked worker before it reports.
+                PPid !
+                    {
+                        self(),
+                        Ref,
+                        worker_crashed(
+                            Resource, MigrationId, Status, CrashClass, CrashReason, CrashStack
+                        )
+                    }
+        end,
         unlink(PPid)
     end,
 
@@ -1199,29 +1199,103 @@ do_migration_work(ClassicQ, Gatherer, Resource, #migration_opts{migration_id = M
         "rqm: waiting for worker completion for ~ts (timeout: ~w retries)",
         [rabbit_misc:rs(Resource), rqm_config:queue_migration_timeout_retries()]
     ),
-    Result = wait_for_migration(CPid, Ref, rqm_config:queue_migration_timeout_retries()),
+    Result =
+        case
+            wait_for_migration(CPid, Ref, Resource, rqm_config:queue_migration_timeout_retries())
+        of
+            {error, _, timeout} = Timeout -> stop_child(CPid, Ref, Timeout);
+            Reported -> Reported
+        end,
 
-    % Handle result - all cases must call rqm_gatherer:in and rqm_gatherer:finish
     case Result of
-        {ok, QueueResource, QueueName} ->
-            ?LOG_DEBUG("rqm: migrated queue ~tp", [QueueName]),
-            ok = rqm_gatherer:in(Gatherer, {ok, QueueResource, QueueName}),
-            ok = rqm_gatherer:finish(Gatherer);
+        {ok, _QueueResource, QueueName} ->
+            ?LOG_DEBUG("rqm: migrated queue ~tp", [QueueName]);
+        {error, QueueResource, timeout} ->
+            ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), timeout]),
+            % The child never reported, so it has not marked the queue failed.
+            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []);
         {error, QueueResource, ErrorDetails} ->
-            ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]),
-            ok = rqm_gatherer:in(Gatherer, {error, QueueResource, ErrorDetails}),
-            ok = rqm_gatherer:finish(Gatherer);
+            ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]);
         {aborted, QueueResource, Reason} ->
-            ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
-            ok = rqm_gatherer:in(Gatherer, {aborted, QueueResource, Reason}),
-            ok = rqm_gatherer:finish(Gatherer)
+            ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason])
     end,
     Result.
 
-wait_for_migration(_CPid, _Ref, 0) ->
+%% A crash that the migration steps did not handle. Status is undefined when
+%% the crash came before the queue status record was written.
+worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
+    ?LOG_ERROR(
+        "rqm: exception in ~ts (migration ~s): ~tp:~tp",
+        [rabbit_misc:rs(Resource), format_migration_id(MigrationId), Class, Reason]
+    ),
+    ?LOG_ERROR("~tp", [Stack]),
+    ok = fail_queue(Resource, MigrationId, Status, Class, Reason, Stack),
+    {error, Resource, {Class, Reason, Stack}}.
+
+%% Kills a child that did not report in time. A child can report just before
+%% it is killed; that result is used, and taking it out of the mailbox matters
+%% because a pool worker stops on any message it does not expect. The child's
+%% messages arrive before its 'DOWN', so none can come later.
+stop_child(CPid, Ref, Timeout) ->
+    MRef = erlang:monitor(process, CPid),
+    unlink(CPid),
+    exit(CPid, kill),
+    receive
+        {'DOWN', MRef, process, CPid, _} -> ok
+    end,
+    receive
+        {CPid, Ref, Late} -> Late
+    after 0 -> Timeout
+    end.
+
+%% Marks the queue failed and the migration rollback_pending. Never raises:
+%% the caller must still report to the gatherer, and a retry would mark the
+%% queue a second time.
+fail_queue(Resource, MigrationId, Status, Class, Reason, Stack) ->
+    try
+        mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack)
+    catch
+        FailClass:FailReason ->
+            ?LOG_ERROR("rqm: could not mark ~ts as failed: ~tp:~tp", [
+                rabbit_misc:rs(Resource), FailClass, FailReason
+            ])
+    end,
+    ok.
+
+mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
+    {StartedAt, TotalMessages, MigratedMessages} =
+        case Status of
+            #queue_migration_status{
+                started_at = S, total_messages = T, migrated_messages = M
+            } ->
+                {S, T, M};
+            undefined ->
+                {undefined, 0, 0}
+        end,
+    ?LOG_DEBUG("rqm: marking ~ts as failed", [rabbit_misc:rs(Resource)]),
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource,
+        MigrationId,
+        StartedAt,
+        TotalMessages,
+        MigratedMessages,
+        {Class, Reason, Stack}
+    ),
+
+    % CRITICAL: Set migration status to rollback_pending on first failure
+    ?LOG_CRITICAL(
+        "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
+        [rabbit_misc:rs(Resource)]
+    ),
+    ErrorReason = format_migration_error(Class, Reason),
+    {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, ErrorReason),
+    ?LOG_DEBUG("rqm: migration ~tp status updated to rollback_pending", [MigrationId]),
+    ok.
+
+wait_for_migration(_CPid, _Ref, Resource, 0) ->
     ?LOG_ERROR("rqm: final do_migration timeout!"),
-    {error, timeout};
-wait_for_migration(CPid, Ref, Retries0) ->
+    {error, Resource, timeout};
+wait_for_migration(CPid, Ref, Resource, Retries0) ->
     receive
         {CPid, Ref, {ok, QueueResource, QName}} ->
             ?LOG_DEBUG("rqm: migrated queue ~tp", [QName]),
@@ -1234,11 +1308,11 @@ wait_for_migration(CPid, Ref, Retries0) ->
             {aborted, QueueResource, Reason};
         Other ->
             ?LOG_DEBUG("rqm: handled other message: ~tp", [Other]),
-            wait_for_migration(CPid, Ref, Retries0)
+            wait_for_migration(CPid, Ref, Resource, Retries0)
     after rqm_config:queue_migration_timeout_ms() ->
         Retries1 = Retries0 - 1,
         ?LOG_ERROR("rqm: do_migration timeout, retrying. Retries remaining: ~B", [Retries1]),
-        wait_for_migration(CPid, Ref, Retries1)
+        wait_for_migration(CPid, Ref, Resource, Retries1)
     end.
 
 migrate_to_tmp_qq(FinalResource, Q, #migration_opts{} = Opts) ->
