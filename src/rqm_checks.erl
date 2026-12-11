@@ -25,6 +25,9 @@
     check_active_alarms/0,
     check_memory_usage/0,
     migration_queues/2,
+    select_migration_queues/3,
+    exclude_skipped/2,
+    batch_limit/2,
     unsuitable_queue_count/1
 ]).
 
@@ -152,15 +155,59 @@ check_queue_synchronization(VHost, QueueNames) ->
 %%----------------------------------------------------------------------------
 
 %% @doc The queues a migration of this vhost would move, cluster-wide: see
-%% rqm_util:is_migratable_queue/1, limited to QueueNames when given. Every
+%% rqm_util:migration_eligibility/1, limited to QueueNames when given. Every
 %% pre-migration check uses this set, so queues the migration would not move
 %% never block it or get skipped records.
 -spec migration_queues(rabbit_types:vhost(), undefined | [binary()]) -> [amqqueue:amqqueue()].
 migration_queues(VHost, QueueNames) ->
-    AllQueues = rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-    rqm_util:filter_by_queue_names(
-        lists:filter(fun rqm_util:is_migratable_queue/1, AllQueues), QueueNames
+    select_migration_queues(
+        rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
+        QueueNames,
+        fun(_Q, _Reason) -> ok end
     ).
+
+%% @doc The queues in Queues that a migration would move, limited to
+%% QueueNames when given. OnIneligible is called with each queue that cannot
+%% be migrated and the reason. The checks and the workers both select with
+%% this, so the checks cover exactly the queues the workers move.
+-spec select_migration_queues(
+    [amqqueue:amqqueue()],
+    undefined | [binary()],
+    fun((amqqueue:amqqueue(), atom()) -> term())
+) -> [amqqueue:amqqueue()].
+select_migration_queues(Queues, QueueNames, OnIneligible) ->
+    Eligible = lists:filter(
+        fun(Q) ->
+            case rqm_util:migration_eligibility(Q) of
+                ok ->
+                    true;
+                {error, Reason} ->
+                    _ = OnIneligible(Q, Reason),
+                    false
+            end
+        end,
+        Queues
+    ),
+    rqm_util:filter_by_queue_names(Eligible, QueueNames).
+
+%% @doc Queues less those a run skips. A queue can have several
+%% unsuitable_queue records, one per issue.
+-spec exclude_skipped([amqqueue:amqqueue()], [#unsuitable_queue{}]) -> [amqqueue:amqqueue()].
+exclude_skipped(Queues, []) ->
+    Queues;
+exclude_skipped(Queues, UnsuitableQueues) ->
+    Skipped = sets:from_list(
+        [R#unsuitable_queue.resource || R <- UnsuitableQueues], [{version, 2}]
+    ),
+    [Q || Q <- Queues, not sets:is_element(amqqueue:get_name(Q), Skipped)].
+
+%% @doc The most queues a run, or a node's share of it, migrates:
+%% queue_names overrides batch_size.
+-spec batch_limit(all | pos_integer(), undefined | [binary()]) -> all | pos_integer().
+batch_limit(_BatchSize, QueueNames) when is_list(QueueNames) ->
+    all;
+batch_limit(BatchSize, undefined) ->
+    BatchSize.
 
 %% @doc Analyze the distribution of queue leaders across cluster nodes
 -spec analyze_leader_distribution([amqqueue:amqqueue()]) -> #{node() => non_neg_integer()}.
@@ -335,17 +382,7 @@ find_most_constrained_node(NodeResults) ->
 -spec estimate_migration_disk_usage(rabbit_types:vhost(), undefined | [binary()], list()) ->
     non_neg_integer().
 estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
-    AllMigratableQueues = migration_queues(VHost, QueueNames),
-
-    % Filter out unsuitable queues that will be skipped
-    UnsuitableResources = [R#unsuitable_queue.resource || R <- UnsuitableQueues],
-    MigratableQueues = lists:filter(
-        fun(Queue) ->
-            QueueResource = amqqueue:get_name(Queue),
-            not lists:member(QueueResource, UnsuitableResources)
-        end,
-        AllMigratableQueues
-    ),
+    MigratableQueues = exclude_skipped(migration_queues(VHost, QueueNames), UnsuitableQueues),
 
     QueueCount = length(MigratableQueues),
 
@@ -687,14 +724,9 @@ check_eligible_queue_count(
                 warn_unmatched_queue_names(Mode, Filtered, QueueNames),
                 Filtered
         end,
-    %% A queue can have several unsuitable_queue records, one per issue.
-    UnsuitableNames = sets:from_list(
-        [R#unsuitable_queue.resource || R <- UnsuitableQueues], [{version, 2}]
-    ),
-    {Unsuitable, Eligible} = lists:partition(
-        fun(Q) -> sets:is_element(amqqueue:get_name(Q), UnsuitableNames) end,
-        FilteredQueues
-    ),
+    Eligible = exclude_skipped(FilteredQueues, UnsuitableQueues),
+    %% Used only when no queue is eligible, so every filtered queue is unsuitable.
+    Unsuitable = FilteredQueues,
     case Eligible of
         [_ | _] ->
             case check_queue_count(length(Eligible), BatchSize, QueueNames) of
@@ -735,9 +767,9 @@ check_eligible_queue_count(
     ok | {error, {too_many_queues, map()}}.
 check_queue_count(EligibleCount, BatchSize, QueueNames) ->
     QueueCount =
-        case {BatchSize, QueueNames} of
-            {N, undefined} when is_integer(N) -> min(EligibleCount, N);
-            _ -> EligibleCount
+        case batch_limit(BatchSize, QueueNames) of
+            all -> EligibleCount;
+            N -> min(EligibleCount, N)
         end,
     MaxQueues = rqm_config:max_queues_for_migration(),
     case QueueCount > MaxQueues of
@@ -1021,13 +1053,12 @@ check_queue_suitability_result(Suitability) ->
 %% unsuitable and unsynchronized queues are skipped, so they do not count.
 check_queue_count_result(VHost, Opts, Synchronization, Suitability) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
-    Queues = migration_queues(VHost, QueueNames),
     Skipped =
         case maps:get(skip_unsuitable_queues, Opts, false) of
-            true -> skipped_queue_resources(Synchronization, Suitability);
-            false -> sets:new([{version, 2}])
+            true -> skipped_queue_records(Synchronization, Suitability);
+            false -> []
         end,
-    EligibleCount = length([Q || Q <- Queues, not sets:is_element(amqqueue:get_name(Q), Skipped)]),
+    EligibleCount = length(exclude_skipped(migration_queues(VHost, QueueNames), Skipped)),
     case check_queue_count(EligibleCount, maps:get(batch_size, Opts, all), QueueNames) of
         ok ->
             #{
@@ -1043,7 +1074,7 @@ check_queue_count_result(VHost, Opts, Synchronization, Suitability) ->
             }
     end.
 
-skipped_queue_resources(Synchronization, Suitability) ->
+skipped_queue_records(Synchronization, Suitability) ->
     Unsuitable =
         case Suitability of
             ok -> [];
@@ -1054,9 +1085,7 @@ skipped_queue_resources(Synchronization, Suitability) ->
             ok -> [];
             {error, {unsynchronized_queues, U}} -> U
         end,
-    sets:from_list(
-        [R#unsuitable_queue.resource || R <- Unsuitable ++ Unsynchronized], [{version, 2}]
-    ).
+    Unsuitable ++ Unsynchronized.
 
 %% @doc A readable reason for a too_many_queues error.
 -spec format_too_many_queues_error(map()) -> binary().
