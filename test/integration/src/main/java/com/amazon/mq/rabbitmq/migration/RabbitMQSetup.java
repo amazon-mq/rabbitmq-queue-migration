@@ -87,10 +87,11 @@ public class RabbitMQSetup {
                 "migration-test-setup-" + endpoint.getHostname() + "-" + endpoint.getPort());
         channels[i] = connections[i].createChannel();
 
-        // NOTE: intentionally NOT enabling publisher confirmations
+        // These channels only declare queues, so they don't use publisher
+        // confirmations. Publishers open their own channels with confirmations.
 
         logger.info(
-            "AMQP connection established to {}:{} vhost '{}' with confirmations enabled",
+            "AMQP connection established to {}:{} vhost '{}'",
             endpoint.getHostname(),
             endpoint.getPort(),
             endpoint.getVirtualHost());

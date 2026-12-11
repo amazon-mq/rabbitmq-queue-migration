@@ -1285,7 +1285,8 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
         {Class, Reason, Stack}
     ),
 
-    % CRITICAL: Set migration status to rollback_pending on first failure
+    % Any failed queue means the whole migration must be rolled back. Every
+    % failure sets rollback_pending; the migration keeps the last failure's error.
     ?LOG_CRITICAL(
         "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
         [rabbit_misc:rs(Resource)]
@@ -1568,8 +1569,10 @@ migrate_queue_messages_with_shovel(FinalResource, OldQ, NewQ, Phase, #migration_
         rqm_shovel:cleanup(ShovelName, VHost)
     end.
 
-%% NB:
-%% deps/rabbit/src/rabbit_amqqueue.erl
+%% NB: with relaxed_checks_on_redeclaration, a client redeclaring a migrated
+%% queue as classic is still checked against the arguments below, so
+%% convert_args/1 must keep them unchanged. From
+%% deps/rabbit/src/rabbit_amqqueue.erl:
 %%
 %% perform_limited_equivalence_checks_on_qq_redeclaration(Q, NewArgs) ->
 %%     QName = amqqueue:get_name(Q),
