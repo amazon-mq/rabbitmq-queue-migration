@@ -238,7 +238,7 @@ Unsuitable queues found (when skip mode not enabled):
 ```json
 {
   "error": "bad_request",
-  "reason": "Found 5 queue(s) with issues (too many messages, too many bytes, or unsuitable arguments)",
+  "reason": "Found 5 unsuitable queue(s). Run the compatibility check to see each queue's reasons, or start with skip_unsuitable_queues to skip them.",
   "problematic_queue_count": 5
 }
 ```

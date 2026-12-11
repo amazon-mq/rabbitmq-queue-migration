@@ -227,32 +227,13 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             }),
             ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
             {true, ReqData2, {EndpointType, Context}};
-        {error, shovel_plugin_not_enabled} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
+        {error, {unsuitable_queues, Details}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, khepri_enabled} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {unsuitable_queues, Details}} ->
-            QueueCount = rqm_checks:unsuitable_queue_count(
-                maps:get(problematic_queues, Details, [])
-            ),
-            Message = rqm_util:unicode_format(
-                "Found ~p queue(s) with issues (too many messages, too many bytes, or unsuitable arguments)",
-                [QueueCount]
-            ),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message,
-                problematic_queue_count => QueueCount
+                reason => rqm_checks:format_validation_error(Error),
+                problematic_queue_count => rqm_checks:unsuitable_queue_count(
+                    maps:get(problematic_queues, Details, [])
+                )
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, queue_leaders_imbalanced} ->
@@ -276,24 +257,6 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 reason => Message,
                 required_free_mb => RequiredMB,
                 available_for_migration_mb => AvailableMB
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {unsuitable_overflow_behavior, Details}} ->
-            QueueName = maps:get(queue_name, Details),
-            OverflowBehavior = maps:get(overflow_behavior, Details),
-            QueueNameStr = rabbit_misc:rs(QueueName),
-            Message = rqm_util:unicode_format(
-                "Cannot migrate: Queue '~s' uses overflow behavior '~s' which is unsuitable with quorum queues. "
-                "Please change the queue's overflow behavior to 'drop-head' or 'reject-publish' before migration.",
-                [QueueNameStr, OverflowBehavior]
-            ),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message,
-                queue_name => QueueNameStr,
-                unsuitable_setting => <<"x-overflow">>,
-                current_value => OverflowBehavior,
-                suggested_values => [<<"drop-head">>, <<"reject-publish">>]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {no_eligible_queues, Details}} = Error ->
@@ -347,39 +310,10 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 max_queues => MaxQueues
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, nodes_down} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
+        {error, _} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, nodes_not_booted} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {snapshot_not_permitted_on_nodes, _}} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, partitions_detected} = Error ->
-            Message = rqm_checks:format_validation_error(Error),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message
-            }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, Other} ->
-            Message = rqm_util:unicode_format("Migration validation failed: ~p", [Other]),
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => Message
+                reason => rqm_checks:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context})
     end.

@@ -164,6 +164,11 @@
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
+    validation_errors_are_readable_test/1,
+    relaxed_checks_error_names_setting_test/1,
+    memory_error_lists_nodes_test/1,
+    snapshot_in_progress_error_names_volume_test/1,
+    other_errors_keep_fallback_text_test/1,
     migration_queues_excludes_unmigratable_queues_test/1,
     migration_queues_filters_by_queue_names_test/1,
     migration_eligibility_reasons_test/1,
@@ -210,7 +215,8 @@ all() ->
         {group, queue_count_limit},
         {group, skipped_status_json},
         {group, queue_selection},
-        {group, compat_check_scope}
+        {group, compat_check_scope},
+        {group, validation_error_text}
     ].
 
 groups() ->
@@ -359,6 +365,13 @@ groups() ->
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
             plugin_not_ready_error_is_readable_test
+        ]},
+        {validation_error_text, [parallel], [
+            validation_errors_are_readable_test,
+            relaxed_checks_error_names_setting_test,
+            memory_error_lists_nodes_test,
+            snapshot_in_progress_error_names_volume_test,
+            other_errors_keep_fallback_text_test
         ]},
         {queue_selection, [], [
             select_migration_queues_reports_ineligible_test,
@@ -1688,9 +1701,12 @@ suitability_error_counts_queues_test(_Config) ->
     #migration_opts{unsuitable_queues = Unsuitable} =
         eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
     ?assertEqual(
-        <<"2 queues are unsuitable for migration. Review queue configurations.">>,
-        rqm_checks:format_queue_suitability_error(
-            {unsuitable_queues, #{problematic_queues => Unsuitable}}
+        <<
+            "Found 2 unsuitable queue(s). Run the compatibility check to see each queue's "
+            "reasons, or start with skip_unsuitable_queues to skip them."
+        >>,
+        rqm_checks:format_validation_error(
+            {error, {unsuitable_queues, #{problematic_queues => Unsuitable}}}
         )
     ).
 
@@ -2279,4 +2295,87 @@ batch_allocation_without_batch_size_test(_Config) ->
     Named = (allocation_opts(1, smallest_first))#migration_opts{queue_names = [<<"m.a">>]},
     ?assertEqual(
         [{N, all} || N <- ?ALLOC_NODES], rqm:compute_node_allocations(?ALLOC_NODES, Named)
+    ).
+
+%% Every error the validation chain returns that the start endpoint's 400
+%% takes from format_validation_error/1 has its own text, not the fallback's
+%% raw term.
+validation_errors_are_readable_test(_Config) ->
+    Errors = [
+        shovel_plugin_not_enabled,
+        khepri_enabled,
+        relaxed_checks_disabled,
+        {unsuitable_queues, #{problematic_queues => []}},
+        alarms_active,
+        {memory_usage_too_high, #{max_allowed_percent => 40, problematic_nodes => []}},
+        {snapshot_in_progress, #{}},
+        {plugin_not_ready_on_nodes, [{'a@host', starting}]},
+        {snapshot_not_permitted_on_nodes, ['a@host']},
+        nodes_down,
+        nodes_not_booted,
+        partitions_detected,
+        {no_eligible_queues, #{total => 0, unsuitable => 0}},
+        {no_matching_queues, #{specified => [<<"q">>]}},
+        {unsuitable_named_queues, #{specified => [<<"q">>], unsuitable => 1, not_found => []}},
+        {too_many_queues, #{queue_count => 2, max_queues => 1}}
+    ],
+    lists:foreach(
+        fun(Error) ->
+            Text = rqm_checks:format_validation_error({error, Error}),
+            ?assert(is_binary(Text)),
+            ?assertEqual(
+                nomatch,
+                binary:match(Text, <<"Migration validation failed">>),
+                {Error, Text}
+            )
+        end,
+        Errors
+    ).
+
+relaxed_checks_error_names_setting_test(_Config) ->
+    ?assertEqual(
+        <<
+            "quorum_queue.property_equivalence.relaxed_checks_on_redeclaration must be set to true. "
+            "It lets applications keep declaring queues as classic after they become quorum queues."
+        >>,
+        rqm_checks:format_validation_error({error, relaxed_checks_disabled})
+    ).
+
+memory_error_lists_nodes_test(_Config) ->
+    ?assertEqual(
+        <<
+            "Memory usage exceeds 40% on 2 node(s): a@host, b@host. "
+            "Reduce memory usage before migration."
+        >>,
+        rqm_checks:format_validation_error(
+            {error,
+                {memory_usage_too_high, #{
+                    max_allowed_percent => 40,
+                    problematic_nodes => [
+                        {'a@host', {ok, 55, 1, 2}}, {'b@host', {error, no_data}}
+                    ],
+                    all_results => []
+                }}}
+        )
+    ).
+
+%% rqm_snapshot gives the IDs and state as strings.
+snapshot_in_progress_error_names_volume_test(_Config) ->
+    ?assertEqual(
+        <<
+            "EBS snapshot snap-1 is in progress for volume vol-1 (state: pending). "
+            "Wait for it to complete before starting a migration."
+        >>,
+        rqm_checks:format_validation_error(
+            {error,
+                {snapshot_in_progress, #{
+                    snapshot_id => "snap-1", volume_id => "vol-1", state => "pending"
+                }}}
+        )
+    ).
+
+other_errors_keep_fallback_text_test(_Config) ->
+    ?assertEqual(
+        <<"Migration validation failed: in_progress">>,
+        rqm_checks:format_validation_error({error, in_progress})
     ).

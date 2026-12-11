@@ -188,11 +188,9 @@ handle_check_khepri_disabled({error, khepri_enabled}, _Opts) ->
 handle_check_relaxed_checks_setting({ok, enabled}, Opts) ->
     pre_migration_validation(balanced_queue_leaders, Opts);
 handle_check_relaxed_checks_setting({error, disabled}, _Opts) ->
-    ?LOG_ERROR(
-        "rqm: quorum_relaxed_checks_on_redeclaration must be set to true for migration to work properly. "
-        "This setting allows applications to continue declaring queues as classic after migration to quorum."
-    ),
-    {error, relaxed_checks_disabled}.
+    Error = {error, relaxed_checks_disabled},
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_leader_balance({ok, balanced}, Opts) ->
     pre_migration_validation(queue_synchronization, Opts);
@@ -240,14 +238,12 @@ handle_check_queue_suitability(
     ),
     UpdatedOpts = opts_add_unsuitable_queues(ProblematicQueues, Opts),
     pre_migration_validation(disk_space, UpdatedOpts);
-handle_check_queue_suitability({error, {unsuitable_queues, Details}}, _Opts) ->
-    ProblematicQueues = maps:get(problematic_queues, Details, []),
+handle_check_queue_suitability({error, {unsuitable_queues, _}} = Error, _Opts) ->
     ?LOG_ERROR(
-        "rqm: stopping migration due to unsuitable queues. "
-        "Found ~p queue(s) with issues (too many messages, too many bytes, or unsuitable arguments).",
-        [rqm_checks:unsuitable_queue_count(ProblematicQueues)]
+        "rqm: stopping migration due to unsuitable queues. ~ts",
+        [rqm_checks:format_validation_error(Error)]
     ),
-    {error, {unsuitable_queues, Details}}.
+    Error.
 
 handle_check_disk_space({ok, sufficient}, Opts) ->
     pre_migration_validation(active_alarms, Opts);

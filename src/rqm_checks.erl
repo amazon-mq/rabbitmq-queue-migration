@@ -39,7 +39,6 @@
 -export([
     check_balance/3,
     determine_insufficient_space_reason/4,
-    format_queue_suitability_error/1,
     check_queue_count_result/3,
     skipped_queues/3
 ]).
@@ -1075,25 +1074,52 @@ format_validation_error({error, {unsuitable_named_queues, _}}) ->
         "or is not a mirrored classic queue in this vhost."
     >>;
 format_validation_error({error, {too_many_queues, Details}}) ->
-    format_too_many_queues_error(Details).
+    format_too_many_queues_error(Details);
+format_validation_error({error, relaxed_checks_disabled}) ->
+    <<
+        "quorum_queue.property_equivalence.relaxed_checks_on_redeclaration must be set to true. "
+        "It lets applications keep declaring queues as classic after they become quorum queues."
+    >>;
+format_validation_error({error, alarms_active}) ->
+    <<"Active alarms detected. Resolve memory or disk alarms before migration.">>;
+format_validation_error({error, {memory_usage_too_high, Details}}) ->
+    Nodes = maps:get(problematic_nodes, Details, []),
+    rqm_util:unicode_format(
+        "Memory usage exceeds ~p% on ~b node(s): ~ts. Reduce memory usage before migration.",
+        [
+            maps:get(max_allowed_percent, Details, 0),
+            length(Nodes),
+            lists:join(", ", [atom_to_list(N) || {N, _} <- Nodes])
+        ]
+    );
+format_validation_error({error, {snapshot_in_progress, Details}}) ->
+    rqm_util:unicode_format(
+        "EBS snapshot ~ts is in progress for volume ~ts (state: ~ts). "
+        "Wait for it to complete before starting a migration.",
+        [
+            maps:get(snapshot_id, Details, "unknown"),
+            maps:get(volume_id, Details, "unknown"),
+            maps:get(state, Details, "unknown")
+        ]
+    );
+format_validation_error({error, {unsuitable_queues, Details}}) ->
+    rqm_util:unicode_format(
+        "Found ~b unsuitable queue(s). Run the compatibility check to see each queue's "
+        "reasons, or start with skip_unsuitable_queues to skip them.",
+        [unsuitable_queue_count(maps:get(problematic_queues, Details, []))]
+    );
+%% Errors without a clause above, such as in_progress, keep this text.
+format_validation_error({error, Other}) ->
+    rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
 
 %% Helper functions to convert check results to standardized format
 check_relaxed_checks_result() ->
-    case check_relaxed_checks_setting() of
-        {ok, enabled} ->
-            #{
-                check_type => relaxed_checks_setting,
-                status => passed,
-                message => <<"Relaxed checks setting is enabled">>
-            };
-        {error, disabled} ->
-            #{
-                check_type => relaxed_checks_setting,
-                status => failed,
-                message =>
-                    <<"Migration requires quorum_relaxed_checks_on_redeclaration to be set to true. This setting allows applications to continue declaring queues as classic after migration to quorum.">>
-            }
-    end.
+    Result =
+        case check_relaxed_checks_setting() of
+            {ok, enabled} = Enabled -> Enabled;
+            {error, disabled} -> {error, relaxed_checks_disabled}
+        end,
+    validation_result(relaxed_checks_setting, Result, <<"Relaxed checks setting is enabled">>).
 
 check_leader_balance_result(VHost, QueueNames) ->
     case check_leader_balance(VHost, QueueNames) of
@@ -1137,20 +1163,7 @@ check_queue_synchronization_result(Synchronization) ->
     end.
 
 check_queue_suitability_result(Suitability) ->
-    case Suitability of
-        ok ->
-            #{
-                check_type => queue_suitability,
-                status => passed,
-                message => <<"All queues are suitable for migration">>
-            };
-        {error, ErrorDetails} ->
-            #{
-                check_type => queue_suitability,
-                status => failed,
-                message => format_queue_suitability_error(ErrorDetails)
-            }
-    end.
+    validation_result(queue_suitability, Suitability, <<"All queues are suitable for migration">>).
 
 %% The outcome of check_eligible_queue_count/1, the last step of a start:
 %% at least one queue to migrate, and no more than max_queues_for_migration.
@@ -1234,67 +1247,19 @@ check_disk_space_result(VHost, QueueNames, Skipped) ->
     end.
 
 check_snapshot_not_in_progress_result() ->
-    case check_snapshot_not_in_progress() of
-        ok ->
-            #{
-                check_type => snapshot_not_in_progress,
-                status => passed,
-                message => <<"No EBS snapshots in progress">>
-            };
-        {error, {snapshot_in_progress, Details}} ->
-            #{
-                check_type => snapshot_not_in_progress,
-                status => failed,
-                message => format_snapshot_in_progress_error(Details)
-            }
-    end.
+    validation_result(
+        snapshot_not_in_progress,
+        check_snapshot_not_in_progress(),
+        <<"No EBS snapshots in progress">>
+    ).
 
 check_active_alarms_result() ->
-    case check_active_alarms() of
-        ok ->
-            #{
-                check_type => active_alarms,
-                status => passed,
-                message => <<"No active alarms">>
-            };
-        {error, alarms_active} ->
-            #{
-                check_type => active_alarms,
-                status => failed,
-                message =>
-                    <<"Active alarms detected. Resolve memory or disk alarms before migration.">>
-            }
-    end.
+    validation_result(active_alarms, check_active_alarms(), <<"No active alarms">>).
 
 check_memory_usage_result() ->
-    case check_memory_usage() of
-        {ok, sufficient} ->
-            #{
-                check_type => memory_usage,
-                status => passed,
-                message => <<"Memory usage is within acceptable limits">>
-            };
-        {error, {memory_usage_too_high, Details}} ->
-            MaxPercent = maps:get(max_allowed_percent, Details, 0),
-            #{
-                check_type => memory_usage,
-                status => failed,
-                message => rqm_util:unicode_format(
-                    "Memory usage exceeds ~p% threshold on one or more nodes.", [MaxPercent]
-                )
-            }
-    end.
-
-format_snapshot_in_progress_error(Details) ->
-    SnapshotId = maps:get(snapshot_id, Details, <<"unknown">>),
-    State = maps:get(state, Details, <<"unknown">>),
-    iolist_to_binary([
-        <<"EBS snapshot ">>,
-        SnapshotId,
-        <<" is currently in progress (state: ">>,
-        State,
-        <<"). Wait for snapshot to complete before starting migration.">>
-    ]).
+    validation_result(
+        memory_usage, check_memory_usage(), <<"Memory usage is within acceptable limits">>
+    ).
 
 %% User-friendly error message formatters with specific details
 format_leader_balance_error({imbalanced, Details}) ->
@@ -1325,14 +1290,6 @@ format_disk_space_error({insufficient_disk_space, Details}) ->
     rqm_util:unicode_format(
         "Insufficient disk space for migration. Required: ~pMB, Available: ~pMB",
         [RequiredMB, AvailableMB]
-    ).
-
-%% Enhanced queue suitability error formatting
-format_queue_suitability_error({unsuitable_queues, Details}) ->
-    QueueCount = unsuitable_queue_count(maps:get(problematic_queues, Details)),
-    rqm_util:unicode_format(
-        "~tp queues are unsuitable for migration. Review queue configurations.",
-        [QueueCount]
     ).
 
 %% @doc Count the distinct queues in a list of unsuitable_queue records. A queue
