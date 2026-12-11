@@ -2754,8 +2754,11 @@ failed_queue_keeps_rollback_metadata_test(_Config) ->
     {ok, Started} = rqm_db:update_queue_status_started(Resource, MigrationId, 10),
     Args = [{<<"x-queue-type">>, longstr, <<"classic">>}],
     {ok, _} = rqm_db:store_original_queue_metadata(Resource, MigrationId, Args, [binding]),
+    %% Verification recorded 4 messages before the queue failed. The caller
+    %% passes the counts from before the queue started, which must not win.
+    {ok, _} = rqm_db:update_queue_status_progress(Resource, MigrationId, 4),
     {ok, _} = rqm_db:update_queue_status_failed(
-        Resource, MigrationId, undefined, 10, 4, {error, boom, []}
+        Resource, MigrationId, undefined, 0, 0, {error, boom, []}
     ),
     {ok, Status} = rqm_db:get_queue_status(Resource, MigrationId),
     ?assertMatch(
@@ -2778,10 +2781,12 @@ failed_queue_without_record_test(_Config) ->
     Resource = rabbit_misc:r(<<"/">>, queue, <<"failed-no-record">>),
     MigrationId = {erlang:system_time(), node()},
     {ok, _} = rqm_db:update_queue_status_failed(
-        Resource, MigrationId, undefined, 0, 0, {error, boom, []}
+        Resource, MigrationId, undefined, 5, 2, {error, boom, []}
     ),
     ?assertMatch(
-        {ok, #queue_migration_status{status = failed, error = <<"error: boom">>}},
+        {ok, #queue_migration_status{
+            status = failed, error = <<"error: boom">>, total_messages = 5, migrated_messages = 2
+        }},
         rqm_db:get_queue_status(Resource, MigrationId)
     ).
 
