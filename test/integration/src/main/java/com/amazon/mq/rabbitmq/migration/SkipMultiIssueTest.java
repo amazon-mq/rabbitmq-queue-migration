@@ -11,8 +11,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Skips unsuitable queues that each have more than one issue. Two queues with both {@code
- * x-expires} and {@code x-message-ttl} yield four issue records, more than the one queue named in
- * {@code queue_names}, so that queue must still migrate and each skipped queue must count once.
+ * x-expires} and {@code x-message-ttl} yield four issue records, more than the one suitable queue
+ * named in {@code queue_names} with them, so that queue must still migrate and each skipped queue
+ * must count once.
  * Without {@code skip_unsuitable_queues}, the 400 must also count each queue once, and naming only
  * an unsuitable queue must say that it is unsuitable.
  */
@@ -20,7 +21,8 @@ public class SkipMultiIssueTest {
 
   private static final Logger logger = LoggerFactory.getLogger(SkipMultiIssueTest.class);
 
-  // The test setup creates at least 10 queues; the migration names one of them.
+  // The test setup creates at least 10 queues; the migration names one of them and the two
+  // unsuitable queues.
   private static final int SUITABLE_QUEUE_COUNT = 10;
   private static final int MIGRATED_QUEUE_COUNT = 1;
   private static final int UNSUITABLE_QUEUE_COUNT = 2;
@@ -55,7 +57,11 @@ public class SkipMultiIssueTest {
       }
 
       logger.info("=== Phase 4: Migrate one queue with skip_unsuitable_queues ===");
-      List<String> queueNames = List.of(config.getQueuePrefix() + "0");
+      List<String> queueNames =
+          List.of(
+              config.getQueuePrefix() + "0",
+              UNSUITABLE_QUEUE_PREFIX + "0",
+              UNSUITABLE_QUEUE_PREFIX + "1");
       String migrationId =
           client.startMigration(true, null, null, false, queueNames).getMigrationId();
       if (migrationId == null) {
