@@ -37,7 +37,7 @@
     create_skipped_queue_status/3,
     update_queue_status_started/3,
     update_queue_status_progress/3,
-    update_queue_status_completed/5,
+    update_queue_status_completed/2,
     update_queue_status_failed/6,
     get_queue_status/2,
     get_queue_statuses_for_migration/1,
@@ -339,24 +339,33 @@ update_queue_status_progress(Resource, MigrationId, CurrentMigratedMessageCount)
             {ok, UpdatedStatus}
     end.
 
-%% @doc Update queue status to completed
--spec update_queue_status_completed(
-    #resource{}, term(), erlang:timestamp() | undefined, non_neg_integer(), non_neg_integer()
-) ->
-    {ok, #queue_migration_status{}} | {error, not_found}.
-update_queue_status_completed(Resource, MigrationId, StartedAt, TotalMessages, MigratedMessages) ->
-    QueueStatus = #queue_migration_status{
-        key = {Resource, MigrationId},
-        queue_resource = Resource,
-        migration_id = MigrationId,
-        started_at = StartedAt,
+%% @doc Mark a queue completed. The record keeps everything written while the
+%% queue migrated: its start time, its message counts, including the
+%% migrated count that verification measured, and its original arguments
+%% and bindings.
+-spec update_queue_status_completed(#resource{}, term()) -> {ok, #queue_migration_status{}}.
+update_queue_status_completed(Resource, MigrationId) ->
+    Key = {Resource, MigrationId},
+    Status0 =
+        case mnesia:dirty_read(queue_migration_status, Key) of
+            [Status] ->
+                Status;
+            [] ->
+                #queue_migration_status{
+                    key = Key,
+                    queue_resource = Resource,
+                    migration_id = MigrationId,
+                    total_messages = 0,
+                    migrated_messages = 0,
+                    status = completed
+                }
+        end,
+    QueueStatus = Status0#queue_migration_status{
         completed_at = os:timestamp(),
-        total_messages = TotalMessages,
-        migrated_messages = MigratedMessages,
         status = completed,
         error = undefined
     },
-    mnesia:dirty_write(QueueStatus),
+    ok = mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
 %% @doc Update queue status to failed with specific error details

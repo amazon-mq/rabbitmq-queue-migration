@@ -463,7 +463,7 @@ curl -u guest:guest \
 - `started_at` - Queue migration start timestamp
 - `completed_at` - Queue migration completion timestamp (null if in progress)
 - `total_messages` - Total messages in queue at start
-- `migrated_messages` - Messages migrated so far
+- `migrated_messages` - Messages migrated so far. For a completed queue, the number verification counted in the quorum queue, which can be lower than `total_messages` when messages expired within `tolerance`
 - `progress_percentage` - Queue progress (0-100)
 - `error` - Error details (if status is `failed`) or the first skip reason (if status is `skipped`)
 - `skip_reasons` - Every skip reason (only if status is `skipped`)

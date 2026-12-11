@@ -204,6 +204,9 @@
     late_child_result_is_kept_test/1,
     failed_status_write_reports_once_test/1,
     aborted_worker_reports_once_test/1,
+    completed_queue_keeps_measured_count_test/1,
+    completed_queue_keeps_rollback_metadata_test/1,
+    completed_queue_without_record_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -234,7 +237,8 @@ all() ->
         {group, queue_selection},
         {group, compat_check_scope},
         {group, validation_error_text},
-        {group, worker_outcome}
+        {group, worker_outcome},
+        {group, queue_status_records}
     ].
 
 groups() ->
@@ -427,6 +431,12 @@ groups() ->
             failed_status_write_reports_once_test,
             aborted_worker_reports_once_test
         ]},
+        %% Not parallel: the tests share one Mnesia table.
+        {queue_status_records, [], [
+            completed_queue_keeps_measured_count_test,
+            completed_queue_keeps_rollback_metadata_test,
+            completed_queue_without_record_test
+        ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
             skipped_status_json_with_one_reason_test
@@ -440,9 +450,21 @@ init_per_suite(Config) ->
 end_per_suite(_Config) ->
     ok.
 
+init_per_group(queue_status_records, Config) ->
+    %% A RAM-only Mnesia with the plugin's queue status table.
+    ok = application:set_env(mnesia, dir, ?config(priv_dir, Config)),
+    ok = mnesia:start(),
+    {atomic, ok} = mnesia:create_table(queue_migration_status, [
+        {attributes, record_info(fields, queue_migration_status)},
+        {ram_copies, [node()]}
+    ]),
+    Config;
 init_per_group(_GroupName, Config) ->
     Config.
 
+end_per_group(queue_status_records, _Config) ->
+    stopped = mnesia:stop(),
+    ok;
 end_per_group(_GroupName, _Config) ->
     ok.
 
@@ -2654,3 +2676,44 @@ collect_gathered(Gatherer, Acc) ->
         empty -> lists:reverse(Acc);
         {value, V} -> collect_gathered(Gatherer, [V | Acc])
     end.
+
+%% Queue status records
+
+%% Verification records the count that reached the quorum queue. Completing
+%% the queue must keep it, not overwrite it with the total.
+completed_queue_keeps_measured_count_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"measured">>),
+    MigrationId = {erlang:system_time(), node()},
+    {ok, _} = rqm_db:update_queue_status_started(Resource, MigrationId, 10),
+    {ok, _} = rqm_db:update_queue_status_progress(Resource, MigrationId, 8),
+    {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+    {ok, Status} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertMatch(
+        #queue_migration_status{status = completed, total_messages = 10, migrated_messages = 8},
+        Status
+    ),
+    ?assertNotEqual(undefined, Status#queue_migration_status.completed_at).
+
+completed_queue_keeps_rollback_metadata_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"metadata">>),
+    MigrationId = {erlang:system_time(), node()},
+    {ok, _} = rqm_db:update_queue_status_started(Resource, MigrationId, 0),
+    Args = [{<<"x-queue-type">>, longstr, <<"classic">>}],
+    {ok, _} = rqm_db:store_original_queue_metadata(Resource, MigrationId, Args, [binding]),
+    {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+    {ok, Status} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertMatch(
+        #queue_migration_status{
+            status = completed, original_queue_args = Args, original_bindings = [binding]
+        },
+        Status
+    ).
+
+completed_queue_without_record_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"no-record">>),
+    MigrationId = {erlang:system_time(), node()},
+    {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+    ?assertMatch(
+        {ok, #queue_migration_status{status = completed}},
+        rqm_db:get_queue_status(Resource, MigrationId)
+    ).
