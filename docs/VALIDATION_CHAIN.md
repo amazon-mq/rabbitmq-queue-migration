@@ -48,6 +48,7 @@ The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the e
 **Validation Mode (`validation_only`):**
 - Returns `ok` if eligible queues exist
 - Returns `{error, no_eligible_queues}` if none; with `queue_names`, `{error, no_matching_queues}` if no named queue exists, or `{error, unsuitable_named_queues}` if every named queue is unsuitable
+- Returns `{error, too_many_queues}` if the run would migrate more than `max_queues_for_migration` queues
 - Does NOT start migration
 
 **Migration Mode (`migration`):**

@@ -414,12 +414,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_vhost/1,2,3` - Per-queue results for the queues a migration of the vhost would move (`queue_names` honoured), with the suitability check's reasons
 - `check_migration_readiness/1,2,3` - Complete migration readiness assessment; `/3` takes `rqm_checks:cluster_check_results/0`, so checking every vhost runs the cluster-wide checks once
 
-### `rqm_compat_checker_mgmt.erl`
-- `to_json/2` - Format compatibility check results for API
-- `format_migration_readiness_response/1` - Format readiness check response
-- `format_system_checks_for_ui/1` - Format system checks for web UI
-- `format_queue_checks_for_ui/1` - Format queue checks for web UI
-
 ## Configuration Parameters
 
 ### Using `rabbitmq.conf`
