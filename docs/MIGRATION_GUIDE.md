@@ -81,6 +81,18 @@ When the migration ends, all listeners are restored automatically and clients ca
 
 Because the entire broker goes offline to non-HTTP clients, plan a maintenance window. Clients with automatic reconnection will recover on their own once listeners are restored, but test that behavior before running a production migration.
 
+### The HTTP API stays available
+
+The management HTTP API, and tools built on it, keep working during a migration, and the plugin does not block calls that affect the migrating queues. A queue with messages is migrated by copying its bindings to a temporary quorum queue, shovelling its messages there, deleting the classic queue, declaring the quorum queue under the original name and shovelling the messages back. An empty queue is deleted and redeclared directly. HTTP API calls on a queue in the migrating vhost can break this:
+
+- **Declaring a queue** while its classic queue has been deleted and the quorum queue does not exist yet creates a queue the migration did not expect. The queue can end up still classic.
+- **Publishing** can lose messages. A publish while no queue of that name exists is not routed (the API reports `"routed": false`). A publish that reaches the classic queue just before it is deleted is reported as routed and then lost.
+- **Getting messages with `ack_requeue_false`, purging or deleting** a migrating queue changes its message count, so the migration's count verification fails and the migration needs a rollback.
+- **Binding changes** made after the migration copied a queue's bindings are not carried over to the quorum queue.
+- **Shovels and federation links** that connect inside the broker rather than through a listener are not stopped by the migration. That includes existing ones, so they can keep moving messages into or out of the migrating queues.
+
+Until the migration finishes, do not declare, delete, purge, get from, publish to, or change bindings on queues in the migrating vhost through the HTTP API. Pause any automation that does, and stop shovels and federation links that use those queues.
+
 ---
 
 ## Queue Eligibility
