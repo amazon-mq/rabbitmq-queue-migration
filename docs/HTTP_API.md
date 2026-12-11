@@ -199,7 +199,7 @@ curl -u guest:guest -X POST \
 > [!CAUTION]
 > Do not pass `"vhost"` in the JSON body - it will be ignored. The vhost is always read from the URL path.
 
-The body is optional. An empty body means the defaults. Any other body must be a JSON object containing only the fields above (and `vhost`, which is ignored); otherwise the request fails with `400` before any check runs. This includes invalid JSON, a body that is an array or scalar, and an unknown field such as a misspelled `queue_name`. Before 2.1.0, such a body was treated as empty, so the migration moved every eligible queue in the vhost.
+The body is optional. An empty body means the defaults. Any other body must be a JSON object containing only the fields above (and `vhost`, which is ignored); otherwise the request fails with `400` before any check runs. This includes invalid JSON, a body that is an array or scalar, and an unknown field such as a misspelled `queue_name`. Before 2.1.0, invalid JSON and a body that wasn't an object were treated as empty, and unknown fields were ignored, so a misspelled `queue_name` migrated every eligible queue in the vhost.
 
 **Response (200 OK):**
 ```json
