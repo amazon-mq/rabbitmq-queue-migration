@@ -549,25 +549,66 @@ read_body(true, ReqData) ->
     {ok, Body, _} = cowboy_req:read_body(ReqData),
     decode_body(Body).
 
-decode_body(<<>>) ->
-    empty;
+%% An empty body means the defaults. Any other body must be a JSON object,
+%% so a malformed request can't fall back to migrating the whole vhost.
 decode_body(Body) ->
-    try_decode_json(rabbit_json:try_decode(Body)).
+    case is_blank(Body) of
+        true -> empty;
+        false -> try_decode_json(rabbit_json:try_decode(Body))
+    end.
+
+%% Bytewise, so a body that isn't valid UTF-8 can't crash the handler.
+is_blank(Body) ->
+    <<<<C>> || <<C>> <= Body, not lists:member(C, " \t\r\n")>> =:= <<>>.
 
 try_decode_json({ok, Json}) when is_map(Json) ->
     {ok, Json};
-try_decode_json(_) ->
-    empty.
+try_decode_json({ok, _}) ->
+    {error, <<"Request body must be a JSON object">>};
+try_decode_json({error, _}) ->
+    {error, <<"Request body is not valid JSON">>}.
 
 maybe_parse_json_body(Opts, {ok, Json}) ->
     parse_all_options(Opts, Json);
 maybe_parse_json_body(Opts, empty) ->
-    {ok, Opts}.
+    {ok, Opts};
+maybe_parse_json_body(_Opts, {error, _} = Error) ->
+    Error.
 
 %% Validate and apply every option in turn, stopping at the first invalid
 %% value. An absent option keeps its default; a present-but-invalid value is
 %% rejected so misuse fails loudly rather than being silently ignored.
 parse_all_options(Opts0, Json) ->
+    case unknown_options(Json) of
+        [] -> parse_known_options(Opts0, Json);
+        Unknown -> {error, unknown_options_reason(Unknown)}
+    end.
+
+%% The options a request body may contain. "vhost" is accepted and ignored:
+%% the vhost always comes from the URL path.
+option_keys() ->
+    [
+        <<"skip_unsuitable_queues">>,
+        <<"batch_size">>,
+        <<"batch_order">>,
+        <<"queue_names">>,
+        <<"tolerance">>,
+        <<"allow_message_ttl">>,
+        <<"set_default_queue_type">>
+    ].
+
+unknown_options(Json) ->
+    lists:sort(maps:keys(Json) -- [<<"vhost">> | option_keys()]).
+
+unknown_options_reason(Unknown) ->
+    iolist_to_binary([
+        <<"Unknown option(s): ">>,
+        lists:join(<<", ">>, Unknown),
+        <<". Valid options: ">>,
+        lists:join(<<", ">>, option_keys())
+    ]).
+
+parse_known_options(Opts0, Json) ->
     Parsers = [
         fun parse_skip_unsuitable_queues/2,
         fun parse_batch_size/2,
@@ -618,8 +659,13 @@ parse_queue_names(Json, Opts) ->
         undefined ->
             {ok, Opts};
         Names when is_list(Names) ->
-            QueueNames = [rqm_util:to_unicode(N) || N <- Names],
-            {ok, Opts#{queue_names => QueueNames}};
+            case lists:all(fun is_binary/1, Names) of
+                true ->
+                    QueueNames = [rqm_util:to_unicode(N) || N <- Names],
+                    {ok, Opts#{queue_names => QueueNames}};
+                false ->
+                    invalid_option(<<"queue_names">>, <<"must be a list of strings">>)
+            end;
         _ ->
             invalid_option(<<"queue_names">>, <<"must be a list of queue names">>)
     end.

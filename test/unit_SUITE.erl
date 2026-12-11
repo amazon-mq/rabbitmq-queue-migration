@@ -2417,8 +2417,13 @@ request_body_object_test(_Config) ->
     ).
 
 request_body_invalid_json_test(_Config) ->
-    {error, Reason} = rqm_mgmt:decode_body(<<"{\"queue_names\": [\"a\"]">>),
-    ?assertNotEqual(nomatch, binary:match(Reason, <<"JSON">>)).
+    lists:foreach(
+        fun(Body) ->
+            {error, Reason} = rqm_mgmt:decode_body(Body),
+            ?assertNotEqual(nomatch, binary:match(Reason, <<"JSON">>))
+        end,
+        [<<"{\"queue_names\": [\"a\"]">>, <<255, 254, " ">>]
+    ).
 
 request_body_not_object_test(_Config) ->
     lists:foreach(

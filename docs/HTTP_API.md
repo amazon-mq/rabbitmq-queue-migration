@@ -199,6 +199,8 @@ curl -u guest:guest -X POST \
 > [!CAUTION]
 > Do not pass `"vhost"` in the JSON body - it will be ignored. The vhost is always read from the URL path.
 
+The body is optional. An empty body means the defaults. Any other body must be a JSON object containing only the fields above (and `vhost`, which is ignored); otherwise the request fails with `400` before any check runs. This includes invalid JSON, a body that is an array or scalar, and an unknown field such as a misspelled `queue_name`. Before 2.1.0, such a body was treated as empty, so the migration moved every eligible queue in the vhost.
+
 **Response (200 OK):**
 ```json
 {
@@ -225,6 +227,16 @@ Invalid option value (any request body option that is present but has an invalid
   "reason": "Invalid value for option 'allow_message_ttl': must be a boolean"
 }
 ```
+
+Unknown option:
+```json
+{
+  "error": "bad_request",
+  "reason": "Unknown option(s): queue_name. Valid options: skip_unsuitable_queues, batch_size, batch_order, queue_names, tolerance, allow_message_ttl, set_default_queue_type"
+}
+```
+
+A body that isn't valid JSON gets the reason `Request body is not valid JSON`, and one that isn't a JSON object gets `Request body must be a JSON object`.
 
 Shovel plugin not enabled:
 ```json
@@ -539,7 +551,7 @@ POST /api/queue-migration/check/:vhost
 
 **Request Body Fields:**
 
-The check endpoint accepts the **same** request body options as the start endpoints (`skip_unsuitable_queues`, `tolerance`, `batch_size`, `batch_order`, `queue_names`, `allow_message_ttl`, `set_default_queue_type`) and validates them the same way (an invalid option value returns `400`, see below). This is deliberate: a compatibility check passes or fails exactly as the actual migration would for the same options. Note that `set_default_queue_type` has no effect on a check, since a check does not modify the vhost. The options most relevant to a check are:
+The check endpoint accepts the **same** request body options as the start endpoints (`skip_unsuitable_queues`, `tolerance`, `batch_size`, `batch_order`, `queue_names`, `allow_message_ttl`, `set_default_queue_type`) and validates them the same way (an invalid option value, an unknown option, or a body that isn't a JSON object returns `400`, see below). This is deliberate: a compatibility check passes or fails exactly as the actual migration would for the same options. Note that `set_default_queue_type` has no effect on a check, since a check does not modify the vhost. The options most relevant to a check are:
 
 - `skip_unsuitable_queues` (optional, boolean) - When `true`, unsuitable queues are shown as informational and don't affect overall readiness. Defaults to `false`.
 - `allow_message_ttl` (optional, boolean) - When `true`, queues with a queue-level message TTL are reported as suitable rather than unsuitable, matching how a migration started with the same option would treat them. Defaults to `false`.

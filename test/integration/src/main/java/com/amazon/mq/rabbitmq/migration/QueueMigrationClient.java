@@ -229,6 +229,24 @@ public class QueueMigrationClient {
     return objectMapper.readTree(response.body());
   }
 
+  /**
+   * Posts a raw body to the start or check endpoint ("start" or "check") for this client's vhost,
+   * and returns the response whatever its status.
+   */
+  public HttpResponse<String> postRawBody(String endpoint, String body)
+      throws IOException, InterruptedException {
+    String encodedVhost = URLEncoder.encode(vhost, StandardCharsets.UTF_8);
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/queue-migration/" + endpoint + "/" + encodedVhost))
+            .header("Authorization", authHeader)
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(body))
+            .timeout(Duration.ofSeconds(60))
+            .build();
+    return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+  }
+
   /** Interrupt an in-progress migration */
   public void interruptMigration(String migrationId) throws IOException, InterruptedException {
     logger.info("Interrupting migration: {}", migrationId);
