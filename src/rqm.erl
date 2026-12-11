@@ -953,11 +953,9 @@ start_migration_on_node(
 
     % The same selection as the pre-migration checks, scoped to the queues
     % led from this node. Skipped queues are the ones the checks recorded.
-    AllQueues = [
-        Q
-     || Q <- rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-        amqqueue:qnode(Q) =:= node()
-    ],
+    % Only durable queues can be migrated, so read the durable queues, as
+    % before: reading every queue would log a warning for each transient one.
+    AllQueues = rabbit_db_queue:get_all_by_type_and_node(VHost, rabbit_classic_queue, node()),
     SelectedQueues = rqm_checks:select_migration_queues(
         AllQueues, QueueNames, fun log_ineligible_queue/2
     ),

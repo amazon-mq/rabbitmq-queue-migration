@@ -147,6 +147,7 @@
     exclude_skipped_test/1,
     batch_limit_test/1,
     node_selects_local_unskipped_queues_test/1,
+    node_reads_only_durable_queues_test/1,
     node_queue_names_override_batch_size_test/1,
     node_applies_batch_size_test/1,
     skipped_records_written_before_preparation_test/1,
@@ -341,6 +342,7 @@ groups() ->
             exclude_skipped_test,
             batch_limit_test,
             node_selects_local_unskipped_queues_test,
+            node_reads_only_durable_queues_test,
             node_queue_names_override_batch_size_test,
             node_applies_batch_size_test,
             skipped_records_written_before_preparation_test
@@ -1562,6 +1564,15 @@ mock_classic_queues(Queues) ->
     ok = meck:new(rqm_db_queue, [no_link]),
     ok = meck:expect(
         rqm_db_queue, get_all_by_vhost_and_type, fun(<<"/">>, rabbit_classic_queue) -> Queues end
+    ),
+    %% The workers read the durable queues led from their node.
+    ok = meck:new(rabbit_db_queue, [non_strict, no_link]),
+    ok = meck:expect(
+        rabbit_db_queue,
+        get_all_by_type_and_node,
+        fun(<<"/">>, rabbit_classic_queue, Node) ->
+            [Q || Q <- Queues, amqqueue:is_durable(Q), amqqueue:qnode(Q) =:= Node]
+        end
     ).
 
 %% A classic queue in vhost "/". Options: `durable` (default true),
@@ -1978,6 +1989,22 @@ node_selects_local_unskipped_queues_test(_Config) ->
         eligible_count_opts(undefined, [<<"m.skipped">>]),
     Opts = node_opts(#migration_opts{vhost = <<"/">>, unsuitable_queues = Unsuitable}),
     ?assertEqual({ok, [<<"m.local">>]}, run_node_selection(all, Opts)).
+
+%% A worker never sees a transient queue, so it does not log one as skipped.
+node_reads_only_durable_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.local">>, #{leader => node()}),
+        scope_queue(<<"t.local">>, #{leader => node(), durable => false})
+    ]),
+    Opts = node_opts(#migration_opts{vhost = <<"/">>}),
+    ?assertEqual({ok, [<<"m.local">>]}, run_node_selection(all, Opts)),
+    ?assertEqual(0, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')),
+    ?assertEqual(
+        1,
+        meck:num_calls(
+            rabbit_db_queue, get_all_by_type_and_node, [<<"/">>, rabbit_classic_queue, node()]
+        )
+    ).
 
 node_queue_names_override_batch_size_test(_Config) ->
     mock_classic_queues([
