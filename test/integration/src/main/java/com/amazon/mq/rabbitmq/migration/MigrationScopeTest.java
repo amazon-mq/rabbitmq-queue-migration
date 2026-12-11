@@ -14,8 +14,10 @@ import com.rabbitmq.http.client.domain.UserPermissions;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,6 +52,9 @@ public class MigrationScopeTest {
   private static final String CHECK_VHOST = "test-scope-check";
   private static final String CHECK_PLAIN_QUEUE = "test.scope.plain";
   private static final String CHECK_EXPIRES_QUEUE = "test.scope.ha-all.expires";
+  private static final String BATCH_VHOST = "test-scope-batch";
+  private static final String BATCH_QUEUE_PREFIX = "test.scope.ha-all.batch.";
+  private static final int BATCH_QUEUE_COUNT = 3;
 
   public static void main(String[] args) {
     TestConfiguration config = null;
@@ -86,8 +91,17 @@ public class MigrationScopeTest {
       logger.info("=== Phase 5: The check agrees with a start that skips every queue ===");
       boolean allSkipped = checkAgreesWhenEveryQueueIsSkipped(config);
 
+      logger.info("=== Phase 6: A batch whose queues are all led by one node ===");
+      boolean batchFollowsLeaders = batchFollowsLeaders(config);
+
       passed =
-          checkWithoutSkip && withoutSkip && checkWithSkip && withSkip && exclusive && allSkipped;
+          checkWithoutSkip
+              && withoutSkip
+              && checkWithSkip
+              && withSkip
+              && exclusive
+              && allSkipped
+              && batchFollowsLeaders;
     } catch (Exception e) {
       logger.error("❌ Migration scope test failed", e);
     } finally {
@@ -387,6 +401,96 @@ public class MigrationScopeTest {
     return false;
   }
 
+  /**
+   * Every queue in the vhost is led by the last node, which does not receive the HTTP request. A
+   * run with batch_size 1 must still migrate exactly one queue (#185).
+   */
+  private static boolean batchFollowsLeaders(TestConfiguration config) throws Exception {
+    int leaderNode = config.getNodeCount() - 1;
+    if (leaderNode == 0) {
+      logger.info("Skipping: the cluster has a single node");
+      return true;
+    }
+    Client httpClient = config.createHttpClient();
+    String user = config.getAmqpEndpoint(0).getUsername();
+    httpClient.createVhost(BATCH_VHOST);
+    httpClient.updatePermissions(BATCH_VHOST, user, new UserPermissions(".*", ".*", ".*"));
+    PolicyInfo policy = new PolicyInfo();
+    policy.setVhost(BATCH_VHOST);
+    policy.setName("test-ha-policy");
+    policy.setPattern("ha-all");
+    policy.setApplyTo("queues");
+    policy.setPriority(1);
+    policy.setDefinition(Map.of("ha-mode", "all"));
+    httpClient.declarePolicy(BATCH_VHOST, policy.getName(), policy);
+
+    try (Connection connection = connect(config, leaderNode, BATCH_VHOST, "migration-scope-batch");
+        Channel channel = connection.createChannel()) {
+      for (int i = 0; i < BATCH_QUEUE_COUNT; i++) {
+        String queue = BATCH_QUEUE_PREFIX + i;
+        channel.queueDeclare(
+            queue,
+            true,
+            false,
+            false,
+            Map.of("x-queue-type", "classic", "x-queue-master-locator", "client-local"));
+        for (int m = 0; m < 5; m++) {
+          channel.basicPublish("", queue, null, ("message " + m).getBytes());
+        }
+      }
+    }
+    Thread.sleep(2000);
+
+    Set<String> leaders = new HashSet<>();
+    for (QueueInfo queue : httpClient.getQueues(BATCH_VHOST)) {
+      leaders.add(queue.getNode());
+    }
+    logger.info("Queue leaders in {}: {}", BATCH_VHOST, leaders);
+
+    QueueMigrationClient client =
+        new QueueMigrationClient(
+            config.getHttpHost(),
+            config.getHttpPort(),
+            user,
+            config.getAmqpEndpoint(0).getPassword(),
+            BATCH_VHOST,
+            config.getSslContext());
+    String migrationId;
+    try {
+      migrationId = client.startMigration(false, 1, null, false, null).getMigrationId();
+    } catch (IOException e) {
+      logger.error("❌ Batch migration rejected: {}", e.getMessage());
+      return false;
+    }
+    QueueMigrationClient.MigrationDetailResponse details =
+        client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
+
+    boolean valid = true;
+    if (!details.isCompleted()) {
+      logger.error("❌ Expected status 'completed', got '{}'", details.getStatus());
+      valid = false;
+    }
+    if (details.getTotalQueues() != 1 || details.getCompletedQueues() != 1) {
+      logger.error(
+          "❌ Expected 1 of 1 queues migrated, got {} of {}",
+          details.getCompletedQueues(),
+          details.getTotalQueues());
+      valid = false;
+    }
+    long quorum =
+        httpClient.getQueues(BATCH_VHOST).stream()
+            .filter(q -> "quorum".equals(q.getType()))
+            .count();
+    if (quorum != 1) {
+      logger.error("❌ Expected 1 quorum queue in {}, found {}", BATCH_VHOST, quorum);
+      valid = false;
+    }
+    if (valid) {
+      logger.info("✅ batch_size 1 migrated one queue led by {}", leaders);
+    }
+    return valid;
+  }
+
   private static Connection connect(
       TestConfiguration config, int node, String vhost, String connectionName) throws Exception {
     AmqpEndpoint endpoint = config.getAmqpEndpoint(node);
@@ -406,7 +510,7 @@ public class MigrationScopeTest {
     if (config == null) {
       return;
     }
-    for (String vhost : List.of(EXCLUSIVE_VHOST, CHECK_VHOST)) {
+    for (String vhost : List.of(EXCLUSIVE_VHOST, CHECK_VHOST, BATCH_VHOST)) {
       try {
         config.createHttpClient().deleteVhost(vhost);
       } catch (Exception e) {
