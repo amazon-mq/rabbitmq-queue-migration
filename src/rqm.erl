@@ -360,7 +360,7 @@ start_with_lock(
     } = Opts
 ) ->
     %% Create migration record FIRST so failures are always tracked
-    SkippedCount = length(UnsuitableQueues),
+    SkippedCount = length(lists:usort([R#unsuitable_queue.resource || R <- UnsuitableQueues])),
     {ok, _} = rqm_db:create_migration(
         MigrationId,
         VHost,
