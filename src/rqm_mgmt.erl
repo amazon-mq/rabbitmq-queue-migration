@@ -351,6 +351,18 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 not_found => NotFound
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {unsynchronized_queues, QueueNames}} ->
+            Message = rqm_util:unicode_format(
+                "~p queue(s) have mirrors that are not synchronized. Wait for them to "
+                "synchronize, or start with skip_unsuitable_queues to skip them.",
+                [length(QueueNames)]
+            ),
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => Message,
+                unsynchronized_queues => QueueNames
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, nodes_down} ->
             Message =
                 <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>,
