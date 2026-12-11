@@ -29,7 +29,8 @@
 -export([
     message_ttl_opts/1,
     format_migration_error/2,
-    start_with_lock/3
+    start_with_lock/3,
+    compute_node_allocations/2
 ]).
 -endif.
 

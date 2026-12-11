@@ -148,6 +148,12 @@
     batch_limit_test/1,
     node_selects_local_unskipped_queues_test/1,
     node_reads_only_durable_queues_test/1,
+    batch_allocation_follows_leaders_test/1,
+    batch_allocation_splits_evenly_test/1,
+    batch_allocation_gives_spare_to_other_nodes_test/1,
+    batch_allocation_excludes_skipped_queues_test/1,
+    batch_allocation_caps_at_eligible_queues_test/1,
+    batch_allocation_without_batch_size_test/1,
     node_queue_names_override_batch_size_test/1,
     node_applies_batch_size_test/1,
     skipped_records_written_before_preparation_test/1,
@@ -360,6 +366,12 @@ groups() ->
             batch_limit_test,
             node_selects_local_unskipped_queues_test,
             node_reads_only_durable_queues_test,
+            batch_allocation_follows_leaders_test,
+            batch_allocation_splits_evenly_test,
+            batch_allocation_gives_spare_to_other_nodes_test,
+            batch_allocation_excludes_skipped_queues_test,
+            batch_allocation_caps_at_eligible_queues_test,
+            batch_allocation_without_batch_size_test,
             node_queue_names_override_batch_size_test,
             node_applies_batch_size_test,
             skipped_records_written_before_preparation_test
@@ -2192,4 +2204,79 @@ plugin_not_ready_error_is_readable_test(_Config) ->
                     {'a@host', starting}, {'b@host', {rpc_error, timeout}}
                 ]}}
         )
+    ).
+
+%% Batch allocation: the coordinator splits the batch evenly across the
+%% nodes, capped at the queues each node leads, so a batch never misses every
+%% leader and leaders stay balanced between batches.
+
+-define(ALLOC_NODES, ['a@host', 'b@host', 'c@host']).
+
+allocation_opts(BatchSize, BatchOrder) ->
+    #migration_opts{vhost = <<"/">>, batch_size = BatchSize, batch_order = BatchOrder}.
+
+led_by(Node, Count) ->
+    [
+        scope_queue(<<"m.", (atom_to_binary(Node))/binary, ".", (integer_to_binary(I))/binary>>, #{
+            leader => Node
+        })
+     || I <- lists:seq(1, Count)
+    ].
+
+batch_allocation_follows_leaders_test(_Config) ->
+    mock_classic_queues([scope_queue(N, #{leader => 'c@host'}) || N <- [<<"m.0">>, <<"m.1">>]]),
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 0}, {'c@host', 1}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(1, smallest_first))
+    ).
+
+%% When every node leads enough queues, the split is the same as 2.0.0's.
+batch_allocation_splits_evenly_test(_Config) ->
+    mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 5) ++ led_by('c@host', 5)),
+    ?assertEqual(
+        [{'a@host', 4}, {'b@host', 3}, {'c@host', 3}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
+    ).
+
+%% A node's unused share goes to the nodes that lead more queues.
+batch_allocation_gives_spare_to_other_nodes_test(_Config) ->
+    mock_classic_queues(led_by('b@host', 1) ++ led_by('c@host', 5)),
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 1}, {'c@host', 3}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, largest_first))
+    ).
+
+batch_allocation_excludes_skipped_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{leader => 'a@host'}),
+        scope_queue(<<"m.b">>, #{leader => 'b@host'})
+    ]),
+    #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(undefined, [<<"m.a">>]),
+    Opts = (allocation_opts(1, smallest_first))#migration_opts{unsuitable_queues = Skipped},
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 1}, {'c@host', 0}],
+        rqm:compute_node_allocations(?ALLOC_NODES, Opts)
+    ).
+
+batch_allocation_caps_at_eligible_queues_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{leader => 'a@host'}),
+        scope_queue(<<"m.c1">>, #{leader => 'c@host'}),
+        scope_queue(<<"m.c2">>, #{leader => 'c@host'}),
+        scope_queue(<<"p.c">>, #{leader => 'c@host', mirrored => false})
+    ]),
+    ?assertEqual(
+        [{'a@host', 1}, {'b@host', 0}, {'c@host', 2}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
+    ).
+
+%% Without batch_size, or with queue_names, every node migrates all its queues.
+batch_allocation_without_batch_size_test(_Config) ->
+    ?assertEqual(
+        [{N, all} || N <- ?ALLOC_NODES],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(all, smallest_first))
+    ),
+    Named = (allocation_opts(1, smallest_first))#migration_opts{queue_names = [<<"m.a">>]},
+    ?assertEqual(
+        [{N, all} || N <- ?ALLOC_NODES], rqm:compute_node_allocations(?ALLOC_NODES, Named)
     ).
