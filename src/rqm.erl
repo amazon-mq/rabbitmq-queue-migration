@@ -1326,7 +1326,7 @@ tmp_qq_to_qq(FinalResource, Q, #migration_opts{} = Opts) ->
     RemoveTmpPrefixFun = fun rqm_queue_naming:remove_temp_prefix/2,
     migrate(FinalResource, Q, RemoveTmpPrefixFun, phase_two, Opts).
 
-migrate_empty_queue_fast_path(ClassicQ, Resource, Status, #migration_opts{
+migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
     migration_id = MigrationId
 }) ->
     ?LOG_DEBUG("rqm: fast-path migration for empty ~ts", [rabbit_misc:rs(Resource)]),
@@ -1387,19 +1387,8 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, Status, #migration_opts{
      || B <- FilteredBindings
     ],
 
-    % Update queue status to completed
     ?LOG_DEBUG("rqm: marking empty ~ts as completed", [rabbit_misc:rs(Resource)]),
-    {ok, _} = rqm_db:update_queue_status_completed(
-        Resource,
-        MigrationId,
-        Status#queue_migration_status.started_at,
-        % total_messages
-        0,
-        % migrated_messages
-        0
-    ),
-
-    {ok, _} = rqm_db:update_migration_completed_count(Status#queue_migration_status.migration_id),
+    ok = complete_queue(Resource, MigrationId),
 
     ?LOG_DEBUG("rqm: fast-path migration completed for ~ts", [rabbit_misc:rs(Resource)]),
     {ok, NewQ}.
@@ -1430,17 +1419,16 @@ migrate_with_messages(ClassicQ, Resource, Status, #migration_opts{} = Opts) ->
     ),
 
     ?LOG_DEBUG("rqm: marking ~ts as completed", [rabbit_misc:rs(Resource)]),
-    {ok, _} = rqm_db:update_queue_status_completed(
-        Resource,
-        Status#queue_migration_status.migration_id,
-        Status#queue_migration_status.started_at,
-        Status#queue_migration_status.total_messages,
-        Status#queue_migration_status.total_messages
-    ),
-
-    {ok, _} = rqm_db:update_migration_completed_count(Status#queue_migration_status.migration_id),
+    ok = complete_queue(Resource, Status#queue_migration_status.migration_id),
 
     {ok, QuorumQ1}.
+
+%% Marks a migrated queue completed and counts it. The status record keeps
+%% the migrated count that verification measured.
+complete_queue(Resource, MigrationId) ->
+    {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+    {ok, _} = rqm_db:update_migration_completed_count(MigrationId),
+    ok.
 
 migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = MigrationId} = Opts) ->
     Resource = amqqueue:get_name(Q),
