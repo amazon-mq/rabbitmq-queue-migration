@@ -30,6 +30,8 @@ import org.slf4j.LoggerFactory;
  *   <li>With {@code skip_unsuitable_queues}, those queues must not get skipped records.
  *   <li>A vhost whose only queues are exclusive or transient must get a 400 before any client
  *       connection is closed.
+ *   <li>The compatibility check must agree with each start: ready when the start succeeds, not
+ *       ready when it returns 400, listing only the queues the migration would move.
  * </ul>
  */
 public class MigrationScopeTest {
@@ -45,6 +47,9 @@ public class MigrationScopeTest {
   private static final String EXCLUSIVE_VHOST = "test-scope-exclusive";
   private static final String EXCLUSIVE_QUEUE = "test.scope.ha-all.exclusive";
   private static final String TRANSIENT_QUEUE = "test.scope.ha-all.transient";
+  private static final String CHECK_VHOST = "test-scope-check";
+  private static final String CHECK_PLAIN_QUEUE = "test.scope.plain";
+  private static final String CHECK_EXPIRES_QUEUE = "test.scope.ha-all.expires";
 
   public static void main(String[] args) {
     TestConfiguration config = null;
@@ -66,19 +71,28 @@ public class MigrationScopeTest {
 
       logger.info("=== Phase 2: Migrate one named queue without skip_unsuitable_queues ===");
       assertStillUnsynchronized(config);
-      boolean withoutSkip = migratesOnlyNamedQueue(client, config.getQueuePrefix() + "0", false);
+      String queue0 = config.getQueuePrefix() + "0";
+      boolean checkWithoutSkip = checkAgrees(client, false, List.of(queue0), true, 1);
+      boolean withoutSkip = migratesOnlyNamedQueue(client, queue0, false);
 
       logger.info("=== Phase 3: Migrate one named queue with skip_unsuitable_queues ===");
-      boolean withSkip = migratesOnlyNamedQueue(client, config.getQueuePrefix() + "1", true);
+      String queue1 = config.getQueuePrefix() + "1";
+      boolean checkWithSkip = checkAgrees(client, true, List.of(queue1), true, 1);
+      boolean withSkip = migratesOnlyNamedQueue(client, queue1, true);
 
       logger.info("=== Phase 4: Vhost with only an exclusive and a transient queue ===");
       boolean exclusive = rejectsExclusiveOnlyVhost(config);
 
-      passed = withoutSkip && withSkip && exclusive;
+      logger.info("=== Phase 5: The check agrees with a start that skips every queue ===");
+      boolean allSkipped = checkAgreesWhenEveryQueueIsSkipped(config);
+
+      passed =
+          checkWithoutSkip && withoutSkip && checkWithSkip && withSkip && exclusive && allSkipped;
     } catch (Exception e) {
       logger.error("❌ Migration scope test failed", e);
     } finally {
       deletePolicy(config);
+      deleteVhosts(config);
     }
     if (passed) {
       logger.info("✅ Migration scope test passed!");
@@ -255,6 +269,7 @@ public class MigrationScopeTest {
               config.getAmqpEndpoint(0).getPassword(),
               EXCLUSIVE_VHOST,
               config.getSslContext());
+      boolean checked = checkAgrees(client, false, null, false, 0);
       boolean rejected;
       try {
         client.startMigration(false);
@@ -267,8 +282,99 @@ public class MigrationScopeTest {
         logger.error("❌ The exclusive queue's connection was closed");
         return false;
       }
-      return rejected;
+      return checked && rejected;
     }
+  }
+
+  /**
+   * A non-mirrored queue and a mirrored queue with x-expires. With skip_unsuitable_queues the start
+   * has nothing to migrate, with or without queue_names, so the check must not report ready.
+   */
+  private static boolean checkAgreesWhenEveryQueueIsSkipped(TestConfiguration config)
+      throws Exception {
+    Client httpClient = config.createHttpClient();
+    String user = config.getAmqpEndpoint(0).getUsername();
+    httpClient.createVhost(CHECK_VHOST);
+    httpClient.updatePermissions(CHECK_VHOST, user, new UserPermissions(".*", ".*", ".*"));
+    PolicyInfo policy = new PolicyInfo();
+    policy.setVhost(CHECK_VHOST);
+    policy.setName("test-ha-policy");
+    policy.setPattern("ha-all");
+    policy.setApplyTo("queues");
+    policy.setPriority(1);
+    policy.setDefinition(Map.of("ha-mode", "all"));
+    httpClient.declarePolicy(CHECK_VHOST, policy.getName(), policy);
+    httpClient.declareQueue(
+        CHECK_VHOST, CHECK_PLAIN_QUEUE, new QueueInfo(true, false, false, Map.of()));
+    httpClient.declareQueue(
+        CHECK_VHOST,
+        CHECK_EXPIRES_QUEUE,
+        new QueueInfo(true, false, false, Map.of("x-expires", 3_600_000)));
+    Thread.sleep(2000);
+
+    QueueMigrationClient client =
+        new QueueMigrationClient(
+            config.getHttpHost(),
+            config.getHttpPort(),
+            user,
+            config.getAmqpEndpoint(0).getPassword(),
+            CHECK_VHOST,
+            config.getSslContext());
+    boolean valid = checkAgrees(client, true, null, false, 1);
+    valid &= startRejected(client, null);
+    valid &= checkAgrees(client, true, List.of(CHECK_EXPIRES_QUEUE), false, 1);
+    valid &= startRejected(client, List.of(CHECK_EXPIRES_QUEUE));
+    return valid;
+  }
+
+  private static boolean startRejected(QueueMigrationClient client, List<String> queueNames)
+      throws Exception {
+    try {
+      client.startMigration(true, null, null, false, queueNames);
+      logger.error("❌ Migration started with every queue skipped (queue_names={})", queueNames);
+      return false;
+    } catch (IOException e) {
+      String message = e.getMessage();
+      if (message == null || !message.contains("Status: 400")) {
+        logger.error("❌ Expected a 400 (queue_names={}), got: {}", queueNames, message);
+        return false;
+      }
+      logger.info("✅ Migration rejected (queue_names={}): {}", queueNames, message);
+      return true;
+    }
+  }
+
+  /**
+   * The check must report the readiness the start will show, and list only the queues the migration
+   * would move.
+   */
+  private static boolean checkAgrees(
+      QueueMigrationClient client,
+      boolean skipUnsuitable,
+      List<String> queueNames,
+      boolean expectReady,
+      int expectedQueues)
+      throws Exception {
+    JsonNode check = client.checkMigration(skipUnsuitable, queueNames);
+    boolean ready = check.path("overall_ready").asBoolean();
+    int total = check.path("queue_checks").path("summary").path("total_queues").asInt(-1);
+    if (ready != expectReady || total != expectedQueues) {
+      logger.error(
+          "❌ Check (skip={}, queue_names={}): expected overall_ready {} and {} queue(s), got: {}",
+          skipUnsuitable,
+          queueNames,
+          expectReady,
+          expectedQueues,
+          check);
+      return false;
+    }
+    logger.info(
+        "✅ Check (skip={}, queue_names={}): overall_ready {}, {} queue(s)",
+        skipUnsuitable,
+        queueNames,
+        ready,
+        total);
+    return true;
   }
 
   private static boolean noEligibleQueues(String message) throws Exception {
@@ -311,6 +417,19 @@ public class MigrationScopeTest {
       Thread.sleep(2000);
     }
     throw new RuntimeException("Timeout waiting for migration to complete");
+  }
+
+  private static void deleteVhosts(TestConfiguration config) {
+    if (config == null) {
+      return;
+    }
+    for (String vhost : List.of(EXCLUSIVE_VHOST, CHECK_VHOST)) {
+      try {
+        config.createHttpClient().deleteVhost(vhost);
+      } catch (Exception e) {
+        logger.warn("Failed to delete vhost {}: {}", vhost, e.getMessage());
+      }
+    }
   }
 
   private static void deletePolicy(TestConfiguration config) {

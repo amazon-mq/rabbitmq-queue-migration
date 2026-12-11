@@ -193,6 +193,36 @@ public class QueueMigrationClient {
     return parseResponse(responseBody);
   }
 
+  /**
+   * Runs the compatibility check with the same options a start would get, and returns the response
+   * body. The check answers 200 whether or not the vhost is ready.
+   */
+  public JsonNode checkMigration(boolean skipUnsuitableQueues, List<String> queueNames)
+      throws IOException, InterruptedException {
+    Map<String, Object> options = new HashMap<>();
+    if (skipUnsuitableQueues) {
+      options.put("skip_unsuitable_queues", true);
+    }
+    if (queueNames != null) {
+      options.put("queue_names", queueNames);
+    }
+    String encodedVhost = URLEncoder.encode(vhost, StandardCharsets.UTF_8);
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/queue-migration/check/" + encodedVhost))
+            .header("Authorization", authHeader)
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(options)))
+            .timeout(Duration.ofSeconds(60))
+            .build();
+    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() != 200) {
+      throw new IOException(
+          "Check failed. Status: " + response.statusCode() + ", Body: " + response.body());
+    }
+    return objectMapper.readTree(response.body());
+  }
+
   /** Interrupt an in-progress migration */
   public void interruptMigration(String migrationId) throws IOException, InterruptedException {
     logger.info("Interrupting migration: {}", migrationId);

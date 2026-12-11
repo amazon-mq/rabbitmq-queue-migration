@@ -150,6 +150,13 @@
     node_queue_names_override_batch_size_test/1,
     node_applies_batch_size_test/1,
     skipped_records_written_before_preparation_test/1,
+    compat_results_use_migration_set_test/1,
+    compat_results_honour_queue_names_test/1,
+    compat_issues_come_from_suitability_test/1,
+    compat_issues_honour_allow_message_ttl_test/1,
+    check_queue_count_fails_when_all_mirrored_skipped_test/1,
+    check_queue_count_fails_when_named_queues_skipped_test/1,
+    plugin_not_ready_error_is_readable_test/1,
     migration_queues_excludes_unmigratable_queues_test/1,
     migration_queues_filters_by_queue_names_test/1,
     migration_eligibility_reasons_test/1,
@@ -195,7 +202,8 @@ all() ->
         {group, migration_queue_scope},
         {group, queue_count_limit},
         {group, skipped_status_json},
-        {group, queue_selection}
+        {group, queue_selection},
+        {group, compat_check_scope}
     ].
 
 groups() ->
@@ -336,6 +344,15 @@ groups() ->
             queue_count_result_excludes_skipped_queues_test
         ]},
         %% Not parallel: meck replaces modules node-wide.
+        {compat_check_scope, [], [
+            compat_results_use_migration_set_test,
+            compat_results_honour_queue_names_test,
+            compat_issues_come_from_suitability_test,
+            compat_issues_honour_allow_message_ttl_test,
+            check_queue_count_fails_when_all_mirrored_skipped_test,
+            check_queue_count_fails_when_named_queues_skipped_test,
+            plugin_not_ready_error_is_readable_test
+        ]},
         {queue_selection, [], [
             select_migration_queues_reports_ineligible_test,
             exclude_skipped_test,
@@ -1849,12 +1866,12 @@ queue_count_opts(Fields) ->
 %% results check_system_migration_readiness/2 would pass it.
 queue_count_result(Opts) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
-    rqm_checks:check_queue_count_result(
-        <<"/">>,
+    Skipped = rqm_checks:skipped_queues(
         Opts,
         rqm_checks:check_queue_synchronization(<<"/">>, QueueNames),
         rqm_checks:check_queue_suitability(<<"/">>, Opts)
-    ).
+    ),
+    rqm_checks:check_queue_count_result(<<"/">>, Opts, Skipped).
 
 queue_count_rejects_run_over_limit_test(_Config) ->
     mock_three_queues_over_limit(),
@@ -2047,3 +2064,105 @@ flush_ineligible() ->
         {ineligible, _, _} = M -> [M | flush_ineligible()]
     after 0 -> []
     end.
+
+%% /check per-queue results: the queues a migration would move, with the
+%% reasons the suitability check gives.
+
+compat_results_use_migration_set_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"p.ttl">>, #{
+            mirrored => false, args => [{<<"x-message-ttl">>, long, 60000}]
+        }),
+        scope_queue(<<"m.excl">>, #{exclusive => true}),
+        scope_queue(<<"m.transient">>, #{durable => false})
+    ]),
+    {<<"/">>, Results, Summary} = rqm_compat_checker:check_vhost(<<"/">>, all, #{}),
+    ?assertEqual([{<<"m.ok">>, compatible}], compat_statuses(Results)),
+    ?assertMatch(#{total_queues := 1, compatible_queues := 1, unsuitable_queues := 0}, Summary).
+
+compat_results_honour_queue_names_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    {<<"/">>, Results, Summary} =
+        rqm_compat_checker:check_vhost(<<"/">>, all, #{queue_names => [<<"m.a">>]}),
+    ?assertEqual([{<<"m.a">>, compatible}], compat_statuses(Results)),
+    ?assertMatch(#{total_queues := 1, unsuitable_queues := 0}, Summary).
+
+compat_issues_come_from_suitability_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"m.two">>, #{
+            args => [{<<"x-expires">>, long, 3600000}, {<<"x-message-ttl">>, long, 60000}]
+        }),
+        scope_queue(<<"m.dlx">>, #{args => [{<<"x-overflow">>, longstr, <<"reject-publish-dlx">>}]})
+    ]),
+    {<<"/">>, Results, _} = rqm_compat_checker:check_vhost(<<"/">>, unsuitable_only, #{}),
+    ?assertEqual(
+        [{<<"m.dlx">>, [unsuitable_overflow]}, {<<"m.two">>, [message_ttl, queue_expires]}],
+        compat_issue_types(Results)
+    ).
+
+compat_issues_honour_allow_message_ttl_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ttl">>, #{args => [{<<"x-message-ttl">>, long, 60000}]})
+    ]),
+    {<<"/">>, Results, _} =
+        rqm_compat_checker:check_vhost(<<"/">>, all, #{allow_message_ttl => true}),
+    ?assertEqual([{<<"m.ttl">>, compatible}], compat_statuses(Results)).
+
+compat_statuses(Results) ->
+    lists:sort([{R#resource.name, Status} || {R, {Status, _}} <- Results]).
+
+compat_issue_types(Results) ->
+    lists:sort([
+        {R#resource.name, lists:sort([Type || {Type, _Message} <- Issues])}
+     || {R, {unsuitable, Issues}} <- Results
+    ]).
+
+%% #148 case 6: with skip, a non-mirrored queue used to make /check report
+%% ready when start would fail because every mirrored queue is skipped.
+check_queue_count_fails_when_all_mirrored_skipped_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"p.plain">>, #{mirrored => false}),
+        scope_queue(<<"m.bad">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    ?assertEqual(
+        #{
+            check_type => queue_count,
+            status => failed,
+            message => <<"All mirrored classic queues in this vhost are unsuitable for migration.">>
+        },
+        queue_count_result(#{skip_unsuitable_queues => true})
+    ).
+
+check_queue_count_fails_when_named_queues_skipped_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.a">>, #{}),
+        scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
+    ]),
+    ?assertEqual(
+        #{
+            check_type => queue_count,
+            status => failed,
+            message => <<"Every queue in queue_names is unsuitable for migration.">>
+        },
+        queue_count_result(#{skip_unsuitable_queues => true, queue_names => [<<"m.b">>]})
+    ).
+
+plugin_not_ready_error_is_readable_test(_Config) ->
+    ?assertEqual(
+        <<
+            "The queue migration plugin cannot confirm it is ready on 2 node(s): a@host, b@host. "
+            "On each affected node, run 'rabbitmq-plugins disable rabbitmq_queue_migration' "
+            "followed by 'rabbitmq-plugins enable rabbitmq_queue_migration'."
+        >>,
+        rqm_checks:format_validation_error(
+            {error,
+                {plugin_not_ready_on_nodes, [
+                    {'a@host', starting}, {'b@host', {rpc_error, timeout}}
+                ]}}
+        )
+    ).
