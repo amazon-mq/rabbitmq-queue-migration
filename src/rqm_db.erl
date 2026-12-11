@@ -368,7 +368,8 @@ update_queue_status_completed(Resource, MigrationId) ->
     ok = mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
-%% @doc Update queue status to failed with specific error details
+%% @doc Update queue status to failed with specific error details. The record
+%% keeps the queue's original arguments and bindings.
 -spec update_queue_status_failed(
     #resource{},
     term(),
@@ -401,18 +402,34 @@ update_queue_status_failed(
             Other ->
                 rqm_util:unicode_format("Migration failed: ~p", [Other])
         end,
-    QueueStatus = #queue_migration_status{
-        key = {Resource, MigrationId},
-        queue_resource = Resource,
-        migration_id = MigrationId,
-        started_at = StartedAt,
+    %% Update the existing record, so the queue keeps its original arguments
+    %% and bindings, and its start time when the caller does not know it.
+    Key = {Resource, MigrationId},
+    Status0 =
+        case mnesia:dirty_read(queue_migration_status, Key) of
+            [Status] ->
+                Status;
+            [] ->
+                #queue_migration_status{
+                    key = Key,
+                    queue_resource = Resource,
+                    migration_id = MigrationId,
+                    status = failed
+                }
+        end,
+    QueueStatus = Status0#queue_migration_status{
+        started_at =
+            case StartedAt of
+                undefined -> Status0#queue_migration_status.started_at;
+                _ -> StartedAt
+            end,
         completed_at = os:timestamp(),
         total_messages = TotalMessages,
         migrated_messages = MigratedMessages,
         status = failed,
         error = ErrorMsg
     },
-    mnesia:dirty_write(QueueStatus),
+    ok = mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
 %% @doc Get queue status by resource and migration ID
