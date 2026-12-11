@@ -209,6 +209,10 @@
     completed_queue_without_record_test/1,
     failed_queue_keeps_rollback_metadata_test/1,
     failed_queue_without_record_test/1,
+    rollback_pending_is_sticky_test/1,
+    rollback_completed_after_pending_test/1,
+    count_update_waits_for_other_writer_test/1,
+    snapshots_update_keeps_status_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -240,7 +244,8 @@ all() ->
         {group, compat_check_scope},
         {group, validation_error_text},
         {group, worker_outcome},
-        {group, queue_status_records}
+        {group, queue_status_records},
+        {group, migration_records}
     ].
 
 groups() ->
@@ -441,6 +446,12 @@ groups() ->
             failed_queue_keeps_rollback_metadata_test,
             failed_queue_without_record_test
         ]},
+        {migration_records, [], [
+            rollback_pending_is_sticky_test,
+            rollback_completed_after_pending_test,
+            count_update_waits_for_other_writer_test,
+            snapshots_update_keeps_status_test
+        ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
             skipped_status_json_with_one_reason_test
@@ -463,10 +474,25 @@ init_per_group(queue_status_records, Config) ->
         {ram_copies, [node()]}
     ]),
     Config;
+init_per_group(migration_records, Config) ->
+    %% A RAM-only Mnesia with both of the plugin's tables.
+    ok = application:set_env(mnesia, dir, ?config(priv_dir, Config)),
+    ok = mnesia:start(),
+    {atomic, ok} = mnesia:create_table(queue_migration, [
+        {attributes, record_info(fields, queue_migration)},
+        {ram_copies, [node()]}
+    ]),
+    {atomic, ok} = mnesia:create_table(queue_migration_status, [
+        {attributes, record_info(fields, queue_migration_status)},
+        {ram_copies, [node()]}
+    ]),
+    Config;
 init_per_group(_GroupName, Config) ->
     Config.
 
-end_per_group(queue_status_records, _Config) ->
+end_per_group(Group, _Config) when
+    Group =:= queue_status_records; Group =:= migration_records
+->
     stopped = mnesia:stop(),
     ok;
 end_per_group(_GroupName, _Config) ->
@@ -2758,3 +2784,90 @@ failed_queue_without_record_test(_Config) ->
         {ok, #queue_migration_status{status = failed, error = <<"error: boom">>}},
         rqm_db:get_queue_status(Resource, MigrationId)
     ).
+
+%%--------------------------------------------------------------------
+%% Migration record updates (#178)
+%%--------------------------------------------------------------------
+
+new_migration(Name) ->
+    Id = {Name, erlang:unique_integer([positive])},
+    {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
+    Id.
+
+migration_status(Id) ->
+    {ok, #queue_migration{status = Status}} = rqm_db:get_migration(Id),
+    Status.
+
+write_completed_queue_status(Id, N) ->
+    ok = mnesia:dirty_write(#queue_migration_status{
+        key = {rabbit_misc:r(<<"/">>, queue, integer_to_binary(N)), Id},
+        migration_id = Id,
+        status = completed
+    }).
+
+%% Once a migration needs a rollback, nothing but the rollback's completion
+%% may change its status.
+rollback_pending_is_sticky_test(_Config) ->
+    Id = new_migration(sticky),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    {ok, _} = rqm_db:update_migration_completed(Id, completed),
+    ?assertEqual(rollback_pending, migration_status(Id)),
+    {ok, _} = rqm_db:update_migration_status(Id, interrupted),
+    ?assertEqual(rollback_pending, migration_status(Id)),
+    {ok, _} = rqm_db:update_migration_failed(Id, <<"crash">>),
+    ?assertEqual(rollback_pending, migration_status(Id)),
+    {ok, _} = rqm_db:update_migration_status(Id, in_progress),
+    ?assertEqual(rollback_pending, migration_status(Id)),
+    {ok, _} = rqm_db:update_migration_error(Id, <<"updated">>),
+    {ok, #queue_migration{status = rollback_pending, error = <<"updated">>}} =
+        rqm_db:get_migration(Id).
+
+rollback_completed_after_pending_test(_Config) ->
+    Id = new_migration(rollback_completed),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    {ok, _} = rqm_db:update_migration_status(Id, rollback_completed),
+    ?assertEqual(rollback_completed, migration_status(Id)).
+
+%% A count update that runs while another writer holds the record must wait
+%% for it, then keep that writer's change.
+count_update_waits_for_other_writer_test(_Config) ->
+    Id = new_migration(waits),
+    write_completed_queue_status(Id, 1),
+    Self = self(),
+    Writer = spawn_link(fun() ->
+        {atomic, ok} = mnesia:transaction(fun() ->
+            [M] = mnesia:read(queue_migration, Id, write),
+            Self ! locked,
+            receive
+                go -> ok
+            end,
+            mnesia:write(M#queue_migration{status = rollback_pending})
+        end),
+        Self ! {done, writer}
+    end),
+    receive
+        locked -> ok
+    end,
+    spawn_link(fun() ->
+        {ok, 1} = rqm_db:update_migration_completed_count(Id),
+        Self ! {done, counter}
+    end),
+    timer:sleep(200),
+    Writer ! go,
+    [
+        receive
+            {done, Who} -> ok
+        end
+     || Who <- [writer, counter]
+    ],
+    {ok, M} = rqm_db:get_migration(Id),
+    ?assertEqual(rollback_pending, M#queue_migration.status),
+    ?assertEqual(1, M#queue_migration.completed_queues).
+
+snapshots_update_keeps_status_test(_Config) ->
+    Id = new_migration(snapshots),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    {ok, _} = rqm_db:update_migration_snapshots(Id, [snap]),
+    {ok, M} = rqm_db:get_migration(Id),
+    ?assertEqual(rollback_pending, M#queue_migration.status),
+    ?assertEqual([snap], M#queue_migration.snapshots).

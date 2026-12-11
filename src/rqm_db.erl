@@ -182,58 +182,45 @@ update_migration_completed(MigrationId, CompletionStatus) ->
 %% @doc Update migration completed count based on completed queue statuses
 -spec update_migration_completed_count(term()) -> {ok, non_neg_integer()} | {error, not_found}.
 update_migration_completed_count(MigrationId) ->
-    case mnesia:dirty_read(queue_migration, MigrationId) of
-        [] ->
-            {error, not_found};
-        [Migration] ->
-            % Count completed queues
-            CompletedCount = length(
-                mnesia:dirty_match_object(
-                    queue_migration_status,
-                    #queue_migration_status{migration_id = MigrationId, status = completed, _ = '_'}
-                )
-            ),
-
-            % Update migration record
-            mnesia:dirty_write(Migration#queue_migration{
-                completed_queues = CompletedCount
-            }),
-            {ok, CompletedCount}
+    % Counted inside the update, so a concurrent update of the record can't
+    % write back an older count.
+    F = fun(M) ->
+        Count = length(
+            mnesia:dirty_match_object(
+                queue_migration_status,
+                #queue_migration_status{migration_id = MigrationId, status = completed, _ = '_'}
+            )
+        ),
+        M#queue_migration{completed_queues = Count}
+    end,
+    case update_migration(MigrationId, F) of
+        {ok, #queue_migration{completed_queues = Count}} -> {ok, Count};
+        {error, not_found} = Error -> Error
     end.
 
 %% @doc Update migration skipped count based on skipped queue statuses
 -spec update_migration_skipped_count(term()) -> {ok, non_neg_integer()} | {error, not_found}.
 update_migration_skipped_count(MigrationId) ->
-    case mnesia:dirty_read(queue_migration, MigrationId) of
-        [] ->
-            {error, not_found};
-        [Migration] ->
-            % Count skipped queues
-            SkippedCount = length(
-                mnesia:dirty_match_object(
-                    queue_migration_status,
-                    #queue_migration_status{migration_id = MigrationId, status = skipped, _ = '_'}
-                )
-            ),
-
-            % Update migration record
-            mnesia:dirty_write(Migration#queue_migration{
-                skipped_queues = SkippedCount
-            }),
-            {ok, SkippedCount}
+    % Counted inside the update, so a concurrent update of the record can't
+    % write back an older count.
+    F = fun(M) ->
+        Count = length(
+            mnesia:dirty_match_object(
+                queue_migration_status,
+                #queue_migration_status{migration_id = MigrationId, status = skipped, _ = '_'}
+            )
+        ),
+        M#queue_migration{skipped_queues = Count}
+    end,
+    case update_migration(MigrationId, F) of
+        {ok, #queue_migration{skipped_queues = Count}} -> {ok, Count};
+        {error, not_found} = Error -> Error
     end.
 
 %% @doc Update migration snapshots
 -spec update_migration_snapshots(term(), list()) -> {ok, #queue_migration{}} | {error, not_found}.
 update_migration_snapshots(MigrationId, Snapshots) ->
-    case mnesia:dirty_read(queue_migration, MigrationId) of
-        [] ->
-            {error, not_found};
-        [Migration] ->
-            UpdatedMigration = Migration#queue_migration{snapshots = Snapshots},
-            mnesia:dirty_write(UpdatedMigration),
-            {ok, UpdatedMigration}
-    end.
+    update_migration(MigrationId, fun(M) -> M#queue_migration{snapshots = Snapshots} end).
 
 %% @doc Get migration by ID
 -spec get_migration(term()) -> {ok, #queue_migration{}} | {error, not_found}.
@@ -567,12 +554,33 @@ store_original_queue_metadata(Resource, MigrationId, OriginalArgs, OriginalBindi
         {aborted, Reason} -> {error, Reason}
     end.
 
+%% Workers on every node update the same record, so each update reads and
+%% writes it in one transaction. A dirty read followed by a dirty write could
+%% write back a stale record, for example turning rollback_pending back into
+%% in_progress.
 update_migration(MigrationId, UpdateFun) ->
-    case mnesia:dirty_read(queue_migration, MigrationId) of
-        [] ->
-            {error, not_found};
-        [Migration0] ->
-            Migration1 = UpdateFun(Migration0),
-            ok = mnesia:dirty_write(Migration1),
-            {ok, Migration1}
+    F = fun() ->
+        case mnesia:read(queue_migration, MigrationId, write) of
+            [] ->
+                {error, not_found};
+            [Migration0] ->
+                Migration1 = keep_rollback_pending(Migration0, UpdateFun(Migration0)),
+                ok = mnesia:write(Migration1),
+                {ok, Migration1}
+        end
+    end,
+    case mnesia:transaction(F) of
+        {atomic, Result} -> Result;
+        {aborted, Reason} -> error({migration_update_aborted, MigrationId, Reason})
     end.
+
+%% A migration that needs a rollback stays rollback_pending until the rollback
+%% completes, whatever else is updated.
+keep_rollback_pending(
+    #queue_migration{status = rollback_pending}, #queue_migration{status = S} = M
+) when
+    S =/= rollback_completed
+->
+    M#queue_migration{status = rollback_pending};
+keep_rollback_pending(_Old, New) ->
+    New.
