@@ -142,7 +142,9 @@
     suitability_error_counts_queues_test/1,
     eligible_count_named_queues_all_unsuitable_test/1,
     eligible_count_named_queues_not_found_test/1,
-    eligible_count_named_queues_unsuitable_or_not_found_test/1
+    eligible_count_named_queues_unsuitable_or_not_found_test/1,
+    skipped_status_json_lists_all_reasons_test/1,
+    skipped_status_json_with_one_reason_test/1
 ]).
 
 %% Test groups
@@ -163,7 +165,8 @@ all() ->
         {group, ebs_snapshot_errors},
         {group, http_authorization},
         {group, shovel_verification},
-        {group, eligible_queue_count}
+        {group, eligible_queue_count},
+        {group, skipped_status_json}
     ].
 
 groups() ->
@@ -277,6 +280,10 @@ groups() ->
             eligible_count_named_queues_all_unsuitable_test,
             eligible_count_named_queues_not_found_test,
             eligible_count_named_queues_unsuitable_or_not_found_test
+        ]},
+        {skipped_status_json, [parallel], [
+            skipped_status_json_lists_all_reasons_test,
+            skipped_status_json_with_one_reason_test
         ]}
     ].
 
@@ -1553,3 +1560,24 @@ eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
             }}},
         rqm_checks:check_eligible_queue_count(Opts)
     ).
+
+%% `error` keeps the first reason so existing clients still get one value.
+skipped_status_json_lists_all_reasons_test(_Config) ->
+    Json = rqm_mgmt:queue_status_to_json(skipped_status([queue_expires, message_ttl])),
+    ?assertEqual(queue_expires, maps:get(error, Json)),
+    ?assertEqual([queue_expires, message_ttl], maps:get(skip_reasons, Json)).
+
+%% Records written before skip_reasons hold a single reason atom.
+skipped_status_json_with_one_reason_test(_Config) ->
+    Json = rqm_mgmt:queue_status_to_json(skipped_status(unsuitable_overflow)),
+    ?assertEqual(unsuitable_overflow, maps:get(error, Json)),
+    ?assertEqual([unsuitable_overflow], maps:get(skip_reasons, Json)).
+
+skipped_status(Error) ->
+    #queue_migration_status{
+        queue_resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+        total_messages = 0,
+        migrated_messages = 0,
+        status = skipped,
+        error = Error
+    }.

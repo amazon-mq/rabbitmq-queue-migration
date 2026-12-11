@@ -2181,15 +2181,33 @@ store_snapshot_information(MigrationId, PreparationState) ->
     end,
     ok.
 
-%% @doc Create skipped queue status records for unsuitable queues
+%% @doc Create one skipped queue status record per unsuitable queue, holding
+%% the list of its skip reasons
 -spec create_skipped_queue_records(term(), list()) -> ok.
-create_skipped_queue_records(_MigrationId, []) ->
-    ok;
-create_skipped_queue_records(MigrationId, [
-    #unsuitable_queue{resource = Resource, reason = Reason} | Rest
-]) ->
-    {ok, _} = rqm_db:create_skipped_queue_status(Resource, MigrationId, Reason),
-    create_skipped_queue_records(MigrationId, Rest).
+create_skipped_queue_records(MigrationId, UnsuitableQueues) ->
+    ReasonsByQueue = lists:foldl(
+        fun(#unsuitable_queue{resource = Resource, reason = Reason}, Acc) ->
+            maps:update_with(
+                Resource,
+                fun(Reasons) ->
+                    case lists:member(Reason, Reasons) of
+                        true -> Reasons;
+                        false -> Reasons ++ [Reason]
+                    end
+                end,
+                [Reason],
+                Acc
+            )
+        end,
+        #{},
+        UnsuitableQueues
+    ),
+    maps:foreach(
+        fun(Resource, Reasons) ->
+            {ok, _} = rqm_db:create_skipped_queue_status(Resource, MigrationId, Reasons)
+        end,
+        ReasonsByQueue
+    ).
 
 %% @doc Extract snapshot information from preparation state
 -spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), string(), string()}].

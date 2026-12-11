@@ -228,7 +228,8 @@ Response includes:
         "vhost": "/"
       },
       "status": "skipped",
-      "error": "too_many_queues"
+      "error": "too_many_queues",
+      "skip_reasons": ["too_many_queues"]
     },
     {
       "resource": {
@@ -236,7 +237,8 @@ Response includes:
         "vhost": "/"
       },
       "status": "skipped",
-      "error": "unsuitable_overflow"
+      "error": "queue_expires",
+      "skip_reasons": ["queue_expires", "message_ttl"]
     }
   ]
 }
