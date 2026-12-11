@@ -138,7 +138,8 @@
     % Eligible queue count tests
     eligible_count_dedupes_unsuitable_queues_test/1,
     eligible_count_ignores_unsuitable_queues_outside_queue_names_test/1,
-    eligible_count_no_eligible_queues_test/1
+    eligible_count_no_eligible_queues_test/1,
+    suitability_error_counts_queues_test/1
 ]).
 
 %% Test groups
@@ -268,7 +269,8 @@ groups() ->
         {eligible_queue_count, [], [
             eligible_count_dedupes_unsuitable_queues_test,
             eligible_count_ignores_unsuitable_queues_outside_queue_names_test,
-            eligible_count_no_eligible_queues_test
+            eligible_count_no_eligible_queues_test,
+            suitability_error_counts_queues_test
         ]}
     ].
 
@@ -1505,3 +1507,13 @@ eligible_count_opts(QueueNames, UnsuitableNames) ->
         unsuitable_queues = Unsuitable,
         queue_names = QueueNames
     }.
+
+suitability_error_counts_queues_test(_Config) ->
+    #migration_opts{unsuitable_queues = Unsuitable} =
+        eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
+    ?assertEqual(
+        <<"2 queues are unsuitable for migration. Review queue configurations.">>,
+        rqm_checks:format_queue_suitability_error(
+            {unsuitable_queues, #{problematic_queues => Unsuitable}}
+        )
+    ).

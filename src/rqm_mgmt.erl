@@ -250,15 +250,17 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {unsuitable_queues, Details}} ->
-            ProblematicQueues = maps:get(problematic_queues, Details, []),
+            QueueCount = rqm_checks:unsuitable_queue_count(
+                maps:get(problematic_queues, Details, [])
+            ),
             Message = rqm_util:unicode_format(
                 "Found ~p queue(s) with issues (too many messages, too many bytes, or unsuitable arguments)",
-                [length(ProblematicQueues)]
+                [QueueCount]
             ),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message,
-                problematic_queue_count => length(ProblematicQueues)
+                problematic_queue_count => QueueCount
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, queue_leaders_imbalanced} ->

@@ -221,7 +221,7 @@ handle_check_queue_suitability(
     ProblematicQueues = maps:get(problematic_queues, Details, []),
     ?LOG_INFO(
         "rqm: found ~p unsuitable queue(s), will skip during migration",
-        [length(ProblematicQueues)]
+        [rqm_checks:unsuitable_queue_count(ProblematicQueues)]
     ),
     UpdatedOpts = opts_add_unsuitable_queues(ProblematicQueues, Opts),
     pre_migration_validation(disk_space, UpdatedOpts);
@@ -230,7 +230,7 @@ handle_check_queue_suitability({error, {unsuitable_queues, Details}}, _Opts) ->
     ?LOG_ERROR(
         "rqm: stopping migration due to unsuitable queues. "
         "Found ~p queue(s) with issues (too many messages, too many bytes, or unsuitable arguments).",
-        [length(ProblematicQueues)]
+        [rqm_checks:unsuitable_queue_count(ProblematicQueues)]
     ),
     {error, {unsuitable_queues, Details}}.
 
@@ -360,7 +360,7 @@ start_with_lock(
     } = Opts
 ) ->
     %% Create migration record FIRST so failures are always tracked
-    SkippedCount = length(lists:usort([R#unsuitable_queue.resource || R <- UnsuitableQueues])),
+    SkippedCount = rqm_checks:unsuitable_queue_count(UnsuitableQueues),
     {ok, _} = rqm_db:create_migration(
         MigrationId,
         VHost,

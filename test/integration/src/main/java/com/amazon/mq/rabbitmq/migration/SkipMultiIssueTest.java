@@ -3,6 +3,7 @@ package com.amazon.mq.rabbitmq.migration;
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -12,6 +13,7 @@ import org.slf4j.LoggerFactory;
  * Skips unsuitable queues that each have more than one issue. Two queues with both {@code
  * x-expires} and {@code x-message-ttl} yield four issue records, more than the one queue named in
  * {@code queue_names}, so that queue must still migrate and each skipped queue must count once.
+ * Without {@code skip_unsuitable_queues}, the 400 must also count each queue once.
  */
 public class SkipMultiIssueTest {
 
@@ -37,8 +39,15 @@ public class SkipMultiIssueTest {
       MigrationTestSetup.execute(config);
       declareMultiIssueQueues(config);
 
-      logger.info("=== Phase 2: Migrate one queue with skip_unsuitable_queues ===");
       QueueMigrationClient client = config.createMigrationClient();
+
+      logger.info("=== Phase 2: Start without skip_unsuitable_queues ===");
+      if (!rejectedWithQueueCount(client)) {
+        logger.error("❌ Skip multi-issue queues test failed");
+        System.exit(1);
+      }
+
+      logger.info("=== Phase 3: Migrate one queue with skip_unsuitable_queues ===");
       List<String> queueNames = List.of(config.getQueuePrefix() + "0");
       String migrationId =
           client.startMigration(true, null, null, false, queueNames).getMigrationId();
@@ -46,7 +55,7 @@ public class SkipMultiIssueTest {
         throw new RuntimeException("Failed to get migration ID from start response");
       }
 
-      logger.info("=== Phase 3: Validate ===");
+      logger.info("=== Phase 4: Validate ===");
       QueueMigrationClient.MigrationDetailResponse details =
           waitForMigrationComplete(client, migrationId);
       if (validate(details)) {
@@ -58,6 +67,23 @@ public class SkipMultiIssueTest {
     } catch (Exception e) {
       logger.error("❌ Skip multi-issue queues test failed", e);
       System.exit(1);
+    }
+  }
+
+  /** The 400 must count each unsuitable queue once, not once per issue. */
+  private static boolean rejectedWithQueueCount(QueueMigrationClient client) throws Exception {
+    try {
+      client.startMigration(false);
+      logger.error("❌ Migration started without skip_unsuitable_queues");
+      return false;
+    } catch (IOException e) {
+      String expected = "\"problematic_queue_count\":" + UNSUITABLE_QUEUE_COUNT;
+      if (e.getMessage() != null && e.getMessage().contains(expected)) {
+        logger.info("✅ Migration rejected: {}", e.getMessage());
+        return true;
+      }
+      logger.error("❌ Expected {} in the error, got: {}", expected, e.getMessage());
+      return false;
     }
   }
 

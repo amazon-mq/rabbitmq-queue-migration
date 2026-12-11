@@ -23,14 +23,16 @@
     format_snapshot_not_permitted_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
-    get_mirrored_classic_queues/1
+    get_mirrored_classic_queues/1,
+    unsuitable_queue_count/1
 ]).
 
 %% Exported for testing
 -ifdef(TEST).
 -export([
     check_balance/3,
-    determine_insufficient_space_reason/4
+    determine_insufficient_space_reason/4,
+    format_queue_suitability_error/1
 ]).
 -endif.
 
@@ -1106,9 +1108,14 @@ format_disk_space_error({insufficient_disk_space, Details}) ->
 
 %% Enhanced queue suitability error formatting
 format_queue_suitability_error({unsuitable_queues, Details}) ->
-    ProblematicQueues = maps:get(problematic_queues, Details),
-    QueueCount = length(ProblematicQueues),
+    QueueCount = unsuitable_queue_count(maps:get(problematic_queues, Details)),
     rqm_util:unicode_format(
         "~tp queues are unsuitable for migration. Review queue configurations.",
         [QueueCount]
     ).
+
+%% @doc Count the distinct queues in a list of unsuitable_queue records. A queue
+%% has one record per issue.
+-spec unsuitable_queue_count([#unsuitable_queue{}]) -> non_neg_integer().
+unsuitable_queue_count(UnsuitableQueues) ->
+    length(lists:usort([R#unsuitable_queue.resource || R <- UnsuitableQueues])).
