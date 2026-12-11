@@ -180,6 +180,8 @@ POST /api/queue-migration/interrupt/:migration_id  # Interrupt running migration
 }
 ```
 
+The full option list is in [HTTP_API.md](docs/HTTP_API.md#start-migration). `rqm_mgmt:parse_all_options/2` parses the body for both start and check. An empty body means the defaults. Invalid JSON, a body that isn't an object, an unknown key, an invalid value, or a `queue_names` item that isn't a string returns 400. A `vhost` key is accepted and ignored, as HTTP_API.md documents: the vhost always comes from the URL path. Keep that contract.
+
 **Start Response:**
 ```json
 {
@@ -243,6 +245,9 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Tables**: `queue_migration` and `queue_migration_status`
 - **Transactions**: Atomic updates for consistency
 - **Dirty Operations**: Used for performance where consistency allows
+- **Migration record updates**: workers on every node update the same `queue_migration` record. `rqm_db:update_migration/2` reads it with a write lock and writes it in one transaction, and every status, error, count and snapshot update goes through it. Don't add a dirty read followed by a dirty write of this record: a stale write can undo another node's update (#178).
+- **`rollback_pending` is sticky**: once a migration is `rollback_pending`, `keep_rollback_pending/2` lets its status change only to `rollback_completed`. Other fields, such as the error, can still change.
+- **Queue status records keep their counts**: `update_queue_status_completed/2` and `update_queue_status_failed/6` update the existing record. They keep the migrated count that verification measured, and the original arguments and bindings that rollback needs.
 
 ### Progress Tracking
 
@@ -472,7 +477,7 @@ queue_migration.shovel_prefetch_count = 128
 **Automatic rollback is not implemented in this open-source plugin.** The migration record includes rollback-related fields (`rollback_started_at`, `rollback_completed_at`, `rollback_errors`) but these are not currently used.
 
 When a migration fails:
-- Migration status is set to `rollback_pending`
+- Migration status is set to `rollback_pending`, and stays there until it is marked `rollback_completed`
 - Failed queue is marked with error details
 - Shovels are cleaned up automatically
 - Destination quorum queues remain (not automatically deleted)
@@ -655,6 +660,7 @@ Performance varies significantly based on:
 - **JavaScript Assets**: `queue-migration.js`
 - **Management Plugin Integration**: Extends RabbitMQ management interface with new navigation items
 - **Template System**: Uses RabbitMQ management plugin template system for UI rendering
+- **Migration Options**: `rqm_migration_options()` builds one request body for both the compatibility check and the start, so they agree. Skip Unsuitable Queues and Allow Message TTL are shown to every user. Tolerance, batch size and order, and Set Default Queue Type are shown to administrators only. Every option is saved to `localStorage` and restored after each re-render, so a new option needs both.
 - **Real-time Updates**: Web interface for monitoring migration progress with auto-refresh
 - **Navigation Integration**: Adds "Queue Migration" to Admin menu
 - **Status Formatting**: Custom formatters for migration status, progress bars, and queue resources
@@ -722,6 +728,7 @@ Performance varies significantly based on:
 ### Batch Migration Feature
 - **Batch Size**: `batch_size` parameter limits number of queues per migration
 - **Batch Order**: `batch_order` parameter controls selection order (smallest_first, largest_first)
+- **Per-node split**: `rqm:compute_node_allocations/2` splits the batch evenly across the nodes, but never gives a node more than the eligible queues it leads; the spare goes to nodes that lead more. Each node then picks its share in `batch_order` among the queues it leads. A run therefore moves `min(eligible, batch_size)` queues (#185). The remainder of each split goes to the first node, so repeated batches can drift out of leader balance (#188).
 - **Integration Tests**: BatchMigrationTest validates feature works correctly
 - **Bug Fix**: Fixed batch migration using wrong queue list (EligibleQueues2 vs EligibleQueues3)
 
