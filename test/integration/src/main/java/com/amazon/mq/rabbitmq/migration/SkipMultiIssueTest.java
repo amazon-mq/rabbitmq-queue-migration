@@ -144,11 +144,17 @@ public class SkipMultiIssueTest {
   private static boolean validate(QueueMigrationClient.MigrationDetailResponse details) {
     int completed = 0;
     int skipped = 0;
+    int skippedWithBothReasons = 0;
     for (QueueMigrationClient.QueueMigrationStatus qs : details.getQueueStatuses()) {
       if (qs.isCompleted()) {
         completed++;
       } else if (qs.isSkipped()) {
         skipped++;
+        if (qs.getSkipReasons().containsAll(List.of("queue_expires", "message_ttl"))) {
+          skippedWithBothReasons++;
+        } else {
+          logger.error("❌ {} skip_reasons: {}", qs.getQueueName(), qs.getSkipReasons());
+        }
       }
     }
     logger.info(
@@ -170,6 +176,13 @@ public class SkipMultiIssueTest {
     if (skipped != UNSUITABLE_QUEUE_COUNT) {
       logger.error(
           "❌ Expected {} skipped queue statuses, got {}", UNSUITABLE_QUEUE_COUNT, skipped);
+      valid = false;
+    }
+    if (skippedWithBothReasons != UNSUITABLE_QUEUE_COUNT) {
+      logger.error(
+          "❌ Expected {} skipped queues with both reasons, got {}",
+          UNSUITABLE_QUEUE_COUNT,
+          skippedWithBothReasons);
       valid = false;
     }
     if (details.getSkippedQueues() != UNSUITABLE_QUEUE_COUNT) {

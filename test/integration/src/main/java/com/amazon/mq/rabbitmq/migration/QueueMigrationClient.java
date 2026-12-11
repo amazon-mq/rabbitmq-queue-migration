@@ -302,7 +302,12 @@ public class QueueMigrationClient {
         if (errorNode != null && !errorNode.isNull()) {
           error = errorNode.asText();
         }
-        queueStatuses.add(new QueueMigrationStatus(queueName, queueStatus, error));
+        java.util.List<String> skipReasons = new java.util.ArrayList<>();
+        JsonNode skipReasonsNode = queueNode.get("skip_reasons");
+        if (skipReasonsNode != null && skipReasonsNode.isArray()) {
+          skipReasonsNode.forEach(r -> skipReasons.add(r.asText()));
+        }
+        queueStatuses.add(new QueueMigrationStatus(queueName, queueStatus, error, skipReasons));
       }
     }
 
@@ -623,11 +628,18 @@ public class QueueMigrationClient {
     private final String queueName;
     private final String status;
     private final String reason;
+    private final java.util.List<String> skipReasons;
 
     public QueueMigrationStatus(String queueName, String status, String reason) {
+      this(queueName, status, reason, java.util.List.of());
+    }
+
+    public QueueMigrationStatus(
+        String queueName, String status, String reason, java.util.List<String> skipReasons) {
       this.queueName = queueName;
       this.status = status;
       this.reason = reason;
+      this.skipReasons = skipReasons;
     }
 
     public String getQueueName() {
@@ -640,6 +652,10 @@ public class QueueMigrationClient {
 
     public String getReason() {
       return reason;
+    }
+
+    public java.util.List<String> getSkipReasons() {
+      return skipReasons;
     }
 
     public boolean isCompleted() {
