@@ -136,6 +136,7 @@
     migration_error_with_non_latin1_queue_name_test/1,
     missing_data_volume_test/1,
     status_json_converts_latin1_error_test/1,
+    status_json_converts_latin1_queue_name_test/1,
 
     % HTTP API authorization tests
     requires_admin_test/1,
@@ -353,7 +354,8 @@ groups() ->
             unchecked_node_passes_snapshot_check_test,
             migration_error_with_non_latin1_queue_name_test,
             missing_data_volume_test,
-            status_json_converts_latin1_error_test
+            status_json_converts_latin1_error_test,
+            status_json_converts_latin1_queue_name_test
         ]},
         {http_authorization, [parallel], [
             requires_admin_test
@@ -2901,4 +2903,27 @@ rollback_pending_failure_returns_error_test(_Config) ->
     ?assertMatch(
         <<"Migration failed: 1 error(s), 0 aborted. Rollback pending.", _/binary>>,
         M#queue_migration.error
+    ).
+
+%% A queue name need not be valid UTF-8, and its status record outlives the
+%% queue, so the status of its migration must still encode (#131). Valid
+%% UTF-8 names are kept as they are.
+status_json_converts_latin1_queue_name_test(_Config) ->
+    lists:foreach(
+        fun({Name, Expected}) ->
+            QueueStatus = #queue_migration_status{
+                queue_resource = #resource{virtual_host = <<"/">>, kind = queue, name = Name},
+                total_messages = 0,
+                migrated_messages = 0,
+                status = completed
+            },
+            #{<<"resource">> := Resource} =
+                rabbit_json:decode(rabbit_json:encode(rqm_mgmt:queue_status_to_json(QueueStatus))),
+            ?assertEqual(#{<<"vhost">> => <<"/">>, <<"name">> => Expected}, Resource)
+        end,
+        [
+            {<<"caf", 16#E9>>, <<"caf\x{E9}"/utf8>>},
+            {<<"caf\x{E9}"/utf8>>, <<"caf\x{E9}"/utf8>>},
+            {<<"\x{6CE8}\x{6587}"/utf8>>, <<"\x{6CE8}\x{6587}"/utf8>>}
+        ]
     ).
