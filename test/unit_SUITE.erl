@@ -222,6 +222,11 @@
     timed_out_worker_reports_once_test/1,
     crashed_child_reports_once_test/1,
     late_child_result_is_kept_test/1,
+    other_messages_do_not_extend_wait_test/1,
+    child_stops_with_worker_test/1,
+    killed_child_reports_once_test/1,
+    killed_child_clears_existing_shovels_test/1,
+    slow_shovel_clear_is_not_killed_test/1,
     failed_status_write_reports_once_test/1,
     aborted_worker_reports_once_test/1,
     completed_queue_keeps_measured_count_test/1,
@@ -483,6 +488,11 @@ groups() ->
             timed_out_worker_reports_once_test,
             crashed_child_reports_once_test,
             late_child_result_is_kept_test,
+            other_messages_do_not_extend_wait_test,
+            child_stops_with_worker_test,
+            killed_child_reports_once_test,
+            killed_child_clears_existing_shovels_test,
+            slow_shovel_clear_is_not_killed_test,
             failed_status_write_reports_once_test,
             aborted_worker_reports_once_test
         ]},
@@ -2811,8 +2821,9 @@ timed_out_worker_reports_once_test(_Config) ->
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
 
-%% The child process crashes outside its own try, in its status check. It is
-%% linked to the worker, so without a guard the worker dies with it.
+%% The child process crashes in its status check, outside the try around its
+%% migration steps. Its outer catch still reports the error, with its class
+%% and stack.
 crashed_child_reports_once_test(_Config) ->
     mock_worker_db(),
     ok = meck:expect(
@@ -2825,6 +2836,223 @@ crashed_child_reports_once_test(_Config) ->
     ?assertMatch([{error, Resource, {error, boom, _}}], run_worker(Resource)),
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% The child is killed by an exit signal, which no try can catch, so it never
+%% reports. The worker survives it, clears the queue's migration shovels,
+%% which the child may have been running, marks the queue failed and reports
+%% once (#168).
+killed_child_reports_once_test(_Config) ->
+    mock_worker_db(),
+    Killer = spawn(fun() ->
+        receive
+            {child, CPid} -> exit(CPid, killed_by_test)
+        after 5000 -> ok
+        end
+    end),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Killer ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun
+        (<<"/">>, <<"shovel">>, <<"migration_q_p", _>>) -> [{value, running}];
+        (<<"/">>, <<"shovel">>, _) -> not_found
+    end),
+    %% The first cleanup fails after taking its shovel's lock, as
+    %% rabbitmq_shovel's can; the lock is released when the process clearing
+    %% that shovel exits, so the other shovel is still cleared.
+    ok = meck:new(rqm_shovel, [no_link]),
+    ok = meck:expect(rqm_shovel, cleanup, fun
+        (<<"migration_q_p1">> = Name, _) ->
+            true = global:set_lock({dynamic_shovel, Name}, [node()]),
+            exit(noproc);
+        (Name, _) ->
+            case global:set_lock({dynamic_shovel, Name}, [node()], 10) of
+                true -> global:del_lock({dynamic_shovel, Name}, [node()]);
+                false -> exit(lock_held)
+            end
+    end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, {exit, killed_by_test, []}}], run_worker(Resource)),
+    ?assertMatch(
+        [
+            {_, {rqm_shovel, cleanup, [<<"migration_q_p1">>, <<"/">>]}, exit, noproc, _},
+            {_, {rqm_shovel, cleanup, [<<"migration_q_p2">>, <<"/">>]}, true}
+        ],
+        meck:history(rqm_shovel)
+    ),
+    %% Neither shovel is cleared in the worker, which would keep a lock left
+    %% held, and the worker waits for both clears.
+    [Worker] = [P || {P, {rqm_db, update_queue_status_failed, _}, _} <- meck:history(rqm_db)],
+    Cleaners = [element(1, H) || H <- meck:history(rqm_shovel)],
+    ?assertNot(lists:member(Worker, Cleaners)),
+    ?assertEqual([], [C || C <- Cleaners, is_process_alive(C)]),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% A shovel that takes too long to clear is left to finish rather than
+%% killed, and the worker still clears the other shovel and reports.
+slow_shovel_clear_is_not_killed_test(_Config) ->
+    mock_worker_db(),
+    Killer = spawn(fun() ->
+        receive
+            {child, CPid} -> exit(CPid, killed_by_test)
+        after 5000 -> ok
+        end
+    end),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Killer ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun(<<"/">>, <<"shovel">>, _) ->
+        [{value, running}]
+    end),
+    Self = self(),
+    ok = meck:new(rqm_shovel, [no_link]),
+    ok = meck:expect(rqm_shovel, cleanup, fun
+        (<<"migration_q_p1">>, _) ->
+            Self ! {clearing, self()},
+            receive
+                release -> Self ! cleared
+            after 10000 -> ok
+            end,
+            ok;
+        (_, _) ->
+            ok
+    end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, {exit, killed_by_test, []}}], run_worker(Resource)),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p2">>, <<"/">>]}, ok}],
+        meck:history(rqm_shovel)
+    ),
+    Cleaner =
+        receive
+            {clearing, C} -> C
+        after 5000 -> ct:fail(never_cleared)
+        end,
+    Cleaner ! release,
+    receive
+        cleared -> ok
+    after 5000 -> ct:fail(clear_did_not_finish)
+    end.
+
+%% Only the shovels that exist are cleared.
+killed_child_clears_existing_shovels_test(_Config) ->
+    mock_worker_db(),
+    Killer = spawn(fun() ->
+        receive
+            {child, CPid} -> exit(CPid, killed_by_test)
+        after 5000 -> ok
+        end
+    end),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Killer ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun
+        (<<"/">>, <<"shovel">>, <<"migration_q_p2">>) -> [{value, running}];
+        (<<"/">>, <<"shovel">>, _) -> not_found
+    end),
+    ok = meck:new(rqm_shovel, [no_link]),
+    ok = meck:expect(rqm_shovel, cleanup, 2, ok),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, {exit, killed_by_test, []}}], run_worker(Resource)),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p2">>, <<"/">>]}, ok}],
+        meck:history(rqm_shovel)
+    ).
+
+%% The child does not outlive its worker.
+child_stops_with_worker_test(_Config) ->
+    mock_worker_db(),
+    Self = self(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Self ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Q = amqqueue:new(Resource, none, true, false, none, [], <<"/">>, #{}),
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = {erlang:system_time(), node()}},
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(Gatherer),
+    Worker = spawn(fun() -> rqm:do_migration(Q, Gatherer, Opts) end),
+    CPid =
+        receive
+            {child, C} -> C
+        after 5000 ->
+            exit(Worker, kill),
+            ct:fail(child_never_started)
+        end,
+    MRef = erlang:monitor(process, CPid),
+    exit(Worker, kill),
+    receive
+        {'DOWN', MRef, process, CPid, _} -> ok
+    after 5000 ->
+        exit(CPid, kill),
+        ct:fail(child_outlived_worker)
+    end.
+
+%% Messages that are not the child's result do not extend the wait (#168).
+other_messages_do_not_extend_wait_test(_Config) ->
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 200 end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Self = self(),
+    {Waiter, WRef} = spawn_monitor(fun() ->
+        Self ! {waited, rqm:wait_for_migration(self(), make_ref(), Resource, 1)}
+    end),
+    Pinger = spawn(fun Ping() ->
+        Waiter ! unrelated,
+        timer:sleep(20),
+        Ping()
+    end),
+    receive
+        {waited, Result} ->
+            exit(Pinger, kill),
+            ?assertEqual({error, Resource, timeout}, Result);
+        {'DOWN', WRef, process, Waiter, Why} ->
+            exit(Pinger, kill),
+            ct:fail({waiter_crashed, Why})
+    after 2000 ->
+        exit(Pinger, kill),
+        exit(Waiter, kill),
+        ct:fail(wait_was_extended)
+    end.
 
 %% A child that reports just as the worker's last wait runs out. Its result
 %% is used, and nothing is left in the worker's mailbox: a pool worker stops
