@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
     <table class="facts">
       <tr>
         <th>Migration:</th>
-        <td><%= queue_migration_detail_status.migration.display_id %></td>
+        <td><%= fmt_string(queue_migration_detail_status.migration.display_id) %></td>
       </tr>
       <tr>
         <th>Virtual Host:</th>

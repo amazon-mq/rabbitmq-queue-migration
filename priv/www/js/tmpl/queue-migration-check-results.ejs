@@ -111,7 +111,7 @@ if (compatibility_results.vhost === "all" && compatibility_results.vhost_results
                 <%= check.status === 'passed' ? '✓ Passed' : '✗ Failed' %>
               </span>
             </td>
-            <td><%= check.message %></td>
+            <td><%= fmt_string(check.message) %></td>
           </tr>
           <% }); %>
         </tbody>
