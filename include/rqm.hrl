@@ -100,7 +100,8 @@
     rollback_completed_at,
     % List of rollback errors per queue
     rollback_errors,
-    % List of snapshot info: [{Node, SnapshotId, VolumeId}, ...]
+    % List of snapshot info: [{Node, SnapshotId, VolumeId, InstanceId}, ...];
+    % records written by 1.0.0 and 1.0.1 hold {Node, SnapshotId, VolumeId}
     snapshots,
     % Whether to skip unsuitable queues instead of blocking migration
     skip_unsuitable_queues = false :: boolean() | '_',
