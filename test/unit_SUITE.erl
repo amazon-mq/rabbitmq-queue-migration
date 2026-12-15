@@ -213,6 +213,7 @@
     rollback_completed_after_pending_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
+    rollback_pending_failure_returns_error_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -450,7 +451,8 @@ groups() ->
             rollback_pending_is_sticky_test,
             rollback_completed_after_pending_test,
             count_update_waits_for_other_writer_test,
-            snapshots_update_keeps_status_test
+            snapshots_update_keeps_status_test,
+            rollback_pending_failure_returns_error_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -2876,3 +2878,27 @@ snapshots_update_keeps_status_test(_Config) ->
     {ok, M} = rqm_db:get_migration(Id),
     ?assertEqual(rollback_pending, M#queue_migration.status),
     ?assertEqual([snap], M#queue_migration.snapshots).
+
+%% A migration that ends rollback_pending must come back from
+%% start_with_lock/3 as an error, not crash its exception handler (#127).
+rollback_pending_failure_returns_error_test(_Config) ->
+    Id = {erlang:system_time(), node()},
+    Errors = [{error, rabbit_misc:r(<<"/">>, queue, <<"q1">>), {error, boom, []}}],
+    Failure = {migration_failed_rollback_pending, {errors, Errors}},
+    %% Preparation starts by starting a gatherer. Fail there the way a failed
+    %% queue does: mark the migration rollback_pending, then raise.
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, start_link, fun() ->
+        {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+        error(Failure)
+    end),
+    Opts0 = eligible_count_opts(undefined, []),
+    Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
+    ?assertEqual({error, {error, Failure}}, rqm:start_with_lock({?MODULE, self()}, [], Opts)),
+    {ok, M} = rqm_db:get_migration(Id),
+    ?assertEqual(rollback_pending, M#queue_migration.status),
+    %% The handler recorded the formatted error.
+    ?assertMatch(
+        <<"Migration failed: 1 error(s), 0 aborted. Rollback pending.", _/binary>>,
+        M#queue_migration.error
+    ).
