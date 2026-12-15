@@ -60,6 +60,9 @@
     migration_id_no_url_unsafe_chars_test/1,
     migration_id_different_nodes_test/1,
     migration_id_different_timestamps_test/1,
+    migration_id_parse_roundtrip_test/1,
+    migration_id_unknown_atom_rejected_test/1,
+    migration_id_wrong_shape_rejected_test/1,
 
     % Padding tests
     add_base64_padding_test/1,
@@ -273,7 +276,10 @@ groups() ->
             migration_id_encoding_test,
             migration_id_no_url_unsafe_chars_test,
             migration_id_different_nodes_test,
-            migration_id_different_timestamps_test
+            migration_id_different_timestamps_test,
+            migration_id_parse_roundtrip_test,
+            migration_id_unknown_atom_rejected_test,
+            migration_id_wrong_shape_rejected_test
         ]},
         {padding_tests, [parallel], [
             add_base64_padding_test,
@@ -741,6 +747,32 @@ migration_id_different_timestamps_test(_Config) ->
     Id2 = rqm_util:format_migration_id({Timestamp2, Node}),
 
     ?assertNotEqual(Id1, Id2).
+
+migration_id_parse_roundtrip_test(_Config) ->
+    MigrationId = rqm_util:generate_migration_id(),
+    ?assertEqual(
+        {ok, MigrationId},
+        rqm_util:parse_migration_id(rqm_util:format_migration_id(MigrationId))
+    ).
+
+%% An ID naming a node this one has never seen must not add an atom.
+migration_id_unknown_atom_rejected_test(_Config) ->
+    Name = iolist_to_binary([
+        "rqm_unknown_node_", integer_to_list(erlang:unique_integer([positive]))
+    ]),
+    %% {1, Name} in the external term format, built without creating the atom.
+    Bin = <<131, 104, 2, 97, 1, 119, (byte_size(Name)), Name/binary>>,
+    ?assertEqual(error, rqm_util:parse_migration_id(rqm_util:base64url_encode(Bin))),
+    ?assertError(badarg, binary_to_existing_atom(Name)).
+
+migration_id_wrong_shape_rejected_test(_Config) ->
+    lists:foreach(
+        fun(Term) ->
+            Encoded = rqm_util:base64url_encode(term_to_binary(Term)),
+            ?assertEqual(error, rqm_util:parse_migration_id(Encoded))
+        end,
+        [<<"x">>, {node(), 1}, {1, <<"x">>}, {<<"x">>, node()}, {1, node(), extra}, [1 | node()]]
+    ).
 
 %% =============================================================================
 %% Padding Tests

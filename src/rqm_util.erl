@@ -129,12 +129,20 @@ generate_migration_id() ->
 
 %% @doc Parse a URL-encoded migration ID string back to the original tuple
 %% Returns {ok, MigrationId} or error if the input is invalid
+%% The ID comes from a request URL, so decode it with `safe', which refuses a
+%% term that would create an atom. The node of any stored migration is already
+%% an atom here.
 -spec parse_migration_id(binary()) -> {ok, {integer(), atom()}} | error.
 parse_migration_id(UrlEncoded) ->
     try
         Decoded = uri_string:percent_decode(UrlEncoded),
         Bin = base64url_decode(Decoded),
-        {ok, binary_to_term(Bin)}
+        case binary_to_term(Bin, [safe]) of
+            {Timestamp, Node} = MigrationId when is_integer(Timestamp), is_atom(Node) ->
+                {ok, MigrationId};
+            _ ->
+                error
+        end
     catch
         _:_ -> error
     end.
