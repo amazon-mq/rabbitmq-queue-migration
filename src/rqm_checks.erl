@@ -40,6 +40,7 @@
     check_balance/3,
     determine_insufficient_space_reason/4,
     check_queue_count_result/3,
+    check_queue_synchronization_result/1,
     skipped_queues/3
 ]).
 -endif.
@@ -1150,7 +1151,8 @@ check_queue_synchronization_result(Synchronization) ->
                 rabbit_misc:rs(R#unsuitable_queue.resource)
              || R <- UnsuitableRecords
             ]),
-            Message = iolist_to_binary([
+            %% rabbit_misc:rs/1 returns code points, not bytes.
+            Message = unicode:characters_to_binary([
                 <<"Unsynchronized queues: ">>,
                 QueueNamesStr,
                 <<". Wait for all mirrors to synchronize before migration.">>

@@ -379,7 +379,7 @@ update_queue_status_failed(
                     [ExpectedCount, SrcCount, DestCount]
                 );
             {Class, Reason, _Stack} ->
-                rqm_util:unicode_format("~s: ~p", [Class, Reason]);
+                rqm_util:unicode_format("~ts: ~tp", [Class, Reason]);
             {timeout, Details} ->
                 rqm_util:unicode_format("Timeout: ~p", [Details]);
             {queue_not_found, Details} ->
