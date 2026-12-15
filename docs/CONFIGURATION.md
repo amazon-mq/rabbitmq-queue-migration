@@ -202,7 +202,7 @@ queue_migration.snapshot_mode = tar
 
 **Type:** Boolean\
 **Default:** true\
-**Description:** Whether to delete snapshots after successful migration
+**Description:** Whether to delete snapshots after successful migration, and after a failed migration preparation
 
 **Usage:**
 ```erlang

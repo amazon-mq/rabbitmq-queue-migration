@@ -96,6 +96,12 @@
     parse_options_set_default_queue_type_test/1,
     message_ttl_opts_forces_tolerance_test/1,
     message_ttl_opts_without_flag_test/1,
+    failed_preparation_cleans_up_snapshots_test/1,
+    failed_preparation_does_not_wait_test/1,
+    preparation_cleanup_skips_none_mode_test/1,
+    preparation_cleanup_honours_setting_test/1,
+    preparation_cleanup_runs_on_each_node_test/1,
+    successful_preparation_keeps_snapshots_test/1,
     request_body_empty_test/1,
     request_body_object_test/1,
     request_body_invalid_json_test/1,
@@ -262,12 +268,21 @@ all() ->
         {group, compat_check_scope},
         {group, validation_error_text},
         {group, worker_outcome},
+        {group, preparation_failure},
         {group, queue_status_records},
         {group, migration_records}
     ].
 
 groups() ->
     [
+        {preparation_failure, [], [
+            failed_preparation_cleans_up_snapshots_test,
+            failed_preparation_does_not_wait_test,
+            preparation_cleanup_skips_none_mode_test,
+            preparation_cleanup_honours_setting_test,
+            preparation_cleanup_runs_on_each_node_test,
+            successful_preparation_keeps_snapshots_test
+        ]},
         {base64url_encoding, [parallel], [
             base64url_encode_basic_test,
             base64url_encode_with_padding_test,
@@ -542,6 +557,7 @@ end_per_testcase(_TestCase, _Config) ->
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
     application:unset_env(rabbitmq_queue_migration, max_queues_for_migration),
+    application:unset_env(rabbitmq_queue_migration, cleanup_snapshots_on_success),
     ok.
 
 %% =============================================================================
@@ -3171,3 +3187,135 @@ unsynchronized_queues_message_keeps_unicode_test(_Config) ->
         >>,
         Message
     ).
+
+%% =============================================================================
+%% Preparation failure
+%% =============================================================================
+
+%% Run collect_preparation_results/2 over these node results, in this order.
+collect_preparation(Results) ->
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    lists:foreach(fun(Result) -> report_preparation(Gatherer, Result) end, Results),
+    catch rqm:collect_preparation_results(Gatherer, length(Results)).
+
+report_preparation(Gatherer, Result) ->
+    ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_gatherer:in(Gatherer, Result),
+    ok = rqm_gatherer:finish(Gatherer).
+
+prepared(SnapshotState) ->
+    {ok, #{node() => #{ebs_snapshot_state => SnapshotState}}}.
+
+mock_snapshot_cleanup() ->
+    ok = meck:new(rqm_snapshot, [passthrough, no_link]),
+    ok = meck:expect(rqm_snapshot, cleanup_snapshot, fun(_) -> ok end).
+
+cleaned_up_snapshots() ->
+    [Id || {_, {rqm_snapshot, cleanup_snapshot, [Id]}, _} <- meck:history(rqm_snapshot)].
+
+-define(PREPARATION_ERROR, {snapshot_failed, "vol-2", refused}).
+
+%% A node that fails before this one has reported must not leave this node's
+%% snapshot behind (#121).
+failed_preparation_cleans_up_snapshots_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Snapshot = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
+    lists:foreach(
+        fun(Results) ->
+            meck:reset(rqm_snapshot),
+            ?assertEqual(
+                {error, {migration_preparation, ?PREPARATION_ERROR}}, collect_preparation(Results)
+            ),
+            meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
+            ?assertError(timeout, meck:wait(2, rqm_snapshot, cleanup_snapshot, '_', 500)),
+            ?assertEqual([<<"snap-1">>], cleaned_up_snapshots())
+        end,
+        [
+            [{error, ?PREPARATION_ERROR}, prepared(Snapshot)],
+            [prepared(Snapshot), {error, ?PREPARATION_ERROR}]
+        ]
+    ).
+
+%% The failure is raised without waiting for the nodes that have not reported.
+%% The snapshot of a node that already prepared is cleaned up at once, and that
+%% of a node still preparing once the remaining nodes have reported, even though the process that
+%% collected the results, which started the gatherer, has since exited. A
+%% second failure is passed over.
+failed_preparation_does_not_wait_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Self = self(),
+    {Collector, CollectorRef} = spawn_monitor(fun() ->
+        {ok, G} = rqm_gatherer:start_link(),
+        Self ! {gatherer, G},
+        receive
+            collect -> ok
+        after 5000 -> exit(never_told_to_collect)
+        end,
+        Self ! {collected, catch rqm:collect_preparation_results(G, 4)},
+        exit(collector_exited)
+    end),
+    Gatherer =
+        receive
+            {gatherer, G} -> G;
+            {'DOWN', CollectorRef, process, Collector, Why} -> ct:fail({collector_crashed, Why})
+        after 5000 -> ct:fail(no_gatherer)
+        end,
+    ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_gatherer:fork(Gatherer),
+    report_preparation(Gatherer, prepared({<<"snap-early">>, <<"vol-1">>, <<"i-1">>})),
+    report_preparation(Gatherer, {error, ?PREPARATION_ERROR}),
+    Collector ! collect,
+    receive
+        {collected, Collected} ->
+            ?assertEqual({error, {migration_preparation, ?PREPARATION_ERROR}}, Collected)
+    after 5000 ->
+        ct:fail(waited_for_unreported_nodes)
+    end,
+    receive
+        {'DOWN', CollectorRef, process, Collector, collector_exited} -> ok
+    after 5000 -> ct:fail(collector_still_running)
+    end,
+    ?assert(is_process_alive(Gatherer)),
+    meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
+    ?assertEqual([<<"snap-early">>], cleaned_up_snapshots()),
+    ok = rqm_gatherer:in(Gatherer, {error, another_failure}),
+    ok = rqm_gatherer:finish(Gatherer),
+    ok = rqm_gatherer:in(Gatherer, prepared({<<"snap-late">>, <<"vol-1">>, <<"i-1">>})),
+    ok = rqm_gatherer:finish(Gatherer),
+    meck:wait(2, rqm_snapshot, cleanup_snapshot, '_', 5000),
+    ?assertError(timeout, meck:wait(3, rqm_snapshot, cleanup_snapshot, '_', 500)),
+    ?assertEqual([<<"snap-early">>, <<"snap-late">>], cleaned_up_snapshots()).
+
+preparation_cleanup_skips_none_mode_test(_Config) ->
+    mock_snapshot_cleanup(),
+    ok = rqm:clean_up_preparation_snapshots(#{node() => #{ebs_snapshot_state => <<"none">>}}),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% With cleanup_snapshots_on_success set to false, snapshots are kept.
+preparation_cleanup_honours_setting_test(_Config) ->
+    application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
+    mock_snapshot_cleanup(),
+    ok = rqm:clean_up_preparation_snapshots(prepared_state(<<"snap-1">>)),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% Each node cleans up only its own snapshot; a node that cannot be reached
+%% does not stop the others.
+preparation_cleanup_runs_on_each_node_test(_Config) ->
+    mock_snapshot_cleanup(),
+    State = maps:merge(prepared_state(<<"snap-here">>), #{
+        'nonode@nohost' => #{ebs_snapshot_state => {<<"snap-there">>, <<"v">>, <<"i">>}}
+    }),
+    ok = rqm:clean_up_preparation_snapshots(State),
+    ?assertEqual([<<"snap-here">>], cleaned_up_snapshots()).
+
+prepared_state(SnapshotId) ->
+    #{node() => #{ebs_snapshot_state => {SnapshotId, <<"vol-1">>, <<"i-1">>}}}.
+
+successful_preparation_keeps_snapshots_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Snapshot = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
+    ?assertEqual(
+        {ok, #{node() => #{ebs_snapshot_state => Snapshot}}},
+        collect_preparation([prepared(Snapshot)])
+    ),
+    ?assertError(timeout, meck:wait(rqm_snapshot, cleanup_snapshot, '_', 500)).

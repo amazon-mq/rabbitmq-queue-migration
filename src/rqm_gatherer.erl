@@ -21,7 +21,7 @@
 
 -behaviour(gen_server2).
 
--export([start_link/0, stop/1, fork/1, finish/1, in/2, sync_in/2, out/1]).
+-export([start_link/0, stop/1, fork/1, finish/1, in/2, sync_in/2, out/1, out/2]).
 
 -export([
     init/1,
@@ -71,7 +71,14 @@ sync_in(Pid, Value) ->
 -spec out(pid()) -> {'value', any()} | 'empty'.
 
 out(Pid) ->
-    gen_server2:call(Pid, out, infinity).
+    out(Pid, infinity).
+
+%% Exits if no value arrives within `Timeout'; the gatherer then answers the
+%% next value to that dead call, so stop it rather than call out again.
+-spec out(pid(), timeout()) -> {'value', any()} | 'empty'.
+
+out(Pid, Timeout) ->
+    gen_server2:call(Pid, out, Timeout).
 
 init([]) ->
     {ok, #gstate{forks = 0, values = queue:new(), blocked = queue:new()}, hibernate,
