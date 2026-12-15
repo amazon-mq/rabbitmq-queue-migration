@@ -180,6 +180,8 @@
     batch_allocation_follows_leaders_test/1,
     batch_allocation_splits_evenly_test/1,
     batch_allocation_gives_spare_to_other_nodes_test/1,
+    batch_allocation_stays_balanced_test/1,
+    batch_allocation_moves_only_as_needed_test/1,
     batch_allocation_excludes_skipped_queues_test/1,
     batch_allocation_caps_at_eligible_queues_test/1,
     batch_allocation_without_batch_size_test/1,
@@ -470,6 +472,8 @@ groups() ->
             batch_allocation_follows_leaders_test,
             batch_allocation_splits_evenly_test,
             batch_allocation_gives_spare_to_other_nodes_test,
+            batch_allocation_stays_balanced_test,
+            batch_allocation_moves_only_as_needed_test,
             batch_allocation_excludes_skipped_queues_test,
             batch_allocation_caps_at_eligible_queues_test,
             batch_allocation_without_batch_size_test,
@@ -2560,6 +2564,89 @@ batch_allocation_gives_spare_to_other_nodes_test(_Config) ->
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 1}, {'c@host', 3}],
         rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, largest_first))
+    ).
+
+%% Repeated batches keep passing the leader balance check, which counts the
+%% queues a run skips too, since they stay classic queues (#188). Each batch
+%% is still the full batch size.
+batch_allocation_stays_balanced_test(_Config) ->
+    Unsuitable = [<<"m.a@host.u", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 4)],
+    #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(undefined, Unsuitable),
+    Layouts = [
+        {[{N, 10} || N <- ?ALLOC_NODES], [], 4},
+        {[{'a@host', 16}, {'b@host', 10}, {'c@host', 10}], [], 6},
+        {[{'a@host', 10}, {'b@host', 11}, {'c@host', 10}], Skipped, 4}
+    ],
+    lists:foreach(
+        fun({Start, Skip, BatchSize}) ->
+            Opts = (allocation_opts(BatchSize, smallest_first))#migration_opts{
+                unsuitable_queues = Skip
+            },
+            run_batches(Start, Skip, Opts, 5)
+        end,
+        Layouts
+    ).
+
+run_batches(_Remaining, _Skip, _Opts, 0) ->
+    ok;
+run_batches(Remaining, Skip, #migration_opts{batch_size = BatchSize} = Opts, Batches) ->
+    _ = meck:unload(),
+    Unsuitable = [
+        scope_queue(Name, #{leader => 'a@host'})
+     || Name <- lists:usort([R#unsuitable_queue.resource#resource.name || R <- Skip])
+    ],
+    mock_classic_queues(lists:append([led_by(N, C) || {N, C} <- Remaining]) ++ Unsuitable),
+    Shares = rqm:compute_node_allocations(?ALLOC_NODES, Opts),
+    ?assertEqual(BatchSize, lists:sum([S || {_, S} <- Shares])),
+    Left = [{N, C - proplists:get_value(N, Shares)} || {N, C} <- Remaining],
+    Held = maps:from_list([
+        {N,
+            C +
+                case N of
+                    'a@host' -> length(Unsuitable);
+                    _ -> 0
+                end}
+     || {N, C} <- Left
+    ]),
+    ?assertEqual({Held, true}, {Held, rqm_checks:leaders_balanced(Held)}),
+    run_batches(Left, Skip, Opts, Batches - 1).
+
+%% Only as many queues as needed are moved to keep the leaders balanced, and
+%% from a node the run would leave leading none only when nothing else helps.
+%% If the moves do not get the split to pass, the split is left even.
+batch_allocation_moves_only_as_needed_test(_Config) ->
+    mock_classic_queues(led_by('a@host', 16) ++ led_by('b@host', 10) ++ led_by('c@host', 10)),
+    ?assertEqual(
+        [{'a@host', 4}, {'b@host', 1}, {'c@host', 1}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(6, smallest_first))
+    ),
+    _ = meck:unload(),
+    mock_classic_queues(led_by('a@host', 10) ++ led_by('b@host', 12) ++ led_by('c@host', 16)),
+    ?assertEqual(
+        [{'a@host', 10}, {'b@host', 8}, {'c@host', 10}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(28, smallest_first))
+    ),
+    _ = meck:unload(),
+    Ten = [list_to_atom("n" ++ integer_to_list(I) ++ "@host") || I <- lists:seq(1, 10)],
+    [X, Y | Others] = Ten,
+    mock_classic_queues(
+        led_by(X, 4) ++ led_by(Y, 6) ++ lists:append([led_by(N, 5) || N <- Others])
+    ),
+    ?assertEqual(
+        [{X, 3}, {Y, 5} | [{N, 4} || N <- Others]],
+        rqm:compute_node_allocations(Ten, allocation_opts(40, smallest_first))
+    ),
+    _ = meck:unload(),
+    mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 4) ++ led_by('c@host', 5)),
+    #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(
+        undefined, [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 5)]
+    ),
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
+        rqm:compute_node_allocations(
+            ?ALLOC_NODES,
+            (allocation_opts(3, smallest_first))#migration_opts{unsuitable_queues = Skipped}
+        )
     ).
 
 batch_allocation_excludes_skipped_queues_test(_Config) ->
