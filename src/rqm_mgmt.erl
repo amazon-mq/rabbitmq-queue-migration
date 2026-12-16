@@ -479,7 +479,7 @@ format_display_id({Timestamp, Node}, VHost, _StartedAt) ->
 format_resource(#resource{virtual_host = VHost, name = Name}) ->
     #{
         vhost => VHost,
-        name => Name
+        name => json_text(Name)
     }.
 
 format_timestamp(undefined) ->
@@ -498,17 +498,21 @@ undefined_to_null(undefined) ->
 undefined_to_null(Error) ->
     Error.
 
-%% A migration error stored by 1.x can hold Latin-1 bytes, which rabbit_json
-%% cannot encode; that would fail the whole status response, so convert them.
-%% Valid UTF-8 is taken as written, which misreads the rare Latin-1 byte
-%% sequence that happens to be valid UTF-8.
 error_to_json(Error) when is_binary(Error) ->
-    case rqm_util:is_valid_utf8(Error) of
-        true -> Error;
-        false -> unicode:characters_to_binary(Error, latin1)
-    end;
+    json_text(Error);
 error_to_json(Error) ->
     undefined_to_null(Error).
+
+%% rabbit_json cannot encode a binary that is not valid UTF-8, and one such
+%% value fails the whole status response. A migration error stored by 1.x can
+%% hold Latin-1 bytes, and a queue name need not be valid UTF-8, so take such
+%% a binary as Latin-1. Valid UTF-8 is taken as written, which misreads the
+%% rare Latin-1 byte sequence that happens to be valid UTF-8.
+json_text(Bin) ->
+    case rqm_util:is_valid_utf8(Bin) of
+        true -> Bin;
+        false -> unicode:characters_to_binary(Bin, latin1)
+    end.
 
 calculate_progress_percentage(_, 0) ->
     0;
