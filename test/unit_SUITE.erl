@@ -253,6 +253,9 @@
     compat_issues_honour_allow_message_ttl_test/1,
     compat_issues_include_unsynchronized_test/1,
     compat_results_convert_latin1_queue_name_test/1,
+    check_all_converts_latin1_vhost_name_test/1,
+    start_unsynchronized_converts_latin1_queue_name_test/1,
+    status_converts_latin1_vhost_name_test/1,
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
@@ -589,6 +592,9 @@ groups() ->
             compat_issues_honour_allow_message_ttl_test,
             compat_issues_include_unsynchronized_test,
             compat_results_convert_latin1_queue_name_test,
+            check_all_converts_latin1_vhost_name_test,
+            start_unsynchronized_converts_latin1_queue_name_test,
+            status_converts_latin1_vhost_name_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
             plugin_not_ready_error_is_readable_test
@@ -3001,6 +3007,74 @@ compat_results_convert_latin1_queue_name_test(_Config) ->
             )
         ),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, Name).
+
+%% /check/all reports every vhost, and a vhost name that is not valid UTF-8
+%% is shown as Latin-1, in the vhost's entry and in its queues' results,
+%% rather than failing the whole response (#215).
+check_all_converts_latin1_vhost_name_test(_Config) ->
+    VHost = <<"caf", 16#E9>>,
+    Readiness = #{
+        vhost => VHost,
+        overall_ready => false,
+        skip_unsuitable_queues => false,
+        system_checks => #{all_passed => true, checks => []},
+        queue_checks => #{
+            summary => #{},
+            results => [
+                {rabbit_misc:r(VHost, queue, <<"q">>), {unsuitable, [{queue_expires, "expires"}]}}
+            ]
+        }
+    },
+    #{<<"vhost">> := Name, <<"queue_checks">> := #{<<"results">> := [#{<<"vhost">> := QName}]}} =
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:format_readiness(Readiness))),
+    ?assertEqual(<<"caf\x{E9}"/utf8>>, Name),
+    ?assertEqual(<<"caf\x{E9}"/utf8>>, QName).
+
+%% Status shows a stored migration whose vhost is not valid UTF-8, which
+%% 1.0.0-1.0.4 could record, as Latin-1, rather than failing (#215).
+status_converts_latin1_vhost_name_test(_Config) ->
+    VHost = <<"caf", 16#E9>>,
+    M = #queue_migration{
+        id = {erlang:system_time(millisecond), node()},
+        vhost = VHost,
+        started_at = os:timestamp(),
+        status = completed,
+        total_queues = 1,
+        completed_queues = 1,
+        skipped_queues = 0,
+        snapshots = []
+    },
+    Q = #queue_migration_status{
+        key = {rabbit_misc:r(VHost, queue, <<"q">>), M#queue_migration.id},
+        queue_resource = rabbit_misc:r(VHost, queue, <<"q">>),
+        migration_id = M#queue_migration.id,
+        status = completed,
+        total_messages = 1,
+        migrated_messages = 1
+    },
+    #{<<"vhost">> := Name, <<"display_id">> := DisplayId} =
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:migration_to_json(M))),
+    ?assertEqual(<<"caf\x{E9}"/utf8>>, Name),
+    ?assertMatch(<<"caf\x{E9} ("/utf8, _/binary>>, DisplayId),
+    #{<<"resource">> := #{<<"vhost">> := QVHost}} =
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:queue_status_to_json(Q))),
+    ?assertEqual(<<"caf\x{E9}"/utf8>>, QVHost).
+
+%% A start refused for unsynchronized queues gets its 400 even when a queue
+%% name is not valid UTF-8, with the name shown as Latin-1 (#215).
+start_unsynchronized_converts_latin1_queue_name_test(_Config) ->
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, validate_and_start, fun(_) ->
+        {error, {unsynchronized_queues, [<<"caf", 16#E9>>, <<"plain">>]}}
+    end),
+    ok = meck:new(cowboy_req, [passthrough, no_link]),
+    ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, Req) -> Req#{test_code => Code} end),
+    {stop, Req, {start, context}} =
+        rqm_mgmt:start_validated_migration(#{}, #{}, {start, context}),
+    ?assertEqual(400, maps:get(test_code, Req)),
+    #{<<"unsynchronized_queues">> := Names} =
+        rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+    ?assertEqual([<<"caf\x{E9}"/utf8>>, <<"plain">>], Names).
 
 compat_statuses(Results) ->
     lists:sort([{R#resource.name, Status} || {R, {Status, _}} <- Results]).

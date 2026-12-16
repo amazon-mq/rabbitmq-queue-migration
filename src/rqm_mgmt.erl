@@ -28,6 +28,8 @@
     migration_to_json/1,
     queue_status_to_json/1,
     format_queue_checks/1,
+    format_readiness/1,
+    start_validated_migration/3,
     requires_admin/2,
     accept_status_update/3
 ]).
@@ -309,7 +311,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message,
-                unsynchronized_queues => QueueNames
+                unsynchronized_queues => [json_text(Name) || Name <- QueueNames]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {rollback_pending, Pending}} = Error ->
@@ -430,7 +432,7 @@ migration_to_json(#queue_migration{
     #{
         id => rqm_util:format_migration_id(Id),
         display_id => format_display_id(Id, VHost, StartedAt),
-        vhost => VHost,
+        vhost => json_text(VHost),
         started_at => format_timestamp(StartedAt),
         completed_at => format_timestamp(CompletedAt),
         total_queues => TotalQueues,
@@ -460,7 +462,7 @@ migration_to_json_detail(#queue_migration{
     #{
         id => rqm_util:format_migration_id(Id),
         display_id => format_display_id(Id, VHost, StartedAt),
-        vhost => VHost,
+        vhost => json_text(VHost),
         started_at => format_timestamp(StartedAt),
         completed_at => format_timestamp(CompletedAt),
         total_queues => TotalQueues,
@@ -508,11 +510,11 @@ skip_reasons_json(_Status, Error) ->
     {Error, #{}}.
 
 format_display_id(Id, VHost, _StartedAt) ->
-    rqm_util:format_display_id(Id, VHost).
+    json_text(rqm_util:format_display_id(Id, VHost)).
 
 format_resource(#resource{virtual_host = VHost, name = Name}) ->
     #{
-        vhost => VHost,
+        vhost => json_text(VHost),
         name => json_text(Name)
     }.
 
@@ -863,7 +865,7 @@ format_readiness(#{
     queue_checks := QueueChecks
 }) ->
     #{
-        vhost => VHost,
+        vhost => json_text(VHost),
         overall_ready => Ready,
         skip_unsuitable_queues => Skip,
         system_checks => format_system_checks(SysChecks),
@@ -882,11 +884,11 @@ format_queue_checks(#{summary := Summary, results := Results}) ->
 queue_sort_key(#resource{virtual_host = VHost, name = Name}) -> {VHost, Name}.
 
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {compatible, _}}) ->
-    #{name => json_text(Name), vhost => VHost, compatible => true, issues => []};
+    #{name => json_text(Name), vhost => json_text(VHost), compatible => true, issues => []};
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {unsuitable, Issues}}) ->
     #{
         name => json_text(Name),
-        vhost => VHost,
+        vhost => json_text(VHost),
         compatible => false,
         issues => [format_issue(I) || I <- Issues]
     }.
