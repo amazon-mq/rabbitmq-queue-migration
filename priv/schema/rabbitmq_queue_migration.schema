@@ -13,7 +13,7 @@
 {mapping, "queue_migration.ebs_volume_device", "rabbitmq_queue_migration.ebs_volume_device",
     [{datatype, string}]}.
 
-%% Cleanup snapshots on successful migration
+%% Cleanup snapshots on successful migration, and after a failed migration preparation
 {mapping, "queue_migration.cleanup_snapshots_on_success", "rabbitmq_queue_migration.cleanup_snapshots_on_success",
     [{datatype, {enum, [true, false]}}]}.
 

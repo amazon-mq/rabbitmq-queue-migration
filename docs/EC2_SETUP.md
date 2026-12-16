@@ -11,7 +11,7 @@ The RabbitMQ queue migration plugin requires EC2 API access to:
 - Query attached EBS volumes (`ec2:DescribeVolumes`)
 - Create snapshots of those volumes (`ec2:CreateSnapshot`)
 - Check snapshot status (`ec2:DescribeSnapshots`)
-- Delete snapshots after successful migration (`ec2:DeleteSnapshot`)
+- Delete snapshots after successful migration, and after a failed migration preparation (`ec2:DeleteSnapshot`)
 - Tag snapshots as they are created (`ec2:CreateTags`)
 
 > [!IMPORTANT]
@@ -328,7 +328,7 @@ The `rabbitmq_queue_migration` plugin performs the following operations during m
 1. **Query Volumes**: Calls `ec2:DescribeVolumes` to find EBS volumes attached to the instance
 2. **Create Snapshots**: Calls `ec2:CreateSnapshot` to create crash-consistent snapshots before migration, after first sending the same request with `DryRun` during pre-migration validation
 3. **Monitor Progress**: Calls `ec2:DescribeSnapshots` to check snapshot completion status
-4. **Cleanup Snapshots**: Calls `ec2:DeleteSnapshot` to remove snapshots after successful migration (when `cleanup_snapshots_on_success` is enabled)
+4. **Cleanup Snapshots**: Calls `ec2:DeleteSnapshot` to remove snapshots after successful migration, and after a failed migration preparation (when `cleanup_snapshots_on_success` is enabled)
 
 Snapshots are created with a `Description` of the form `RabbitMQ migration snapshot <timestamp> on <node>`. Each snapshot is tagged in the same `CreateSnapshot` request, which is why `ec2:CreateTags` is required: it gets a copy of the data volume's tags (except reserved `aws:` keys), plus `rabbitmq-queue-migration:purpose=pre-migration`.
 
@@ -349,8 +349,8 @@ shown above uses `"Resource": "*"` which applies globally, but you may want to a
 
 ### Snapshot Retention
 
-By default, the plugin automatically deletes snapshots after successful migration
-(`queue_migration.cleanup_snapshots_on_success = true`). This behavior can be disabled by setting the configuration option to
+By default, the plugin automatically deletes snapshots after successful migration, and after a failed migration
+preparation (`queue_migration.cleanup_snapshots_on_success = true`). This behavior can be disabled by setting the configuration option to
 `false` if you want to retain snapshots for audit or rollback purposes. If cleanup is disabled, consider implementing a
 lifecycle policy or cleanup script to manage snapshot retention and costs.
 
@@ -370,7 +370,7 @@ aws ec2 describe-snapshots \
 After completing these steps, your RabbitMQ EC2 instances will have the necessary IAM permissions to:
 - Query attached EBS volumes
 - Create and tag snapshots during queue migration
-- Monitor snapshot status and delete snapshots after migration completes
+- Monitor snapshot status and delete snapshots after migration completes, or after its preparation fails
 
 The `rabbitmq_aws` library used by this plugin will automatically retrieve temporary credentials from the instance metadata
 service, including the required session token, without any explicit configuration.

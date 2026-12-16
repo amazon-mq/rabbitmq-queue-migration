@@ -443,7 +443,7 @@ queue_migration.shovel_prefetch_count = 128
 - `worker_pool_max` - Maximum worker pool size (default: 32, capped at scheduler count)
 - `snapshot_mode` - Snapshot mode: `tar` (testing), `ebs` (production EBS snapshots), or `none` (disabled) (default: ebs)
 - `ebs_volume_device` - EBS device path for RabbitMQ data (default: "/dev/sdh")
-- `cleanup_snapshots_on_success` - Delete snapshots after successful migration (default: true)
+- `cleanup_snapshots_on_success` - Delete snapshots after successful migration, and after a failed migration preparation (default: true)
 - `max_queues_for_migration` - Maximum queues per migration (default: 10,000)
 - `max_migration_duration_ms` - Maximum migration duration (default: 2,700,000ms / 45 minutes)
 - `min_disk_space_buffer` - Minimum free disk space buffer (default: 524,288,000 bytes / 500MB)

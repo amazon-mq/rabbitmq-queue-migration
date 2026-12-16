@@ -13,6 +13,11 @@
 
 %% Shovel completion stability check iterations
 -define(SHOVEL_STABILITY_ITERATIONS, 15).
+%% Long enough for rabbitmq_aws to make and retry a DeleteSnapshot request.
+-define(PREPARATION_CLEANUP_TIMEOUT_MS, 60000).
+%% How long, after a node fails preparation, to wait for the others to finish
+%% theirs so that their snapshots can be cleaned up. A tar snapshot is slow.
+-define(PREPARATION_CLEANUP_WAIT_MS, 600000).
 
 -export([
     start/1,
@@ -21,7 +26,8 @@
     get_rollback_pending_migration_json/0,
     start_migration_preparation_on_node/2,
     start_post_migration_restore_on_node/3,
-    start_migration_on_node/4
+    start_migration_on_node/4,
+    clean_up_preparation_snapshot/1
 ]).
 
 %% Exported for testing
@@ -31,6 +37,8 @@
     format_migration_error/2,
     start_with_lock/3,
     compute_node_allocations/2,
+    collect_preparation_results/2,
+    clean_up_preparation_snapshots/1,
     do_migration/3,
     wait_for_migration/4,
     stop_child/3
@@ -578,9 +586,7 @@ pre_migration_preparation(Nodes, VHost) ->
     ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
     ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
 
-    {ok, PreparationState} = collect_rqm_gatherer_results(
-        PrepGatherer, migration_preparation, length(Nodes)
-    ),
+    {ok, PreparationState} = collect_preparation_results(PrepGatherer, length(Nodes)),
     ?LOG_DEBUG("rqm: PreparationState ~tp", [PreparationState]),
 
     PrepEnd = erlang:system_time(second),
@@ -588,6 +594,104 @@ pre_migration_preparation(Nodes, VHost) ->
     ?LOG_DEBUG("rqm: migration preparation duration ~w seconds", [PrepDuration]),
 
     {ok, PreparationState}.
+
+%% As collect_rqm_gatherer_results/3, except that when a node fails, the
+%% snapshots the other nodes took are cleaned up. No migration work has started,
+%% so nothing can be rolled back to them, and nothing else records them. The
+%% failure is raised at once, as before, and the cleanup runs in the background:
+%% it waits for the nodes still preparing, so it must not hold up the restore of
+%% connection listeners or the release of the migration lock.
+collect_preparation_results(Gatherer, Count) ->
+    collect_preparation_results(Gatherer, Count, #{}).
+
+collect_preparation_results(Gatherer, 0, Acc) ->
+    ok = rqm_gatherer:stop(Gatherer),
+    ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [migration_preparation]),
+    {ok, Acc};
+collect_preparation_results(Gatherer, Count, Acc) ->
+    case rqm_gatherer:out(Gatherer) of
+        empty ->
+            ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [migration_preparation]),
+            {ok, Acc};
+        {value, {ok, Result}} when is_map(Result) ->
+            collect_preparation_results(Gatherer, Count - 1, maps:merge(Acc, Result));
+        {value, {error, Error}} ->
+            %% The gatherer is linked to this process, which may not exit normally.
+            true = unlink(Gatherer),
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Count - 1, Acc) end),
+            throw({error, {migration_preparation, Error}})
+    end.
+
+clean_up_failed_preparation(Gatherer, Count, Prepared) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
+    ok = clean_up_preparation_snapshots(Prepared),
+    PreparedLater = collect_remaining_preparation(Gatherer, Count, #{}, Deadline),
+    _ = catch rqm_gatherer:stop(Gatherer),
+    clean_up_preparation_snapshots(PreparedLater).
+
+collect_remaining_preparation(_Gatherer, 0, Acc, _Deadline) ->
+    Acc;
+collect_remaining_preparation(Gatherer, Count, Acc, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    try rqm_gatherer:out(Gatherer, Timeout) of
+        empty ->
+            Acc;
+        {value, {ok, Result}} when is_map(Result) ->
+            collect_remaining_preparation(Gatherer, Count - 1, maps:merge(Acc, Result), Deadline);
+        {value, _Failed} ->
+            collect_remaining_preparation(Gatherer, Count - 1, Acc, Deadline)
+    catch
+        exit:Reason ->
+            ?LOG_WARNING(
+                "rqm: ~b node(s) did not finish migration preparation, any snapshot "
+                "they take is not cleaned up: ~tp",
+                [Count, Reason]
+            ),
+            Acc
+    end.
+
+%% Each node cleans up its own snapshot, or tar archive, which is local to it,
+%% by its own snapshot mode and cleanup_snapshots_on_success setting.
+clean_up_preparation_snapshots(PreparationState0) ->
+    PreparationState = maps:filter(
+        fun(_Node, NodeState) ->
+            maps:get(ebs_snapshot_state, NodeState, <<"none">>) =/= <<"none">>
+        end,
+        PreparationState0
+    ),
+    case maps:keys(PreparationState) of
+        [] ->
+            ok;
+        Nodes ->
+            ?LOG_WARNING(
+                "rqm: preparation failed, nodes ~tp clean up the snapshots they took, "
+                "as cleanup_snapshots_on_success says",
+                [Nodes]
+            ),
+            Results = erpc:multicall(
+                Nodes,
+                ?MODULE,
+                clean_up_preparation_snapshot,
+                [PreparationState],
+                ?PREPARATION_CLEANUP_TIMEOUT_MS
+            ),
+            lists:foreach(
+                fun
+                    ({_Node, {ok, ok}}) ->
+                        ok;
+                    ({Node, Failure}) ->
+                        ?LOG_WARNING("rqm: could not clean up the snapshot taken on ~tp: ~tp", [
+                            Node, Failure
+                        ])
+                end,
+                lists:zip(Nodes, Results)
+            )
+    end.
+
+%% Called on each node that prepared, by clean_up_preparation_snapshots/1.
+-spec clean_up_preparation_snapshot(map()) -> ok.
+clean_up_preparation_snapshot(PreparationState) ->
+    cleanup_node_snapshots(maps:get(node(), PreparationState)).
 
 start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost) ->
     {ok, PidsAndRefs} = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, []),
