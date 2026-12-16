@@ -173,6 +173,8 @@
     verify_started_accepts_running_shovel_test/1,
     failed_shovel_stop_releases_shovel_lock_test/1,
     failed_shovel_start_releases_shovel_lock_test/1,
+    failed_shovel_start_is_retried_test/1,
+    failed_clear_after_failed_start_releases_shovel_lock_test/1,
     killed_caller_stops_shovel_call_test/1,
 
     % Eligible queue count tests
@@ -432,6 +434,8 @@ groups() ->
             verify_started_accepts_running_shovel_test,
             failed_shovel_stop_releases_shovel_lock_test,
             failed_shovel_start_releases_shovel_lock_test,
+            failed_shovel_start_is_retried_test,
+            failed_clear_after_failed_start_releases_shovel_lock_test,
             killed_caller_stops_shovel_call_test
         ]},
         {eligible_queue_count, [], [
@@ -1926,20 +1930,93 @@ failed_shovel_stop_releases_shovel_lock_test(_Config) ->
 
 failed_shovel_start_releases_shovel_lock_test(_Config) ->
     Self = self(),
-    Calls = counters:new(1, []),
-    ok = meck:new(rabbit_runtime_parameters, [no_link]),
-    ok = meck:expect(rabbit_runtime_parameters, set, 5, fun(_, _, Name, _, _) ->
-        ok = counters:add(Calls, 1, 1),
-        case counters:get(Calls, 1) of
+    Starts = mock_shovel_parameters(fun(Name, Start) ->
+        case Start of
             1 -> take_shovel_lock_and_raise(Name, Self);
             _ -> ok
         end
     end),
     mock_shovel_status({running, []}),
     ?assertEqual(ok, rqm_shovel:create_and_verify(<<"/">>, <<"s">>, [])),
-    ?assertEqual(2, counters:get(Calls, 1)),
+    ?assertEqual(2, counters:get(Starts, 1)),
     assert_shovel_lock_was_taken(),
     ?assert(shovel_lock_free()).
+
+%% Setting a stored shovel parameter to the same value starts nothing, and a
+%% start that raised has already stored it. A retry must still start the
+%% shovel (#223).
+failed_shovel_start_is_retried_test(_Config) ->
+    Starts = mock_shovel_parameters(fun(_Name, Start) ->
+        case Start of
+            1 -> error({badmatch, {error, not_found}});
+            _ -> ok
+        end
+    end),
+    mock_shovel_status({running, []}),
+    ?assertEqual(ok, rqm_shovel:create_and_verify(<<"/">>, <<"s">>, [])),
+    ?assertEqual(2, counters:get(Starts, 1)),
+    %% Cleared once, after the failed start, and stored again by the retry.
+    ?assertEqual(1, meck:num_calls(rabbit_runtime_parameters, clear, 4)),
+    ?assertMatch([{value, _}], rabbit_runtime_parameters:lookup(<<"/">>, <<"shovel">>, <<"s">>)).
+
+%% Clearing after a failed start stops the shovel, which can raise while
+%% holding the lock shared by every dynamic shovel; that lock must not leak.
+failed_clear_after_failed_start_releases_shovel_lock_test(_Config) ->
+    Self = self(),
+    Starts = mock_shovel_parameters(
+        fun(_Name, Start) ->
+            case Start of
+                1 -> error({badmatch, {error, not_found}});
+                _ -> ok
+            end
+        end,
+        %% As the real clear does: the parameter is deleted, then stopping the
+        %% shovel raises.
+        fun(Name) -> take_shovel_lock_and_raise(Name, Self) end
+    ),
+    mock_shovel_status({running, []}),
+    ?assertEqual(ok, rqm_shovel:create_and_verify(<<"/">>, <<"s">>, [])),
+    assert_shovel_lock_was_taken(),
+    ?assert(shovel_lock_free()),
+    ?assertEqual(2, counters:get(Starts, 1)).
+
+%% Mocks the shovel parameters as rabbit_runtime_parameters stores them: set/5
+%% stores the value and then starts the shovel through Start(Name, N), where N
+%% counts starts, unless the same value is already stored; clear/4 deletes it
+%% and then stops the shovel through Stop(Name).
+mock_shovel_parameters(Start) ->
+    mock_shovel_parameters(Start, fun(_Name) -> ok end).
+
+mock_shovel_parameters(Start, Stop) ->
+    Starts = counters:new(1, []),
+    Stored = ets:new(shovel_parameters, [public]),
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, set, 5, fun(_, _, Name, Def, _) ->
+        case ets:lookup(Stored, Name) of
+            [{Name, Def}] ->
+                ok;
+            _ ->
+                true = ets:insert(Stored, {Name, Def}),
+                ok = counters:add(Starts, 1, 1),
+                Start(Name, counters:get(Starts, 1))
+        end
+    end),
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, fun(_, _, Name, _) ->
+        case ets:lookup(Stored, Name) of
+            [] ->
+                {error_string, "Parameter does not exist"};
+            [_] ->
+                true = ets:delete(Stored, Name),
+                Stop(Name)
+        end
+    end),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, fun(_, _, Name) ->
+        case ets:lookup(Stored, Name) of
+            [{Name, Def}] -> [{value, Def}];
+            [] -> not_found
+        end
+    end),
+    Starts.
 
 %% A migration child killed by its worker's timeout takes its shovel call
 %% with it, as when the child made the call itself.

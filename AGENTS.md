@@ -325,7 +325,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 **Key Functions:**
 - `setup_shovel/4` - Create shovel for message transfer
-- `create_with_retry/4` - Retry shovel creation (10 attempts, 1-second delays)
+- `create_with_retry/4` - Retry shovel creation (10 attempts, 1-second delays). A raise from `set/5` leaves the parameter stored, and setting it again to the same value starts nothing, so the parameter is cleared before each retry (#223)
 - `delete_shovel/2` - Delete shovel after migration
 - Shovel starts and stops (`rabbit_runtime_parameters:set/5` and `clear/4`) run in a short-lived linked process (`in_own_process/1`): on 3.13 the shovel plugin can raise while holding the lock shared by every dynamic shovel and never release it, so the lock must die with a process that does not carry on (#211)
 

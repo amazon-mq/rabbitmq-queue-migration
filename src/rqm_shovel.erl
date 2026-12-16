@@ -71,6 +71,8 @@ create_with_retry(VHost, ShovelName, ShovelDef, Retries) ->
                 [ShovelName, Reason, Retries - 1]
             ),
             timer:sleep(1000),
+            %% No retry follows the last attempt; the caller's cleanup clears it.
+            ok = maybe_clear_after_failed_start(VHost, ShovelName, Retries - 1),
             create_with_retry(VHost, ShovelName, ShovelDef, Retries - 1);
         Other ->
             ?LOG_WARNING(
@@ -79,6 +81,31 @@ create_with_retry(VHost, ShovelName, ShovelDef, Retries) ->
             ),
             timer:sleep(1000),
             create_with_retry(VHost, ShovelName, ShovelDef, Retries - 1)
+    end.
+
+%% set/5 stores the parameter before it starts the shovel, and setting a stored
+%% parameter to the same value starts nothing. Clear what a raise left behind,
+%% so that the retry starts the shovel (#223).
+maybe_clear_after_failed_start(_VHost, _ShovelName, 0) ->
+    ok;
+maybe_clear_after_failed_start(VHost, ShovelName, _RetriesLeft) ->
+    case
+        in_own_process(fun() ->
+            rabbit_runtime_parameters:clear(VHost, <<"shovel">>, ShovelName, <<"rmq-shovel">>)
+        end)
+    of
+        ok ->
+            ok;
+        {error_string, _} = NotStored ->
+            ?LOG_DEBUG("rqm: clearing shovel ~ts after a failed start: ~tp", [ShovelName, NotStored]),
+            ok;
+        Other ->
+            ?LOG_WARNING(
+                "rqm: could not clear shovel ~ts after a failed start, so its retry may not "
+                "start it: ~tp",
+                [ShovelName, Other]
+            ),
+            ok
     end.
 
 %% @doc Build shovel definition for message migration
