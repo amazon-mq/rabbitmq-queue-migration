@@ -1,5 +1,42 @@
 # Changelog
 
+## [2.1.1](https://github.com/amazon-mq/rabbitmq-queue-migration/tree/2.1.1) (2026-12-16)
+
+[Full Changelog](https://github.com/amazon-mq/rabbitmq-queue-migration/compare/2.1.0...2.1.1)
+
+**Closed issues:**
+
+- Shovel creation retries never start the shovel after a failed start [\#223](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/223)
+- Queue worker: a failed shovel stop leaks the cluster-wide shovel lock and stalls the migration [\#211](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/211)
+- Repeated batches can drift out of leader balance [\#188](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/188)
+- /check lists queues with unsynchronized mirrors as compatible [\#182](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/182)
+- Queue worker: child exit signals and unrelated messages are not handled [\#168](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/168)
+- Status API returns 500 when a migrated queue name is not valid UTF-8 [\#131](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/131)
+- Status API returns 500 for migration records from 1.0.0 and 1.0.1 [\#129](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/129)
+- `ok = handle_migration_exception(...)` fails to match when rollback is pending [\#127](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/127)
+- Non-Latin-1 names break or garble `/check`, per-queue errors and 400 reasons [\#126](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/126)
+- `POST /start` validates twice and ignores the second result [\#123](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/123)
+- Handle transport errors and classify EC2 error codes in `rqm_ebs` [\#122](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/122)
+- Snapshots from nodes that succeeded are orphaned when migration preparation fails [\#121](https://github.com/amazon-mq/rabbitmq-queue-migration/issues/121)
+
+**Merged pull requests:**
+
+- Clear a shovel's parameter before retrying a failed start [\#224](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/224) ([lukebakken](https://github.com/lukebakken))
+- Pin meck to v1.2.1 [\#222](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/222) ([lukebakken](https://github.com/lukebakken))
+- Start and stop shovels in a short-lived process [\#221](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/221) ([lukebakken](https://github.com/lukebakken))
+- Validate a migration start once, and refuse it while one is running [\#209](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/209) ([lukebakken](https://github.com/lukebakken))
+- List queues with unsynchronized mirrors in /check's per-queue results [\#208](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/208) ([lukebakken](https://github.com/lukebakken))
+- Keep queue leaders balanced across repeated batches [\#207](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/207) ([lukebakken](https://github.com/lukebakken))
+- Report a queue whose migration child is killed, and bound the wait [\#206](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/206) ([lukebakken](https://github.com/lukebakken))
+- Clean up the snapshots taken when migration preparation fails [\#205](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/205) ([lukebakken](https://github.com/lukebakken))
+- Decode migration IDs from request URLs with binary\_to\_term safe [\#204](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/204) ([lukebakken](https://github.com/lukebakken))
+- Escape check messages and migration names in the management UI [\#203](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/203) ([lukebakken](https://github.com/lukebakken))
+- Handle EC2 transport errors and error codes in rqm\_ebs [\#202](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/202) ([lukebakken](https://github.com/lukebakken))
+- Keep non-Latin-1 queue names intact in /check and queue errors [\#201](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/201) ([lukebakken](https://github.com/lukebakken))
+- Format snapshots stored without an instance ID [\#200](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/200) ([lukebakken](https://github.com/lukebakken))
+- Convert queue names that are not valid UTF-8 in status JSON [\#199](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/199) ([lukebakken](https://github.com/lukebakken))
+- Return `ok` after recording a rollback-pending migration's error [\#198](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/198) ([lukebakken](https://github.com/lukebakken))
+
 ## [2.1.0](https://github.com/amazon-mq/rabbitmq-queue-migration/tree/2.1.0) (2026-12-11)
 
 [Full Changelog](https://github.com/amazon-mq/rabbitmq-queue-migration/compare/2.0.0...2.1.0)
@@ -30,6 +67,7 @@
 
 **Merged pull requests:**
 
+- rabbitmq-queue-migration 2.1.0 [\#197](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/197) ([lukebakken](https://github.com/lukebakken))
 - Bring AGENTS.md up to date with 2.1.0 [\#195](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/195) ([lukebakken](https://github.com/lukebakken))
 - Offer allow\_message\_ttl and set\_default\_queue\_type in the UI [\#194](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/194) ([lukebakken](https://github.com/lukebakken))
 - Document that the HTTP API stays available during a migration [\#193](https://github.com/amazon-mq/rabbitmq-queue-migration/pull/193) ([lukebakken](https://github.com/lukebakken))
