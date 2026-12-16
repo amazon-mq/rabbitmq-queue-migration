@@ -53,6 +53,7 @@
     validate_and_start/1,
     status/0,
     get_rollback_pending_migration_json/0,
+    migration_running/0,
     start_migration_preparation_on_node/3,
     start_post_migration_restore_on_node/3,
     start_migration_on_node/5,
@@ -209,6 +210,18 @@ status() ->
             false ->
                 {ok, in_progress}
         end
+    after
+        global:del_lock(Id)
+    end.
+
+%% Whether a migration is running, or a start is being checked, as a start
+%% would find it: the lock is tried with the start's retries, so a moment's
+%% hold by a status read or another check does not count.
+-spec migration_running() -> boolean().
+migration_running() ->
+    Id = {?MODULE, self()},
+    try
+        not global:set_lock(Id, [node() | nodes()], ?START_LOCK_RETRIES)
     after
         global:del_lock(Id)
     end.

@@ -30,6 +30,7 @@
     format_queue_checks/1,
     format_readiness/1,
     start_validated_migration/3,
+    compatibility_check_scope/1,
     requires_admin/2,
     accept_status_update/3
 ]).
@@ -45,6 +46,7 @@
 dispatcher() ->
     [
         {"/queue-migration/check/:vhost", ?MODULE, [check]},
+        {"/queue-migration/check-all-vhosts", ?MODULE, [check_all_vhosts]},
         {"/queue-migration/start", ?MODULE, [start]},
         {"/queue-migration/start/:vhost", ?MODULE, [start_vhost]},
         {"/queue-migration/status", ?MODULE, [status_list]},
@@ -87,8 +89,11 @@ content_types_accepted(ReqData, {EndpointType, Context}) ->
 content_types_provided(ReqData, {EndpointType, Context}) ->
     {[{<<"application/json">>, to_json}], ReqData, {EndpointType, Context}}.
 
-allowed_methods(ReqData, {check, Context}) ->
-    {[<<"POST">>, <<"OPTIONS">>], ReqData, {check, Context}};
+allowed_methods(ReqData, {EndpointType, Context}) when
+    EndpointType =:= check;
+    EndpointType =:= check_all_vhosts
+->
+    {[<<"POST">>, <<"OPTIONS">>], ReqData, {EndpointType, Context}};
 allowed_methods(ReqData, {EndpointType, Context}) when
     EndpointType =:= status_list;
     EndpointType =:= rollback_pending
@@ -171,7 +176,9 @@ is_authorized(ReqData, {EndpointType, Context}) ->
 %% this clause only keeps the policy complete.
 requires_admin(_EndpointType, <<"OPTIONS">>) ->
     false;
-requires_admin(check, <<"POST">>) ->
+requires_admin(EndpointType, <<"POST">>) when
+    EndpointType =:= check; EndpointType =:= check_all_vhosts
+->
     false;
 requires_admin(EndpointType, Method) when
     (EndpointType =:= status_list orelse EndpointType =:= status_detail orelse
@@ -201,6 +208,8 @@ accept_content({true, VHost}, ReqData, ContextArg) ->
 
 do_accept_content(VHost, ReqData, {check, Context}) ->
     accept_compatibility_check(VHost, ReqData, {check, Context});
+do_accept_content(_VHost, ReqData, {check_all_vhosts, Context}) ->
+    do_accept_compatibility_check(all_vhosts, ReqData, {check_all_vhosts, Context});
 do_accept_content(VHost, ReqData, {start, Context}) ->
     accept_migration_start(VHost, ReqData, {start, Context});
 do_accept_content(VHost, ReqData, {start_vhost, Context}) ->
@@ -305,7 +314,8 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {unsynchronized_queues, QueueNames}} ->
             Message = rqm_util:unicode_format(
                 "~p queue(s) have mirrors that are not synchronized. Wait for them to "
-                "synchronize, or start with skip_unsuitable_queues to skip them.",
+                "synchronize, synchronize them with 'rabbitmqctl sync_queue', "
+                "or start with skip_unsuitable_queues to skip them.",
                 [length(QueueNames)]
             ),
             ErrorJson = rabbit_json:encode(#{
@@ -863,10 +873,19 @@ not_found_reply(ReqData, State) ->
 %% Compatibility check handlers
 %%--------------------------------------------------------------------
 
-accept_compatibility_check(<<"all">>, ReqData, ContextArg) ->
-    do_accept_compatibility_check(all_vhosts, ReqData, ContextArg);
+%% /check/all checks every vhost, unless a vhost is named all: then it checks
+%% that vhost, as /check/:vhost does for any other name. /check-all-vhosts
+%% always checks every vhost.
 accept_compatibility_check(VHost, ReqData, ContextArg) when is_binary(VHost) ->
-    do_accept_compatibility_check(VHost, ReqData, ContextArg).
+    do_accept_compatibility_check(compatibility_check_scope(VHost), ReqData, ContextArg).
+
+compatibility_check_scope(<<"all">> = VHost) ->
+    case rabbit_vhost:exists(VHost) of
+        true -> VHost;
+        false -> all_vhosts
+    end;
+compatibility_check_scope(VHost) ->
+    VHost.
 
 do_accept_compatibility_check(VHost, ReqData, {EndpointType, Context} = ContextArg) ->
     % Parse the same options as the start endpoints so the compatibility check

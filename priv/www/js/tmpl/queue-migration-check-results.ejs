@@ -38,19 +38,15 @@ SPDX-License-Identifier: Apache-2.0
 <h1>Migration Pre Check</h1>
 
 <%
-// Handle both single vhost and "all vhosts" data structures
-var data;
-if (compatibility_results.vhost === "all" && compatibility_results.vhost_results) {
-  // For "all" case, use the first (and likely only) vhost result
-  data = compatibility_results.vhost_results[0];
-} else {
-  // For single vhost case, use the data directly
-  data = compatibility_results;
-}
+// An all-vhosts check returns one result per vhost in vhost_results; a
+// single-vhost check returns that vhost's result itself.
+var vhost_results = Array.isArray(compatibility_results.vhost_results) ?
+  compatibility_results.vhost_results : [compatibility_results];
 %>
 
+<% vhost_results.forEach(function(data) { %>
 <div class="section">
-  <h2>Results for <%= compatibility_results.vhost === "all" ? "All Virtual Hosts" : "Virtual Host: " + fmt_string(data.vhost) %></h2>
+  <h2>Results for Virtual Host: <%= fmt_string(data.vhost) %></h2>
 
   <!-- Overall Status -->
   <div class="overall-status">
@@ -232,4 +228,5 @@ if (compatibility_results.vhost === "all" && compatibility_results.vhost_results
   </div>
   <% } %>
   </div>
+<% }); %>
 </div>

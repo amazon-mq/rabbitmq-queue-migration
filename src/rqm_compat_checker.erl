@@ -42,16 +42,17 @@ check_vhost(VHost, FilterMode) ->
 %% and synchronization checks give for each queue.
 check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
     Queues = rqm_checks:migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
-    check_vhost_internal(VHost, Queues, FilterMode, Opts).
+    Records =
+        suitability_records(rqm_checks:check_queue_suitability(VHost, Opts)) ++
+            rqm_checks:unsynchronized_queues(Queues),
+    check_vhost_internal(VHost, Queues, FilterMode, Records).
 
 %% Private functions
 
-%% Helper function to check all queues in a vhost and return summary statistics
-check_vhost_internal(VHost, Queues, FilterMode, Opts) ->
-    SuitabilityResult = rqm_checks:check_queue_suitability(VHost, Opts),
-    Reasons = reasons_by_queue(
-        suitability_records(SuitabilityResult) ++ rqm_checks:unsynchronized_queues(Queues)
-    ),
+%% Helper function to check all queues in a vhost and return summary statistics.
+%% Records are the suitability and synchronization checks' records.
+check_vhost_internal(VHost, Queues, FilterMode, Records) ->
+    Reasons = reasons_by_queue(Records),
 
     AllResults = [
         {amqqueue:get_name(Q), check_queue_internal(Q, Reasons)}
@@ -122,8 +123,14 @@ suitability_records(ok) ->
 suitability_records({error, {unsuitable_queues, Details}}) ->
     maps:get(problematic_queues, Details, []).
 
+synchronization_records(ok) ->
+    [];
+synchronization_records({error, {unsynchronized_queues, Records}}) ->
+    Records.
+
 issue_message(unsynchronized) ->
     "Not all of the queue's mirrors are synchronized. Wait for them to synchronize, "
+    "synchronize them with 'rabbitmqctl sync_queue', "
     "or start with skip_unsuitable_queues to skip the queue";
 issue_message(unsuitable_overflow) ->
     "x-overflow=reject-publish-dlx is not supported in quorum queues. Quorum queues support drop-head and reject-publish, but reject-publish does not provide dead lettering like reject-publish-dlx does in classic queues.";
@@ -149,8 +156,17 @@ check_migration_readiness(VHost, OptsMap) ->
 check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     SkipUnsuitableQueues = maps:get(skip_unsuitable_queues, OptsMap, false),
 
+    % Read the queues' synchronization and suitability once, for the system
+    % checks and the per-queue results alike, so their reasons agree.
+    QueueNames = maps:get(queue_names, OptsMap, undefined),
+    Queues = rqm_checks:migration_queues(VHost, QueueNames),
+    QueueCheckResults = rqm_checks:queue_check_results(VHost, OptsMap),
+    {Synchronization, Suitability} = QueueCheckResults,
+
     % Run all system checks (never stops early)
-    AllChecks = rqm_checks:check_system_migration_readiness(VHost, OptsMap, ClusterResults),
+    AllChecks = rqm_checks:check_system_migration_readiness(
+        VHost, OptsMap, ClusterResults, QueueCheckResults
+    ),
 
     % Separate true system checks from queue-level checks
     QueueLevelCheckTypes = [queue_synchronization, queue_suitability],
@@ -162,7 +178,12 @@ check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     ),
 
     % Run queue compatibility checks
-    {VHost, QueueResults, QueueSummary} = check_vhost(VHost, unsuitable_only, OptsMap),
+    {VHost, QueueResults, QueueSummary} = check_vhost_internal(
+        VHost,
+        Queues,
+        unsuitable_only,
+        suitability_records(Suitability) ++ synchronization_records(Synchronization)
+    ),
 
     % Determine overall readiness
     TrueSystemReady = lists:all(fun(#{status := Status}) -> Status =:= passed end, SystemChecks),

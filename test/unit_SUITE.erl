@@ -303,6 +303,10 @@
     check_all_converts_latin1_vhost_name_test/1,
     start_unsynchronized_converts_latin1_queue_name_test/1,
     status_converts_latin1_vhost_name_test/1,
+    check_all_route_checks_vhost_named_all_test/1,
+    check_reads_queue_checks_once_test/1,
+    check_reports_migration_in_progress_test/1,
+    unmatched_queue_names_counts_each_name_once_test/1,
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
@@ -688,6 +692,10 @@ groups() ->
             check_all_converts_latin1_vhost_name_test,
             start_unsynchronized_converts_latin1_queue_name_test,
             status_converts_latin1_vhost_name_test,
+            check_all_route_checks_vhost_named_all_test,
+            check_reads_queue_checks_once_test,
+            check_reports_migration_in_progress_test,
+            unmatched_queue_names_counts_each_name_once_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
             plugin_not_ready_error_is_readable_test,
@@ -2201,6 +2209,7 @@ requires_admin_test(_Config) ->
         {rollback_pending, <<"GET">>, false},
         {rollback_pending, <<"HEAD">>, false},
         {check, <<"POST">>, false},
+        {check_all_vhosts, <<"POST">>, false},
         {check, <<"OPTIONS">>, false},
         {start, <<"OPTIONS">>, false},
         {status_detail, <<"POST">>, true},
@@ -3259,6 +3268,102 @@ start_unsynchronized_converts_latin1_queue_name_test(_Config) ->
     #{<<"unsynchronized_queues">> := Names} =
         rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
     ?assertEqual([<<"caf\x{E9}"/utf8>>, <<"plain">>], Names).
+
+%% /check/all checks every vhost only when no vhost is named all; otherwise
+%% it checks that vhost, so its results match what a start on it would do
+%% (#216).
+check_all_route_checks_vhost_named_all_test(_Config) ->
+    ok = meck:new(rabbit_vhost, [no_link]),
+    ok = meck:expect(rabbit_vhost, exists, fun(<<"all">>) -> false end),
+    ?assertEqual(all_vhosts, rqm_mgmt:compatibility_check_scope(<<"all">>)),
+    ok = meck:expect(rabbit_vhost, exists, fun(<<"all">>) -> true end),
+    ?assertEqual(<<"all">>, rqm_mgmt:compatibility_check_scope(<<"all">>)),
+    ?assertEqual(<<"/">>, rqm_mgmt:compatibility_check_scope(<<"/">>)).
+
+%% /check builds its per-queue results from the same synchronization and
+%% suitability results as its system checks, rather than reading each
+%% queue's state again, so the two cannot disagree (#216). Here the queue is
+%% synchronized when the per-queue results are built, but was not when the
+%% queue checks ran, and the per-queue results follow the queue checks.
+check_reads_queue_checks_once_test(_Config) ->
+    Q = scope_queue(<<"m.a">>, #{}),
+    mock_classic_queues([Q]),
+    Unsynchronized = #unsuitable_queue{
+        resource = amqqueue:get_name(Q), reason = unsynchronized, details = #{}
+    },
+    ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:expect(rqm_checks, queue_check_results, fun(<<"/">>, _) ->
+        {{error, {unsynchronized_queues, [Unsynchronized]}}, ok}
+    end),
+    ok = meck:expect(rqm_checks, check_system_migration_readiness, fun(<<"/">>, _, _, _) -> [] end),
+    #{queue_checks := #{results := Results}} =
+        rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
+    ?assertEqual([{<<"m.a">>, [unsynchronized]}], compat_issue_types(Results)),
+    ?assertEqual(1, meck:num_calls(rqm_checks, queue_check_results, '_')),
+    ?assertEqual(0, meck:num_calls(rqm_checks, unsynchronized_queues, '_')).
+
+%% /check reports a running migration, or a start being checked, which a
+%% start would be refused for (#216).
+check_reports_migration_in_progress_test(_Config) ->
+    ?assertMatch(
+        #{check_type := migration_not_running, status := passed},
+        rqm_checks:check_migration_not_running_result()
+    ),
+    Self = self(),
+    Holder = spawn(fun() ->
+        Id = {rqm, make_ref()},
+        true = global:set_lock(Id, [node()], 0),
+        Self ! locked,
+        receive
+            release -> ok
+        end,
+        global:del_lock(Id, [node()]),
+        Self ! released
+    end),
+    receive
+        locked -> ok
+    after 5000 -> ct:fail(lock_not_taken)
+    end,
+    try
+        ?assertMatch(
+            #{check_type := migration_not_running, status := failed},
+            rqm_checks:check_migration_not_running_result()
+        )
+    after
+        Holder ! release
+    end,
+    receive
+        released -> ok
+    after 5000 -> ct:fail({lock_not_released, Holder})
+    end,
+    %% A moment's hold, such as a status read's, is waited out, as a start
+    %% would wait it out.
+    Brief = spawn(fun() ->
+        true = global:set_lock({rqm, make_ref()}, [node()], 10),
+        Self ! locked,
+        timer:sleep(20)
+    end),
+    receive
+        locked -> ok
+    after 5000 -> ct:fail({lock_not_taken, Brief})
+    end,
+    ?assertMatch(
+        #{check_type := migration_not_running, status := passed},
+        rqm_checks:check_migration_not_running_result()
+    ).
+
+%% A name listed twice is reported once if no queue matches it, and not at
+%% all if one does (#216).
+unmatched_queue_names_counts_each_name_once_test(_Config) ->
+    ?assertEqual(
+        [], rqm_checks:unmatched_queue_names([<<"orders">>], [<<"orders">>, <<"orders">>])
+    ),
+    ?assertEqual(
+        [<<"missing">>],
+        rqm_checks:unmatched_queue_names([<<"orders">>], [
+            <<"missing">>, <<"orders">>, <<"missing">>
+        ])
+    ).
 
 compat_statuses(Results) ->
     lists:sort([{R#resource.name, Status} || {R, {Status, _}} <- Results]).
@@ -5863,7 +5968,8 @@ unsynchronized_queues_message_keeps_unicode_test(_Config) ->
         <<
             "Unsynchronized queues: queue '\x{6CE8}\x{6587}' in vhost '/', "
             "queue 'caf\x{E9}' in vhost '/'. "
-            "Wait for all mirrors to synchronize before migration."/utf8
+            "Wait for all mirrors to synchronize before migration, "
+            "or synchronize them with 'rabbitmqctl sync_queue'."/utf8
         >>,
         Message
     ).
