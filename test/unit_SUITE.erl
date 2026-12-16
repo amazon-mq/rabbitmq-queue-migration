@@ -210,6 +210,8 @@
     completed_queue_without_record_test/1,
     failed_queue_keeps_rollback_metadata_test/1,
     failed_queue_without_record_test/1,
+    failed_queue_error_keeps_unicode_test/1,
+    unsynchronized_queues_message_keeps_unicode_test/1,
     rollback_pending_is_sticky_test/1,
     rollback_completed_after_pending_test/1,
     count_update_waits_for_other_writer_test/1,
@@ -356,7 +358,8 @@ groups() ->
             migration_error_with_non_latin1_queue_name_test,
             missing_data_volume_test,
             status_json_converts_latin1_error_test,
-            status_json_converts_latin1_queue_name_test
+            status_json_converts_latin1_queue_name_test,
+            unsynchronized_queues_message_keeps_unicode_test
         ]},
         {http_authorization, [parallel], [
             requires_admin_test
@@ -448,7 +451,8 @@ groups() ->
             completed_queue_keeps_rollback_metadata_test,
             completed_queue_without_record_test,
             failed_queue_keeps_rollback_metadata_test,
-            failed_queue_without_record_test
+            failed_queue_without_record_test,
+            failed_queue_error_keeps_unicode_test
         ]},
         {migration_records, [], [
             rollback_pending_is_sticky_test,
@@ -2949,4 +2953,37 @@ old_snapshot_record_json_test(_Config) ->
             }
         ],
         maps:get(<<"snapshots">>, Json)
+    ).
+
+%% A queue's stored error must keep UTF-8 names in its reason intact (#126).
+%% Names outside Latin-1 also need the node's printable range to be unicode
+%% (+pc unicode), which RabbitMQ sets by default but this test node does not.
+failed_queue_error_keeps_unicode_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"failed-unicode">>),
+    MigrationId = rqm_util:generate_migration_id(),
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource, MigrationId, undefined, 0, 0, {error, {badmatch, <<"caf\x{E9}"/utf8>>}, []}
+    ),
+    {ok, #queue_migration_status{error = Error}} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertEqual(<<"error: {badmatch,<<\"caf\x{E9}\"/utf8>>}"/utf8>>, Error).
+
+%% /check must report unsynchronized queues whatever their names (#126).
+unsynchronized_queues_message_keeps_unicode_test(_Config) ->
+    Records = [
+        #unsuitable_queue{
+            resource = rabbit_misc:r(<<"/">>, queue, Name), reason = unsynchronized, details = #{}
+        }
+     || Name <- [<<"\x{6CE8}\x{6587}"/utf8>>, <<"caf\x{E9}"/utf8>>]
+    ],
+    Result = rqm_checks:check_queue_synchronization_result(
+        {error, {unsynchronized_queues, Records}}
+    ),
+    #{<<"message">> := Message} = rabbit_json:decode(rabbit_json:encode(Result)),
+    ?assertEqual(
+        <<
+            "Unsynchronized queues: queue '\x{6CE8}\x{6587}' in vhost '/', "
+            "queue 'caf\x{E9}' in vhost '/'. "
+            "Wait for all mirrors to synchronize before migration."/utf8
+        >>,
+        Message
     ).
