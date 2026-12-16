@@ -171,6 +171,9 @@
     % Shovel start verification tests
     verify_started_accepts_starting_shovel_test/1,
     verify_started_accepts_running_shovel_test/1,
+    failed_shovel_stop_releases_shovel_lock_test/1,
+    failed_shovel_start_releases_shovel_lock_test/1,
+    killed_caller_stops_shovel_call_test/1,
 
     % Eligible queue count tests
     eligible_count_dedupes_unsuitable_queues_test/1,
@@ -426,7 +429,10 @@ groups() ->
         %% Not parallel: meck replaces modules node-wide.
         {shovel_verification, [], [
             verify_started_accepts_starting_shovel_test,
-            verify_started_accepts_running_shovel_test
+            verify_started_accepts_running_shovel_test,
+            failed_shovel_stop_releases_shovel_lock_test,
+            failed_shovel_start_releases_shovel_lock_test,
+            killed_caller_stops_shovel_call_test
         ]},
         {eligible_queue_count, [], [
             eligible_count_dedupes_unsuitable_queues_test,
@@ -1903,6 +1909,101 @@ verify_started_accepts_starting_shovel_test(_Config) ->
 verify_started_accepts_running_shovel_test(_Config) ->
     mock_shovel_status({running, []}),
     ?assertEqual(ok, rqm_shovel:verify_started(<<"/">>, <<"s">>)).
+
+%% Stopping or starting a shovel can raise in the shovel plugin while it holds
+%% the lock shared by every dynamic shovel (#211). The lock must not outlive
+%% the call, or every other shovel in the cluster waits on it.
+failed_shovel_stop_releases_shovel_lock_test(_Config) ->
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, [{value, []}]),
+    Self = self(),
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, fun(_, _, Name, _) ->
+        take_shovel_lock_and_raise(Name, Self)
+    end),
+    ?assertEqual(ok, rqm_shovel:cleanup(<<"s">>, <<"/">>)),
+    assert_shovel_lock_was_taken(),
+    ?assert(shovel_lock_free()).
+
+failed_shovel_start_releases_shovel_lock_test(_Config) ->
+    Self = self(),
+    Calls = counters:new(1, []),
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, set, 5, fun(_, _, Name, _, _) ->
+        ok = counters:add(Calls, 1, 1),
+        case counters:get(Calls, 1) of
+            1 -> take_shovel_lock_and_raise(Name, Self);
+            _ -> ok
+        end
+    end),
+    mock_shovel_status({running, []}),
+    ?assertEqual(ok, rqm_shovel:create_and_verify(<<"/">>, <<"s">>, [])),
+    ?assertEqual(2, counters:get(Calls, 1)),
+    assert_shovel_lock_was_taken(),
+    ?assert(shovel_lock_free()).
+
+%% A migration child killed by its worker's timeout takes its shovel call
+%% with it, as when the child made the call itself.
+killed_caller_stops_shovel_call_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, [{value, []}]),
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, fun(_, _, _, _) ->
+        Self ! {clearing, self()},
+        timer:sleep(infinity)
+    end),
+    Caller = spawn(fun() -> rqm_shovel:cleanup(<<"s">>, <<"/">>) end),
+    Clearer =
+        receive
+            {clearing, Pid} -> Pid
+        after 5000 -> ct:fail(clear_not_called)
+        end,
+    ?assertNotEqual(Caller, Clearer),
+    MRef = erlang:monitor(process, Clearer),
+    exit(Caller, kill),
+    receive
+        {'DOWN', MRef, process, Clearer, _} -> ok
+    after 5000 ->
+        exit(Clearer, kill),
+        ct:fail(clear_outlived_caller)
+    end.
+
+%% As rabbit_shovel_dyn_worker_sup_sup does: lock, then raise before unlocking.
+take_shovel_lock_and_raise(Name, Test) ->
+    true = global:set_lock({dynamic_shovel, {<<"/">>, Name}}, [node()], 0),
+    Test ! shovel_lock_taken,
+    error({badmatch, {error, not_found}}).
+
+assert_shovel_lock_was_taken() ->
+    receive
+        shovel_lock_taken -> ok
+    after 0 -> ct:fail(shovel_lock_not_taken)
+    end.
+
+%% Whether another requester can take the shovel lock. The lock is freed
+%% once global has seen the holder exit, so retry for a moment.
+shovel_lock_free() ->
+    shovel_lock_free(100).
+
+shovel_lock_free(0) ->
+    false;
+shovel_lock_free(Tries) ->
+    Self = self(),
+    Pid = spawn(fun() ->
+        Id = {dynamic_shovel, {<<"/">>, <<"other">>}},
+        Free = global:set_lock(Id, [node()], 0),
+        global:del_lock(Id, [node()]),
+        Self ! {lock_free, self(), Free}
+    end),
+    receive
+        {lock_free, Pid, true} ->
+            true;
+        {lock_free, Pid, false} ->
+            timer:sleep(10),
+            shovel_lock_free(Tries - 1)
+    after 5000 ->
+        exit(Pid, kill),
+        ct:fail(no_lock_result)
+    end.
 
 mock_shovel_status(Info) ->
     ok = meck:new(rabbit_shovel_status, [non_strict, no_link]),

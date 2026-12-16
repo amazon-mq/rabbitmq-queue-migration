@@ -58,7 +58,11 @@ create_with_retry(_VHost, ShovelName, _ShovelDef, 0) ->
     ?LOG_ERROR("rqm: failed to create shovel ~ts after all retries", [ShovelName]),
     error({shovel_creation_failed, ShovelName});
 create_with_retry(VHost, ShovelName, ShovelDef, Retries) ->
-    case catch rabbit_runtime_parameters:set(VHost, <<"shovel">>, ShovelName, ShovelDef, none) of
+    case
+        in_own_process(fun() ->
+            rabbit_runtime_parameters:set(VHost, <<"shovel">>, ShovelName, ShovelDef, none)
+        end)
+    of
         ok ->
             ok;
         {'EXIT', Reason} ->
@@ -163,9 +167,11 @@ cleanup(ShovelName, VHost) ->
             ok;
         _Value ->
             case
-                catch rabbit_runtime_parameters:clear(
-                    VHost, <<"shovel">>, ShovelName, <<"rmq-shovel">>
-                )
+                in_own_process(fun() ->
+                    rabbit_runtime_parameters:clear(
+                        VHost, <<"shovel">>, ShovelName, <<"rmq-shovel">>
+                    )
+                end)
             of
                 ok ->
                     ?LOG_DEBUG("rqm: cleaned up shovel ~ts", [ShovelName]),
@@ -184,4 +190,23 @@ cleanup(ShovelName, VHost) ->
                     ]),
                     ok
             end
+    end.
+
+%% The shovel plugin takes a cluster-wide lock, shared by every dynamic shovel,
+%% in the calling process to start or stop a shovel, and does not release it
+%% if the call raises, as the 3.13 mirrored_supervisor race makes it do. A
+%% process that catches the raise and carries on, as a migration child does,
+%% then blocks every shovel start and stop in the cluster (#211). Run such
+%% calls in a short-lived process instead, so that a lock left behind is
+%% released when it exits. It is linked, so that a caller that is killed
+%% still takes the call with it; a raise is caught and returned as
+%% {'EXIT', Reason}, as `catch` would, so it never reaches the link. The
+%% caller must not trap exits.
+-spec in_own_process(fun(() -> Result)) -> Result | {'EXIT', term()}.
+in_own_process(Fun) ->
+    Caller = self(),
+    Ref = make_ref(),
+    _ = spawn_link(fun() -> Caller ! {Ref, catch Fun()} end),
+    receive
+        {Ref, Result} -> Result
     end.

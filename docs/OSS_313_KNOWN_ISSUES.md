@@ -34,7 +34,11 @@ exercised heavily during migration.
 ## Mitigations
 
 There are no effective mitigations available within the plugin or its
-configuration.
+configuration, with one exception. When a shovel start or stop fails because
+of rabbitmq/rabbitmq-server#15229, the shovel plugin can leave behind a lock
+that every dynamic shovel in the cluster shares. The plugin makes these calls in a
+short-lived process, so such a lock is released at once instead of stalling
+every other queue's shovel.
 
 ---
 

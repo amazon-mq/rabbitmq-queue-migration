@@ -33,7 +33,7 @@ This plugin must be enabled on all cluster nodes for consistent behavior.
 
 ### Open-Source RabbitMQ 3.13.7
 
-Three upstream RabbitMQ issues are known to affect migrations performed by this plugin when running on open-source RabbitMQ 3.13.7. There are no effective mitigations within the plugin. Migrating empty queues prevents these issues entirely; migrating shorter queues reduces their likelihood. **Amazon MQ for RabbitMQ** broker builds on the 3.13 series include backports of the fixes.
+Three upstream RabbitMQ issues are known to affect migrations performed by this plugin when running on open-source RabbitMQ 3.13.7. The plugin cannot prevent them, though it does release a shovel lock that one of them can leave behind. Migrating empty queues prevents these issues entirely; migrating shorter queues reduces their likelihood. **Amazon MQ for RabbitMQ** broker builds on the 3.13 series include backports of the fixes.
 
 See [OSS 3.13.7 Known Issues](docs/OSS_313_KNOWN_ISSUES.md) for details.
 
