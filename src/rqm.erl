@@ -87,7 +87,8 @@
     mark_lost_node_queues/3,
     fail_lost_node/5,
     collect_restore_results/4,
-    end_migration_on_nodes/2
+    end_migration_on_nodes/2,
+    kept_ebs_snapshot_ids/1
 ]).
 -endif.
 
@@ -574,7 +575,6 @@ handle_migration_result({error, {migration_exists, _}} = Error, _VHost) ->
     Error;
 handle_migration_result({error, MigrationError}, _VHost) ->
     ?LOG_ERROR("rqm: migration failed: ~p", [MigrationError]),
-    ?LOG_WARNING("rqm: EBS snapshot can be used for rollback if needed"),
     % Do not attempt to restore normal operations as cluster state may be inconsistent
     {error, {migration_failed, MigrationError}}.
 
@@ -684,7 +684,7 @@ run_created_migration(
             GlobalLockId, Nodes, VHost, MigrationId
         ),
 
-        {ok, MigrationDuration, CompletionStatus} = mcq_qq_migration(
+        {ok, MigrationDuration, CompletionStatus} = migrate_queues(
             PreparationState, Nodes, Opts
         ),
 
@@ -761,6 +761,45 @@ maybe_set_default_queue_type(VHost, QueueType) when is_binary(QueueType) ->
                 [VHost, QueueType, Class, CatchReason, Stack]
             ),
             ok
+    end.
+
+%% The queue migration step of a start. A failure here leaves every snapshot
+%% that preparation took, which a rollback can restore, so point at them.
+migrate_queues(PreparationState, Nodes, #migration_opts{migration_id = MigrationId} = Opts) ->
+    try
+        mcq_qq_migration(PreparationState, Nodes, Opts)
+    catch
+        Class:Reason:Stack ->
+            ok = log_rollback_hint(MigrationId),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
+%% Point at the EBS snapshots a failed migration kept. Called only for a
+%% failure in the queue migration step: before it, preparation failed and its
+%% snapshots are deleted, or none were taken; after it, the post-migration
+%% restore may have deleted them. The snapshots are recorded at the start of
+%% that step; tar and none snapshot modes record no EBS snapshot.
+-spec log_rollback_hint(term()) -> ok.
+log_rollback_hint(MigrationId) ->
+    case kept_ebs_snapshot_ids(MigrationId) of
+        [] ->
+            ok;
+        SnapshotIds ->
+            ?LOG_WARNING(
+                "rqm: EBS snapshot can be used for rollback if needed: ~ts",
+                [lists:join(", ", SnapshotIds)]
+            )
+    end.
+
+%% A tar archive is recorded with its path in place of a snapshot id, so tell
+%% EBS snapshots apart by their id.
+-spec kept_ebs_snapshot_ids(term()) -> [binary()].
+kept_ebs_snapshot_ids(MigrationId) ->
+    case rqm_db:get_migration(MigrationId) of
+        {ok, #queue_migration{snapshots = Snapshots}} when is_list(Snapshots) ->
+            [Id || {_Node, <<"snap-", _/binary>> = Id, _VolumeId, _InstanceId} <- Snapshots];
+        _ ->
+            []
     end.
 
 %% Each node resumes the listeners it suspended for this migration once its
@@ -1100,6 +1139,11 @@ clean_up_preparation_snapshots(PreparationState0) ->
                 "as cleanup_snapshots_on_success says",
                 [Nodes]
             ),
+            rqm_config:cleanup_snapshots_on_success() orelse
+                ?LOG_WARNING(
+                    "rqm: cleanup_snapshots_on_success is false, keeping snapshots: ~ts",
+                    [lists:join(", ", preparation_snapshot_ids(PreparationState))]
+                ),
             Results = erpc:multicall(
                 Nodes,
                 ?MODULE,
@@ -1112,13 +1156,33 @@ clean_up_preparation_snapshots(PreparationState0) ->
                     ({_Node, {ok, ok}}) ->
                         ok;
                     ({Node, Failure}) ->
-                        ?LOG_WARNING("rqm: could not clean up the snapshot taken on ~tp: ~tp", [
-                            Node, Failure
-                        ])
+                        ?LOG_WARNING(
+                            "rqm: could not clean up the snapshot ~ts taken on ~tp: ~tp",
+                            [
+                                lists:join(
+                                    ", ",
+                                    preparation_snapshot_ids(maps:with([Node], PreparationState))
+                                ),
+                                Node,
+                                Failure
+                            ]
+                        )
                 end,
                 lists:zip(Nodes, Results)
             )
     end.
+
+%% The snapshot ids, or tar archive paths, that preparation took on the nodes
+%% in PreparationState, for logging
+-spec preparation_snapshot_ids(map()) -> [binary()].
+preparation_snapshot_ids(PreparationState) ->
+    [
+        Id
+     || {_Node, Id, _Volume, _Instance} <- extract_snapshots_from_preparation_state(
+            PreparationState
+        ),
+        Id =/= <<"none">>
+    ].
 
 %% Called on each node that prepared, by clean_up_preparation_snapshots/1.
 -spec clean_up_preparation_snapshot(map()) -> ok.

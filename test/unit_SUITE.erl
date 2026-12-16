@@ -193,6 +193,12 @@
     late_preparation_listeners_resumed_under_lock_test/1,
     start_retry_refused_while_cleanup_holds_lock_test/1,
     lost_node_fails_preparation_wait_test/1,
+    kept_ebs_snapshot_ids_test/1,
+    kept_ebs_snapshot_ids_other_modes_test/1,
+    service_available_init_state_timeout_test/1,
+    rollback_hint_only_after_queue_migration_failure_test/1,
+    kept_preparation_snapshots_are_named_test/1,
+    log/2,
     failed_preparation_does_not_wait_test/1,
     preparation_cleanup_skips_none_mode_test/1,
     preparation_cleanup_honours_setting_test/1,
@@ -413,6 +419,7 @@ all() ->
         {group, worker_outcome},
         {group, start_validation},
         {group, preparation_failure},
+        {group, failure_reporting},
         {group, queue_status_records},
         {group, migration_records},
         {group, client_connections}
@@ -488,6 +495,13 @@ groups() ->
             guard_resumes_orphaned_on_stop_test,
             dispatch_refused_after_coordinator_lost_test,
             dispatch_holds_listeners_test
+        ]},
+        {failure_reporting, [], [
+            kept_ebs_snapshot_ids_test,
+            kept_ebs_snapshot_ids_other_modes_test,
+            service_available_init_state_timeout_test,
+            rollback_hint_only_after_queue_migration_failure_test,
+            kept_preparation_snapshots_are_named_test
         ]},
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
@@ -7434,3 +7448,138 @@ node_lost_error_text_test(_Config) ->
     Text = rqm:format_migration_error(error, {node_lost, 'rabbit@b', {node_down, 'rabbit@b'}}),
     ?assertMatch(<<"Node rabbit@b was lost during the migration.", _/binary>>, Text),
     ?assertNotEqual(nomatch, binary:match(Text, <<"check every queue before starting again">>)).
+
+%% =============================================================================
+%% Failure reporting (#220)
+%% =============================================================================
+
+%% The rollback hint names the EBS snapshots recorded on the migration, and
+%% only those: a migration not in the database, or with no snapshots or only
+%% tar archives and none-mode placeholders recorded, has none.
+kept_ebs_snapshot_ids_test(_Config) ->
+    Kept = [
+        {node(), <<"snap-1">>, <<"vol-1">>, <<"i-1">>},
+        {'other@host', <<"snap-2">>, <<"vol-2">>, <<"i-2">>}
+    ],
+    ok = meck:new(rqm_db, [no_link]),
+    lists:foreach(
+        fun({Lookup, Expected}) ->
+            ok = meck:expect(rqm_db, get_migration, fun(id) -> Lookup end),
+            ?assertEqual(Expected, lists:sort(rqm:kept_ebs_snapshot_ids(id)))
+        end,
+        [
+            {{ok, #queue_migration{id = id, snapshots = Kept}}, [<<"snap-1">>, <<"snap-2">>]},
+            {{ok, #queue_migration{id = id, snapshots = []}}, []},
+            {{error, not_found}, []}
+        ]
+    ).
+
+%% Tar archives are recorded with their path in place of a snapshot id, and
+%% none mode records a placeholder. Neither is an EBS snapshot.
+kept_ebs_snapshot_ids_other_modes_test(_Config) ->
+    Recorded = [
+        {node(), <<"/tmp/a.tar">>, <<"/tmp/a.tar">>, <<>>},
+        {'other@host', <<"none">>, <<"none">>, <<>>}
+    ],
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, get_migration, fun(id) ->
+        {ok, #queue_migration{id = id, snapshots = Recorded}}
+    end),
+    ?assertEqual([], rqm:kept_ebs_snapshot_ids(id)).
+
+%% A failure in the queue migration step points at the kept EBS snapshots; a
+%% failed preparation, whose snapshots are deleted, does not (#220).
+rollback_hint_only_after_queue_migration_failure_test(_Config) ->
+    Id = {erlang:system_time(), node()},
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) -> {ok, created} end),
+    ok = meck:expect(rqm_db, get_migration, fun(_) ->
+        {ok, #queue_migration{
+            id = Id, snapshots = [{node(), <<"snap-1">>, <<"vol-1">>, <<"i-1">>}]
+        }}
+    end),
+    ok = meck:expect(rqm_db, update_migration_failed, fun(_, _) -> {ok, failed} end),
+    Opts0 = eligible_count_opts(undefined, []),
+    Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
+    %% Preparation starts the first gatherer and the queue migration step the
+    %% second. Fail the one given.
+    Hints = fun(FailingStart) ->
+        Starts = counters:new(1, []),
+        ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+        ok = meck:expect(rqm_gatherer, start_link, fun() ->
+            ok = counters:add(Starts, 1, 1),
+            case counters:get(Starts, 1) of
+                FailingStart -> {error, gatherer_test};
+                _ -> meck:passthrough([])
+            end
+        end),
+        Logged = capture_log_messages(fun() ->
+            ?assertMatch({error, _}, rqm:start_with_lock({?MODULE, self()}, [], Opts))
+        end),
+        ok = meck:unload(rqm_gatherer),
+        [M || M <- Logged, string:find(M, "can be used for rollback") =/= nomatch]
+    end,
+    ?assertEqual([], Hints(1)),
+    ?assertMatch(["rqm: EBS snapshot can be used for rollback if needed: snap-1"], Hints(2)).
+
+%% After a failed preparation, a snapshot the cleanup keeps is named at
+%% WARNING, because nothing else records it (#220).
+kept_preparation_snapshots_are_named_test(_Config) ->
+    ok = application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
+    Prepared = #{node() => #{ebs_snapshot_state => {<<"snap-kept">>, <<"vol-1">>, <<"i-1">>}}},
+    Logged = capture_log_messages(fun() -> ok = rqm:clean_up_preparation_snapshots(Prepared) end),
+    ?assertMatch(
+        [_],
+        [M || M <- Logged, string:find(M, "keeping snapshots: snap-kept") =/= nomatch]
+    ).
+
+%% The messages logged while Fun runs, formatted
+capture_log_messages(Fun) ->
+    HandlerId = list_to_atom(
+        "rqm_test_capture_" ++ integer_to_list(erlang:unique_integer([positive]))
+    ),
+    ok = logger:add_handler(HandlerId, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Fun()
+    after
+        ok = logger:remove_handler(HandlerId)
+    end,
+    collect_log_messages([]).
+
+collect_log_messages(Acc) ->
+    receive
+        {captured_log, Message} -> collect_log_messages([Message | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+%% logger handler callback for capture_log_messages/1
+log(#{msg := Msg}, #{config := #{pid := Pid}}) ->
+    Text =
+        case Msg of
+            {report, Report} -> io_lib:format("~tp", [Report]);
+            {string, String} -> String;
+            {Format, Args} -> io_lib:format(Format, Args)
+        end,
+    Pid ! {captured_log, unicode:characters_to_list(Text)},
+    ok.
+
+%% A request that finds the init-state server busy gets a 503 with a body
+%% that says so, not a 500 from the call's exit.
+service_available_init_state_timeout_test(_Config) ->
+    ok = meck:new(rqm_init_state, [no_link]),
+    ok = meck:expect(rqm_init_state, status_detail, fun() ->
+        exit({timeout, {gen_server, call, [rqm_init_state, status_detail]}})
+    end),
+    {false, Req, State} = rqm_mgmt:service_available(#{}, {status, context}),
+    ?assertEqual({status, context}, State),
+    ?assertEqual(<<"application/json">>, maps:get(<<"content-type">>, maps:get(resp_headers, Req))),
+    Body = rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+    ?assertMatch(#{<<"status">> := <<"unavailable">>, <<"reason">> := _}, Body),
+    %% So does a server that is not running.
+    ok = meck:expect(rqm_init_state, status_detail, fun() ->
+        exit({noproc, {gen_server, call, [rqm_init_state, status_detail]}})
+    end),
+    ?assertMatch({false, _, {status, context}}, rqm_mgmt:service_available(#{}, {status, context})),
+    %% Other exits still propagate.
+    ok = meck:expect(rqm_init_state, status_detail, fun() -> exit(boom) end),
+    ?assertExit(boom, rqm_mgmt:service_available(#{}, {status, context})).

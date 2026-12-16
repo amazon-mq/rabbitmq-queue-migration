@@ -267,7 +267,7 @@ How to recover depends on your cluster's `cluster_partition_handling` strategy a
 
 ### Plugin returns 503 from every endpoint
 
-**Symptom:** Every request to `/api/queue-migration/*` returns `503 Service Unavailable` with a JSON body whose `status` field is `initializing` or `failed`.
+**Symptom:** Every request to `/api/queue-migration/*` returns `503 Service Unavailable` with a JSON body whose `status` field is `initializing`, `unavailable` or `failed`.
 
 **Why this happens:** Starting in plugin version 1.1.0, the plugin's Mnesia table setup runs asynchronously after the broker starts so that table-setup failures cannot abort broker boot. Until the tables are ready, the plugin's HTTP routes return 503. See [HTTP API: Plugin Initialization States](HTTP_API.md#plugin-initialization-states) for the response contract.
 
@@ -279,6 +279,10 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 1. **Cluster recovery from a full cluster reboot.** When peer nodes are not yet up, `rabbit_table:wait/1` blocks until peer Mnesia replicas come online. As nodes come up one at a time, the plugin's tables on this node become reachable and the plugin transitions to `ready`.
 2. **Slow disc IO during peer Mnesia replication.** Large Mnesia datasets take longer to load.
+
+#### While `unavailable`
+
+The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
 #### After `failed`
 

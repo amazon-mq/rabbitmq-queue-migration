@@ -116,6 +116,18 @@ The plugin is still attempting to set up its tables. The retry budget is 10 atte
 
 The plugin exhausted its retry budget. The plugin's HTTP API will continue to return 503 until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on each broker node.
 
+### `503` body when the plugin did not report its state
+
+```json
+{
+  "status": "unavailable",
+  "version": "1.2.1",
+  "reason": "The plugin did not report its initialization state in time"
+}
+```
+
+The plugin did not answer within 5 seconds, usually because it is in the middle of a table setup attempt. Retry the request.
+
 ---
 
 ## Endpoints
@@ -860,7 +872,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 | 405 | Method Not Allowed | The endpoint does not accept that method, for example `GET` on a `start` endpoint |
 | 409 | Conflict | The migration's current status does not allow the requested change (an interrupt, or marking it `rollback_completed` or `rollback_skipped`), or a migration is running |
 | 500 | Internal Server Error | Server error during processing |
-| 503 | Service Unavailable | Plugin is still initialising or in `failed` state. See [Plugin Initialization States](#plugin-initialization-states). |
+| 503 | Service Unavailable | Plugin is still initialising, did not report its state in time (`unavailable`), or is in `failed` state. See [Plugin Initialization States](#plugin-initialization-states). |
 
 ## Migration ID Format
 
@@ -917,7 +929,7 @@ done
 
 **Plugin Initialising or Init Failed:**
 
-A `503 Service Unavailable` response from any endpoint carries a JSON body whose `status` field is either `initializing` or `failed`. See [Plugin Initialization States](#plugin-initialization-states) for the full body shape and recovery procedure.
+A `503 Service Unavailable` response from any endpoint carries a JSON body whose `status` field is `initializing`, `failed` or `unavailable`. See [Plugin Initialization States](#plugin-initialization-states) for the full body shape and recovery procedure.
 
 **Migration Already Running:**
 ```json
