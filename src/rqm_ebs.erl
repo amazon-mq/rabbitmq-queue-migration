@@ -9,6 +9,8 @@
 
 -module(rqm_ebs).
 
+-include_lib("kernel/include/logger.hrl").
+
 -export([
     instance_volumes/0,
     create_volume_snapshot/1,
@@ -24,6 +26,10 @@
     parse_volume/1
 ]).
 -endif.
+
+%% As rabbitmq_aws:api_get_request/2 makes them.
+-define(DELETE_ATTEMPTS, 5).
+-define(DELETE_RETRY_WAIT_MS, 500).
 
 -type attachment_info() :: [{device, string()} | {state, string()}].
 -type volume_info() :: [
@@ -96,9 +102,15 @@ create_volume_snapshot(VolumeId, Options) ->
     Body = build_snapshot_body(VolumeId, Description, Tags, DryRun),
     Headers = [{"content-type", "application/x-www-form-urlencoded"}],
     case rabbitmq_aws:post("ec2", "/", Body, Headers) of
-        {ok, {_Headers, Response}} -> parse_snapshot_response(Response);
-        {error, _Message, {_Headers, Response}} -> parse_snapshot_response(Response);
-        {error, Reason} -> categorize_error(VolumeId, Reason)
+        {ok, {_Headers, Response}} ->
+            parse_snapshot_response(Response);
+        {error, Message, {_Headers, Response}} ->
+            parse_snapshot_error(Message, Response);
+        %% httpc failed before any response: a timeout, a refused connection, DNS.
+        {error, Reason, undefined} ->
+            {error, {request_failed, Reason}};
+        {error, _} = Error ->
+            Error
     end.
 
 -spec delete_volume_snapshot(string()) -> {ok, string()} | {error, term()}.
@@ -114,10 +126,7 @@ delete_volume_snapshot(SnapshotId, Options) ->
     DryRun = maps:get(dry_run, Options, false),
 
     Path = build_delete_path(SnapshotId, DryRun),
-    case rabbitmq_aws:api_get_request("ec2", Path) of
-        {ok, Response} -> parse_delete_response(Response, SnapshotId);
-        {error, Reason} -> categorize_delete_error(SnapshotId, Reason)
-    end.
+    delete_snapshot_request(SnapshotId, Path, ?DELETE_ATTEMPTS).
 
 -spec error_code(term()) -> {ok, string()} | error.
 %% @doc Extract the first error's code from a parsed EC2 error `Response'.
@@ -243,33 +252,93 @@ parse_snapshot_response([{"CreateSnapshotResponse", SnapshotData}]) ->
         description => proplists:get_value("description", SnapshotData, "")
     },
     {ok, SnapshotId, Metadata};
-parse_snapshot_response([{"Response", ErrorData}]) ->
-    % AWS error response format
-    {error, {snapshot_creation_failed, ErrorData}}.
+parse_snapshot_response(_Response) ->
+    {error, {unexpected_response, "CreateSnapshot response not recognized"}}.
+
+%% `Response' is the decoded EC2 error, or the raw body when it could not be
+%% decoded, as for a 200 whose body is not XML.
+-spec parse_snapshot_error(term(), term()) -> {error, term()}.
+parse_snapshot_error(_Message, [{"Response", ErrorData}]) ->
+    {error, {snapshot_creation_failed, ErrorData}};
+parse_snapshot_error(Message, _Response) ->
+    {error, {unexpected_response, Message}}.
 
 -spec parse_delete_response(term(), string()) -> {ok, string()} | {error, term()}.
 parse_delete_response([{"DeleteSnapshotResponse", _ResponseData}], SnapshotId) ->
-    {ok, SnapshotId}.
+    {ok, SnapshotId};
+parse_delete_response(Response, SnapshotId) ->
+    ?LOG_WARNING("rqm: DeleteSnapshot for ~ts returned an unexpected response: ~tp", [
+        SnapshotId, Response
+    ]),
+    {error, {unexpected_response, "DeleteSnapshot response not recognized"}}.
 
--spec categorize_error(string(), term()) -> {error, term()}.
-categorize_error(VolumeId, Reason) ->
-    case Reason of
-        "InvalidVolume.NotFound" ->
-            Msg = io_lib:format("Volume '~tp' not found", [VolumeId]),
-            {error, {not_found, Msg}};
-        _ ->
-            {error, Reason}
+%% rabbitmq_aws:api_get_request/2 retries an EC2 error response and then
+%% returns only "AWS service is unavailable", so the error code is lost. This
+%% retries the same way, but keeps the code: InvalidSnapshot.InUse returns at
+%% once, and InvalidSnapshot.NotFound is returned if it is still the answer
+%% when the attempts run out, since EC2 can report a new snapshot as missing
+%% for a short time.
+-spec delete_snapshot_request(string(), string(), pos_integer()) ->
+    {ok, string()} | {error, term()}.
+delete_snapshot_request(SnapshotId, Path, Attempts) ->
+    case ec2_get(SnapshotId, Path) of
+        {ok, {_Headers, Response}} ->
+            parse_delete_response(Response, SnapshotId);
+        {error, {credentials, _}} ->
+            {error, credentials};
+        {error, Message, Response} ->
+            case categorize_delete_error(SnapshotId, Response) of
+                {error, {in_use, _}} = Error ->
+                    Error;
+                {error, {not_found, _}} = Error when Attempts =:= 1 ->
+                    Error;
+                _ when Attempts =:= 1 ->
+                    ?LOG_ERROR("rqm: DeleteSnapshot for ~ts failed after ~b attempts: ~tp ~tp", [
+                        SnapshotId, ?DELETE_ATTEMPTS, Message, Response
+                    ]),
+                    {error, "AWS service is unavailable"};
+                _ ->
+                    ?LOG_WARNING(
+                        "rqm: DeleteSnapshot for ~ts failed, ~b attempt(s) left: ~tp ~tp", [
+                            SnapshotId, Attempts - 1, Message, Response
+                        ]
+                    ),
+                    timer:sleep(?DELETE_RETRY_WAIT_MS),
+                    delete_snapshot_request(SnapshotId, Path, Attempts - 1)
+            end
     end.
 
--spec categorize_delete_error(string(), term()) -> {error, term()}.
-categorize_delete_error(SnapshotId, Reason) ->
-    case Reason of
-        "InvalidSnapshot.NotFound" ->
+%% rabbitmq_aws:get/2 does not refresh missing or expired credentials. Only
+%% rabbitmq_aws:api_get_request/2 does, in the calling process;
+%% rabbitmq_aws:refresh_credentials/0 would load them inside the rabbitmq_aws
+%% server, which cannot then reach IMDS. So refresh them with a read-only
+%% request that succeeds whether or not the snapshot exists, then try again.
+-spec ec2_get(string(), string()) -> term().
+ec2_get(SnapshotId, Path) ->
+    case rabbitmq_aws:get("ec2", Path) of
+        {error, {credentials, _}} ->
+            RefreshPath =
+                "/?Action=DescribeSnapshots&Filter.1.Name=snapshot-id&Filter.1.Value.1=" ++
+                    SnapshotId ++ "&Version=2016-11-15",
+            case rabbitmq_aws:api_get_request("ec2", RefreshPath) of
+                {error, credentials} -> {error, {credentials, refresh_failed}};
+                _ -> rabbitmq_aws:get("ec2", Path)
+            end;
+        Result ->
+            Result
+    end.
+
+-spec categorize_delete_error(string(), term()) -> {error, term()} | retry.
+categorize_delete_error(SnapshotId, {_Headers, [{"Response", ErrorData}]}) ->
+    case error_code(ErrorData) of
+        {ok, "InvalidSnapshot.NotFound"} ->
             Msg = io_lib:format("Snapshot '~tp' not found", [SnapshotId]),
             {error, {not_found, Msg}};
-        "InvalidSnapshot.InUse" ->
+        {ok, "InvalidSnapshot.InUse"} ->
             Msg = io_lib:format("Snapshot '~tp' is currently in use", [SnapshotId]),
             {error, {in_use, Msg}};
         _ ->
-            {error, Reason}
-    end.
+            retry
+    end;
+categorize_delete_error(_SnapshotId, _Response) ->
+    retry.

@@ -104,10 +104,20 @@
     queue_names_non_string_rejected_test/1,
 
     % EBS snapshot credential refresh tests
-    delete_snapshot_uses_api_get_request_test/1,
+    delete_snapshot_request_test/1,
     delete_snapshot_dry_run_test/1,
     delete_snapshot_credentials_error_test/1,
+    delete_snapshot_refreshed_credentials_test/1,
+    delete_snapshot_credentials_still_missing_test/1,
+    cleanup_deleted_snapshot_after_refresh_test/1,
     delete_snapshot_service_error_test/1,
+    delete_snapshot_transport_error_retried_test/1,
+    cleanup_already_deleted_snapshot_test/1,
+    delete_snapshot_unexpected_response_test/1,
+    delete_snapshot_not_found_retried_test/1,
+    delete_snapshot_in_use_test/1,
+    create_snapshot_transport_error_test/1,
+    create_snapshot_undecodable_body_test/1,
 
     % Plugin version tests
     plugin_version_test/1,
@@ -325,10 +335,20 @@ groups() ->
             queue_names_non_string_rejected_test
         ]},
         {ebs_snapshot_credentials, [], [
-            delete_snapshot_uses_api_get_request_test,
+            delete_snapshot_request_test,
             delete_snapshot_dry_run_test,
             delete_snapshot_credentials_error_test,
-            delete_snapshot_service_error_test
+            delete_snapshot_refreshed_credentials_test,
+            delete_snapshot_credentials_still_missing_test,
+            cleanup_deleted_snapshot_after_refresh_test,
+            delete_snapshot_service_error_test,
+            delete_snapshot_transport_error_retried_test,
+            cleanup_already_deleted_snapshot_test,
+            delete_snapshot_unexpected_response_test,
+            delete_snapshot_not_found_retried_test,
+            delete_snapshot_in_use_test,
+            create_snapshot_transport_error_test,
+            create_snapshot_undecodable_body_test
         ]},
         {plugin_version, [], [
             plugin_version_test
@@ -1178,19 +1198,14 @@ message_ttl_opts_without_flag_test(_Config) ->
         rqm:message_ttl_opts(#{allow_message_ttl => false, tolerance => 10.0})
     ).
 
-delete_snapshot_uses_api_get_request_test(_Config) ->
+delete_snapshot_request_test(_Config) ->
     with_rabbitmq_aws_mock(fun() ->
-        meck:expect(
-            rabbitmq_aws,
-            api_get_request,
-            2,
-            {ok, [{"DeleteSnapshotResponse", []}]}
-        ),
+        meck:expect(rabbitmq_aws, get, 2, {ok, {[], [{"DeleteSnapshotResponse", []}]}}),
         ?assertEqual({ok, "snap-123"}, rqm_ebs:delete_volume_snapshot("snap-123")),
         ?assert(
             meck:called(
                 rabbitmq_aws,
-                api_get_request,
+                get,
                 ["ec2", "/?Action=DeleteSnapshot&SnapshotId=snap-123&Version=2016-11-15"]
             )
         )
@@ -1198,12 +1213,7 @@ delete_snapshot_uses_api_get_request_test(_Config) ->
 
 delete_snapshot_dry_run_test(_Config) ->
     with_rabbitmq_aws_mock(fun() ->
-        meck:expect(
-            rabbitmq_aws,
-            api_get_request,
-            2,
-            {ok, [{"DeleteSnapshotResponse", []}]}
-        ),
+        meck:expect(rabbitmq_aws, get, 2, {ok, {[], [{"DeleteSnapshotResponse", []}]}}),
         ?assertEqual(
             {ok, "snap-123"},
             rqm_ebs:delete_volume_snapshot("snap-123", #{dry_run => true})
@@ -1211,7 +1221,7 @@ delete_snapshot_dry_run_test(_Config) ->
         ?assert(
             meck:called(
                 rabbitmq_aws,
-                api_get_request,
+                get,
                 [
                     "ec2",
                     "/?Action=DeleteSnapshot&SnapshotId=snap-123&Version=2016-11-15&DryRun=true"
@@ -1220,18 +1230,161 @@ delete_snapshot_dry_run_test(_Config) ->
         )
     end).
 
+%% Missing or expired credentials are refreshed, in this process, by
+%% api_get_request/2; rabbitmq_aws:refresh_credentials/0 is not safe to call.
 delete_snapshot_credentials_error_test(_Config) ->
     with_rabbitmq_aws_mock(fun() ->
+        meck:expect(rabbitmq_aws, get, 2, {error, {credentials, "Credentials expired!"}}),
         meck:expect(rabbitmq_aws, api_get_request, 2, {error, credentials}),
-        ?assertEqual({error, credentials}, rqm_ebs:delete_volume_snapshot("snap-123"))
+        ?assertEqual({error, credentials}, rqm_ebs:delete_volume_snapshot("snap-123")),
+        ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+        ?assertEqual(0, meck:num_calls(rabbitmq_aws, refresh_credentials, '_'))
     end).
 
+delete_snapshot_refreshed_credentials_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            meck:seq([
+                {error, {credentials, "Credentials expired!"}},
+                {ok, {[], [{"DeleteSnapshotResponse", []}]}}
+            ])
+        ),
+        meck:expect(rabbitmq_aws, api_get_request, 2, {ok, [{"DescribeSnapshotsResponse", []}]}),
+        ?assertEqual({ok, "snap-123"}, rqm_ebs:delete_volume_snapshot("snap-123")),
+        ?assert(
+            meck:called(rabbitmq_aws, api_get_request, [
+                "ec2",
+                "/?Action=DescribeSnapshots&Filter.1.Name=snapshot-id&Filter.1.Value.1=snap-123&Version=2016-11-15"
+            ])
+        ),
+        ?assertEqual(
+            2,
+            meck:num_calls(rabbitmq_aws, get, [
+                "ec2", "/?Action=DeleteSnapshot&SnapshotId=snap-123&Version=2016-11-15"
+            ])
+        ),
+        ?assertEqual(0, meck:num_calls(rabbitmq_aws, refresh_credentials, '_'))
+    end).
+
+%% The error code is kept after a credential refresh too.
+cleanup_deleted_snapshot_after_refresh_test(_Config) ->
+    ok = application:set_env(rabbitmq_queue_migration, snapshot_mode, ebs),
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            meck:seq([{error, {credentials, "Credentials expired!"}}, snapshot_not_found_response()])
+        ),
+        meck:expect(rabbitmq_aws, api_get_request, 2, {ok, [{"DescribeSnapshotsResponse", []}]}),
+        ?assertEqual(ok, rqm_snapshot:cleanup_snapshot(<<"snap-123">>))
+    end).
+
+delete_snapshot_credentials_still_missing_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(rabbitmq_aws, get, 2, {error, {credentials, undefined}}),
+        meck:expect(rabbitmq_aws, api_get_request, 2, {ok, [{"DescribeSnapshotsResponse", []}]}),
+        ?assertEqual({error, credentials}, rqm_ebs:delete_volume_snapshot("snap-123")),
+        ?assertEqual(2, meck:num_calls(rabbitmq_aws, get, '_'))
+    end).
+
+%% An error EC2 may stop returning is retried, as before.
 delete_snapshot_service_error_test(_Config) ->
     with_rabbitmq_aws_mock(fun() ->
-        meck:expect(rabbitmq_aws, api_get_request, 2, {error, "AWS service is unavailable"}),
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            ec2_error_response("RequestLimitExceeded", "Request limit exceeded.")
+        ),
         ?assertEqual(
             {error, "AWS service is unavailable"},
             rqm_ebs:delete_volume_snapshot("snap-123")
+        ),
+        ?assertEqual(5, meck:num_calls(rabbitmq_aws, get, '_'))
+    end).
+
+delete_snapshot_transport_error_retried_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            meck:seq([
+                {error, timeout, undefined},
+                {ok, {[], [{"DeleteSnapshotResponse", []}]}}
+            ])
+        ),
+        ?assertEqual({ok, "snap-123"}, rqm_ebs:delete_volume_snapshot("snap-123"))
+    end).
+
+%% A snapshot that is already gone counts as cleaned up.
+cleanup_already_deleted_snapshot_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(rabbitmq_aws, get, 2, snapshot_not_found_response()),
+        ?assertEqual(ok, rqm_snapshot:cleanup_snapshot(<<"snap-123">>)),
+        ?assertEqual(5, meck:num_calls(rabbitmq_aws, get, '_'))
+    end).
+
+%% EC2 can briefly report a snapshot it has just created as missing.
+delete_snapshot_not_found_retried_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            meck:seq([snapshot_not_found_response(), {ok, {[], [{"DeleteSnapshotResponse", []}]}}])
+        ),
+        ?assertEqual({ok, "snap-123"}, rqm_ebs:delete_volume_snapshot("snap-123"))
+    end).
+
+delete_snapshot_unexpected_response_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(rabbitmq_aws, get, 2, {ok, {[], [{"SomethingElse", []}]}}),
+        ?assertMatch(
+            {error, {unexpected_response, _}}, rqm_ebs:delete_volume_snapshot("snap-123")
+        )
+    end).
+
+snapshot_not_found_response() ->
+    ec2_error_response("InvalidSnapshot.NotFound", "The snapshot 'snap-123' does not exist.").
+
+delete_snapshot_in_use_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            get,
+            2,
+            ec2_error_response("InvalidSnapshot.InUse", "The snapshot is in use by ami-1.")
+        ),
+        ?assertMatch({error, {in_use, _}}, rqm_ebs:delete_volume_snapshot("snap-123")),
+        ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_'))
+    end).
+
+create_snapshot_transport_error_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(rabbitmq_aws, post, 4, {error, timeout, undefined}),
+        ?assertEqual(
+            {error, {request_failed, timeout}},
+            rqm_ebs:create_volume_snapshot("vol-1")
+        )
+    end).
+
+%% rabbitmq_aws:post/4 returns this for a 200 whose body it cannot decode.
+create_snapshot_undecodable_body_test(_Config) ->
+    with_rabbitmq_aws_mock(fun() ->
+        meck:expect(
+            rabbitmq_aws,
+            post,
+            4,
+            {error, "Malformed response body", {[], "<html>gateway</html>"}}
+        ),
+        ?assertEqual(
+            {error, {unexpected_response, "Malformed response body"}},
+            rqm_ebs:create_volume_snapshot("vol-1")
         )
     end).
 
@@ -1473,8 +1626,7 @@ snapshot_dry_run_throttled_passes_test(_Config) ->
     ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
     ?assertEqual(1, meck:num_calls(rabbitmq_aws, post, '_')).
 
-%% rabbitmq_aws:post/4 returns this shape for an httpc failure, which
-%% rqm_ebs:create_volume_snapshot/2 does not handle (#122).
+%% rabbitmq_aws:post/4 returns this shape for an httpc failure.
 snapshot_dry_run_transport_error_passes_test(_Config) ->
     mock_ebs_instance({error, timeout, undefined}),
     ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
