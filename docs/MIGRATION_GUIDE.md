@@ -37,7 +37,7 @@ These checks apply to the cluster as a whole and always block migration if they 
 | Disk Space | Enough free space exists on all nodes for the estimated migration footprint; see [TROUBLESHOOTING](TROUBLESHOOTING.md) for the calculation. |
 | System Health | No active memory or disk alarms, and memory usage is below threshold. |
 | Snapshot Availability | No concurrent EBS snapshots are in progress, avoiding snapshot conflicts. |
-| Snapshot Permissions | In `ebs` snapshot mode, EC2 does not refuse a `DryRun` of any node's `CreateSnapshot` request, tags included, with `UnauthorizedOperation`. Other dry-run failures are logged and do not block. This check runs only when a migration starts, not in the compatibility check, to spare the account's EC2 request rate. |
+| Snapshot Permissions | In `ebs` snapshot mode, EC2 does not refuse a `DryRun` of any node's `CreateSnapshot` request, tags included, with `UnauthorizedOperation`. Other dry-run failures are logged and do not block. The compatibility check runs it too, so each check and each start sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node. |
 | Cluster Health | No network partitions exist and all cluster nodes are running. |
 
 All nodes must run the same `rabbitmq_queue_migration` version. Migrations in a mixed-version cluster, such as partway through a rolling upgrade, are not supported, and these checks do not detect a version mismatch. Finish the upgrade on every node before starting a migration.
