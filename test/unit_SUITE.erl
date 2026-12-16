@@ -44,6 +44,7 @@
     migration_waits_out_a_status_read_test/1,
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
+    migration_record_keeps_existing_migration_test/1,
     % URL-safe base64 encoding tests
     base64url_encode_basic_test/1,
     base64url_encode_with_padding_test/1,
@@ -68,6 +69,8 @@
     migration_id_no_url_unsafe_chars_test/1,
     migration_id_different_nodes_test/1,
     migration_id_different_timestamps_test/1,
+    migration_ids_never_repeat_test/1,
+    migration_ids_from_concurrent_callers_never_repeat_test/1,
     migration_id_parse_roundtrip_test/1,
     migration_id_unknown_atom_rejected_test/1,
     migration_id_wrong_shape_rejected_test/1,
@@ -330,6 +333,8 @@ groups() ->
             migration_id_no_url_unsafe_chars_test,
             migration_id_different_nodes_test,
             migration_id_different_timestamps_test,
+            migration_ids_never_repeat_test,
+            migration_ids_from_concurrent_callers_never_repeat_test,
             migration_id_parse_roundtrip_test,
             migration_id_unknown_atom_rejected_test,
             migration_id_wrong_shape_rejected_test
@@ -548,7 +553,8 @@ groups() ->
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
             old_snapshot_record_json_test,
-            not_started_record_keeps_existing_migration_test
+            not_started_record_keeps_existing_migration_test,
+            migration_record_keeps_existing_migration_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -840,6 +846,32 @@ migration_id_different_timestamps_test(_Config) ->
     Id2 = rqm_util:format_migration_id({Timestamp2, Node}),
 
     ?assertNotEqual(Id1, Id2).
+
+%% Ids asked for faster than one per millisecond must still differ (#212).
+migration_ids_never_repeat_test(_Config) ->
+    Before = erlang:system_time(millisecond),
+    Ids = [rqm_util:generate_migration_id() || _ <- lists:seq(1, 5000)],
+    ?assertEqual(length(Ids), length(lists:usort(Ids))),
+    ?assertEqual([node()], lists:usort([Node || {_, Node} <- Ids])),
+    Timestamps = [Ts || {Ts, _} <- Ids],
+    ?assertEqual(Timestamps, lists:sort(Timestamps)),
+    ?assert(hd(Timestamps) >= Before).
+
+migration_ids_from_concurrent_callers_never_repeat_test(_Config) ->
+    Self = self(),
+    Pids = [
+        spawn_link(fun() ->
+            Self ! {self(), [rqm_util:generate_migration_id() || _ <- lists:seq(1, 500)]}
+        end)
+     || _ <- lists:seq(1, 20)
+    ],
+    Ids = lists:append([
+        receive
+            {Pid, PidIds} -> PidIds
+        end
+     || Pid <- Pids
+    ]),
+    ?assertEqual(10000, length(lists:usort(Ids))).
 
 migration_id_parse_roundtrip_test(_Config) ->
     MigrationId = rqm_util:generate_migration_id(),
@@ -3848,6 +3880,19 @@ migration_status(Id) ->
     {ok, #queue_migration{status = Status}} = rqm_db:get_migration(Id),
     Status.
 
+%% A new migration never replaces the record of one with the same id (#212).
+migration_record_keeps_existing_migration_test(_Config) ->
+    Id = rqm_util:generate_migration_id(),
+    {ok, _} = rqm_db:create_migration(Id, <<"a">>, os:timestamp(), false, 3, undefined),
+    ?assertEqual(
+        {error, exists},
+        rqm_db:create_migration(Id, <<"b">>, os:timestamp(), true, 0, 5.0)
+    ),
+    ?assertMatch(
+        {ok, #queue_migration{vhost = <<"a">>, skipped_queues = 3, tolerance = undefined}},
+        rqm_db:get_migration(Id)
+    ).
+
 write_completed_queue_status(Id, N) ->
     ok = mnesia:dirty_write(#queue_migration_status{
         key = {rabbit_misc:r(<<"/">>, queue, integer_to_binary(N)), Id},
@@ -3855,8 +3900,8 @@ write_completed_queue_status(Id, N) ->
         status = completed
     }).
 
-%% A start that never ran is recorded already failed, in one write. Two starts
-%% on one node can be given the same id; the one that started keeps its record.
+%% A start that never ran is recorded already failed, in one write. A
+%% migration that already has a record under the id keeps it.
 not_started_record_keeps_existing_migration_test(_Config) ->
     Running = {erlang:system_time(millisecond), node()},
     {ok, _} = rqm_db:create_migration(Running, <<"a">>, os:timestamp(), false, 3, undefined),

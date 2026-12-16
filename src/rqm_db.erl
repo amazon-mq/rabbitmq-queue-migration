@@ -107,11 +107,13 @@ get_message_count(Resource) when is_record(Resource, resource) ->
 
 %% Migration record operations
 
-%% @doc Create a new migration record
+%% @doc Create a new migration record, in a transaction that refuses an id
+%% that already has a record, so a migration never replaces another's record
+%% (#212).
 -spec create_migration(
     term(), binary(), erlang:timestamp(), boolean(), non_neg_integer(), undefined | float()
 ) ->
-    {ok, #queue_migration{}}.
+    {ok, #queue_migration{}} | {error, exists}.
 create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCount, Tolerance) ->
     MigrationRecord = #queue_migration{
         id = MigrationId,
@@ -126,36 +128,39 @@ create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCou
         skip_unsuitable_queues = SkipUnsuitableQueues,
         tolerance = Tolerance
     },
-    mnesia:dirty_write(MigrationRecord),
-    {ok, MigrationRecord}.
+    case create_new_migration(MigrationRecord) of
+        ok -> {ok, MigrationRecord};
+        {error, exists} = Error -> Error
+    end.
 
 %% @doc Record a migration that was validated but never started, already
-%% failed with Error. Writes nothing if a migration with this id exists: two
-%% starts on one node can be given the same id, and the one that started must
-%% keep its record.
+%% failed with Error. Writes nothing if a migration with this id exists: the
+%% migration that has the record must keep it.
 -spec create_not_started_migration(term(), binary(), boolean(), undefined | float(), binary()) ->
     ok | {error, exists}.
 create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance, Error) ->
     Now = os:timestamp(),
+    create_new_migration(#queue_migration{
+        id = MigrationId,
+        vhost = VHost,
+        started_at = Now,
+        completed_at = Now,
+        total_queues = 0,
+        completed_queues = 0,
+        skipped_queues = 0,
+        status = failed,
+        error = Error,
+        snapshots = [],
+        skip_unsuitable_queues = SkipUnsuitableQueues,
+        tolerance = Tolerance
+    }).
+
+%% Write a migration record unless its id already has one.
+create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
     F = fun() ->
         case mnesia:read(queue_migration, MigrationId, write) of
-            [_] ->
-                {error, exists};
-            [] ->
-                mnesia:write(#queue_migration{
-                    id = MigrationId,
-                    vhost = VHost,
-                    started_at = Now,
-                    completed_at = Now,
-                    total_queues = 0,
-                    completed_queues = 0,
-                    skipped_queues = 0,
-                    status = failed,
-                    error = Error,
-                    snapshots = [],
-                    skip_unsuitable_queues = SkipUnsuitableQueues,
-                    tolerance = Tolerance
-                })
+            [_] -> {error, exists};
+            [] -> mnesia:write(MigrationRecord)
         end
     end,
     case mnesia:transaction(F) of

@@ -823,7 +823,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 
 Migration IDs are base64url-encoded Erlang terms. Each ID encodes a 2-tuple of:
 
-- **Timestamp** - milliseconds since the epoch (`erlang:system_time(millisecond)`)
+- **Timestamp** - milliseconds since the epoch (`erlang:system_time(millisecond)`). It never repeats on a node: when two migrations are started in the same millisecond, the later one gets the next millisecond, so the timestamp can run slightly ahead of the clock.
 - **Node name** - the Erlang node atom on which the migration was started (`node()`)
 
 Source: `rqm_util:generate_migration_id/0` and `rqm_util:format_migration_id/1`.

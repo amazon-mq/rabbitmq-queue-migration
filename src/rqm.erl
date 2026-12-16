@@ -498,6 +498,41 @@ start_with_lock(
         vhost = VHost,
         skip_unsuitable_queues = SkipUnsuitableQueues,
         unsuitable_queues = UnsuitableQueues,
+        migration_id = MigrationId,
+        tolerance = Tolerance
+    } = Opts
+) ->
+    %% Create migration record FIRST so failures are always tracked
+    SkippedCount = rqm_checks:unsuitable_queue_count(UnsuitableQueues),
+    case
+        rqm_db:create_migration(
+            MigrationId,
+            VHost,
+            os:timestamp(),
+            SkipUnsuitableQueues,
+            SkippedCount,
+            Tolerance
+        )
+    of
+        {ok, _} ->
+            run_created_migration(GlobalLockId, Nodes, Opts);
+        {error, exists} ->
+            %% Another migration has this id's record; leave it alone.
+            global:del_lock(GlobalLockId),
+            ?LOG_ERROR(
+                "rqm: migration ~s not started: a migration with this id already exists",
+                [format_migration_id(MigrationId)]
+            ),
+            {error, {migration_exists, MigrationId}}
+    end.
+
+run_created_migration(
+    GlobalLockId,
+    Nodes,
+    #migration_opts{
+        vhost = VHost,
+        skip_unsuitable_queues = SkipUnsuitableQueues,
+        unsuitable_queues = UnsuitableQueues,
         batch_size = BatchSize,
         batch_order = BatchOrder,
         queue_names = QueueNames,
@@ -507,16 +542,6 @@ start_with_lock(
         set_default_queue_type = SetDefaultQueueType
     } = Opts
 ) ->
-    %% Create migration record FIRST so failures are always tracked
-    SkippedCount = rqm_checks:unsuitable_queue_count(UnsuitableQueues),
-    {ok, _} = rqm_db:create_migration(
-        MigrationId,
-        VHost,
-        os:timestamp(),
-        SkipUnsuitableQueues,
-        SkippedCount,
-        Tolerance
-    ),
     %% Log the resolved options so a completed migration can be audited
     %% retroactively for exactly which options were in effect.
     ?LOG_INFO(
