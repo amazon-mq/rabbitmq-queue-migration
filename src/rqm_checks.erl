@@ -1086,8 +1086,9 @@ check_eligible_queue_count(
                     %% This check runs on the coordinator over the cluster-wide
                     %% queue set, so a specified name that matches nothing here
                     %% is not found anywhere in the cluster and is worth a single
-                    %% warning. Warn only for a start that passed every check,
-                    %% not for /check or a refused start.
+                    %% warning. Warn only for a start that passed every check
+                    %% before the snapshot dry run, not for /check or a start
+                    %% refused earlier.
                     warn_unmatched_queue_names(Mode, FilteredQueues, QueueNames),
                     {ok, Opts};
                 {error, _} = Error ->
@@ -1428,9 +1429,9 @@ check_system_migration_readiness(
         MemoryUsage,
         SnapshotNotInProgress,
         PluginReady,
-        SnapshotPermitted,
         ClusterPartitions,
-        check_queue_count_result(VHost, Opts, Skipped, VHostQueues)
+        check_queue_count_result(VHost, Opts, Skipped, VHostQueues),
+        SnapshotPermitted
     ].
 
 %% A start is refused while a migration runs or another start is being
@@ -1696,8 +1697,9 @@ check_queue_suitability_result(Suitability) ->
     validation_result(queue_suitability, Suitability, <<"All queues are suitable for migration">>).
 
 %% The outcome of check_eligible_queue_count/2 over VHostQueues; a start runs
-%% this check last, through check_eligible_queue_count/1: at least one queue
-%% to migrate, and no more than max_queues_for_migration.
+%% this check, through check_eligible_queue_count/1, last before the snapshot
+%% dry run: at least one queue to migrate, and no more than
+%% max_queues_for_migration.
 check_queue_count_result(VHost, Opts, Skipped, VHostQueues) ->
     MigrationOpts = #migration_opts{
         vhost = VHost,

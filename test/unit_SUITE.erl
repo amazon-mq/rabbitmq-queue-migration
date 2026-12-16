@@ -84,6 +84,8 @@
 -export([
     start_refused_while_migration_runs_test/1,
     start_refused_while_shovel_supervisor_stopped_test/1,
+    snapshot_dry_run_is_last_validation_step_test/1,
+    node_lost_during_dry_run_refuses_start_test/1,
     start_holds_lock_until_migration_has_it_test/1,
     start_waits_out_a_status_read_test/1,
     start_refused_when_migration_fails_before_record_test/1,
@@ -784,6 +786,8 @@ groups() ->
         {start_validation, [], [
             start_refused_while_migration_runs_test,
             start_refused_while_shovel_supervisor_stopped_test,
+            snapshot_dry_run_is_last_validation_step_test,
+            node_lost_during_dry_run_refuses_start_test,
             start_holds_lock_until_migration_has_it_test,
             start_waits_out_a_status_read_test,
             start_refused_when_migration_fails_before_record_test,
@@ -5769,6 +5773,38 @@ logged_with(Arg) ->
             end
     after 0 -> []
     end.
+
+%% The snapshot dry run sends EC2 requests from every node, so it runs last:
+%% a start any other step refuses must not send it (#124).
+snapshot_dry_run_is_last_validation_step_test(_Config) ->
+    mock_validation_chain(),
+    NoQueues = {error, {no_eligible_queues, #{total => 0, unsuitable => 0}}},
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
+    ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {error, nodes_down}),
+    ?assertEqual({error, nodes_down}, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    %% Once every other step passes, the dry run decides.
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
+    Refused = {error, {snapshot_not_permitted_on_nodes, [node()]}},
+    ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, Refused),
+    ?assertEqual(Refused, rqm:validate_migration(#{vhost => <<"/">>})),
+    ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, ok),
+    ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(2, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)).
+
+%% The dry run can take up to 30 seconds and passes a node it cannot reach,
+%% so the cluster is checked again after it: a node lost meanwhile refuses the
+%% start, as when cluster_partitions ran after the dry run.
+node_lost_during_dry_run_refuses_start_test(_Config) ->
+    mock_validation_chain(),
+    ok = meck:expect(
+        rqm_checks, check_cluster_partitions, 0, meck:seq([{ok, [node()]}, {error, nodes_down}])
+    ),
+    ?assertEqual({error, nodes_down}, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    ?assertEqual(2, meck:num_calls(rqm_checks, check_cluster_partitions, 0)).
 
 %% Every check passes.
 mock_validation_chain() ->

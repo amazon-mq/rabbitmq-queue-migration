@@ -747,11 +747,6 @@ curl -u guest:guest -X POST \
         "message": "The queue migration plugin is ready on every node"
       },
       {
-        "check_type": "snapshot_permitted",
-        "status": "passed",
-        "message": "Snapshots are permitted on every node"
-      },
-      {
         "check_type": "cluster_partitions",
         "status": "passed",
         "message": "All cluster nodes are running, with no partitions"
@@ -760,6 +755,11 @@ curl -u guest:guest -X POST \
         "check_type": "queue_count",
         "status": "passed",
         "message": "There are queues to migrate, within the limit for one migration"
+      },
+      {
+        "check_type": "snapshot_permitted",
+        "status": "passed",
+        "message": "Snapshots are permitted on every node"
       }
     ]
   }
@@ -794,9 +794,9 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 - `memory_usage` - Memory usage within configured threshold
 - `snapshot_not_in_progress` - No EBS snapshots currently in progress
 - `plugin_ready_on_all_nodes` - The queue migration plugin is ready on every running node
-- `snapshot_permitted` - In `ebs` mode, EC2 permits each node's snapshot (a DryRun request), and each node's data volume is found at `ebs_volume_device`
 - `cluster_partitions` - All cluster nodes running and booted, with no partitions
 - `queue_count` - At least one queue to migrate, and no more than `max_queues_for_migration`
+- `snapshot_permitted` - In `ebs` mode, EC2 permits each node's snapshot (a DryRun request), and each node's data volume is found at `ebs_volume_device`
 
 **Response (200 OK) - all vhosts (`/api/queue-migration/check-all-vhosts`):**
 ```json

@@ -322,8 +322,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_memory_usage/0` - Verify memory usage acceptable
 - `check_snapshot_not_in_progress/0` - Verify no concurrent snapshots
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
-- `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a `CreateSnapshot` DryRun of any running node's tagged snapshot request with `UnauthorizedOperation`, or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); a refusal is reported first
 - `check_cluster_partitions/0` - Verify no network partitions
+- `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a `CreateSnapshot` DryRun of any running node's tagged snapshot request with `UnauthorizedOperation`, or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); a refusal is reported first
 
 **Queue Checks:**
 - `check_queue_synchronization/1` - Verify mirrored queues synchronized
