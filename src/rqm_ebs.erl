@@ -13,6 +13,7 @@
 
 -export([
     instance_volumes/0,
+    checked_instance_volumes/0,
     create_volume_snapshot/1,
     create_volume_snapshot/2,
     delete_volume_snapshot/1,
@@ -30,6 +31,11 @@
 %% As rabbitmq_aws:api_get_request/2 makes them.
 -define(DELETE_ATTEMPTS, 5).
 -define(DELETE_RETRY_WAIT_MS, 500).
+-define(DESCRIBE_ATTEMPTS, 5).
+-define(DESCRIBE_RETRY_WAIT_MS, 500).
+%% Each attempt can wait on several instance metadata requests; three keep
+%% the lookup inside the dry run's 30-second erpc timeout.
+-define(CREDENTIALS_ATTEMPTS, 3).
 
 -type attachment_info() :: [{device, string()} | {state, string()}].
 -type volume_info() :: [
@@ -62,16 +68,31 @@
 }.
 
 -spec instance_volumes() ->
-    {'ok', {string(), volumes_list()}} | {'error', 'undefined' | 'parse_error'}.
+    {'ok', {string(), volumes_list()}} | {'error', term()}.
 %% @doc Return the EBS volumes attached to the current instance from the EC2 API.
 %% @end
 instance_volumes() ->
+    instance_volumes(fun(Path) -> rabbitmq_aws:api_get_request("ec2", Path) end).
+
+-spec checked_instance_volumes() ->
+    {'ok', {string(), volumes_list()}} | {'error', term()}.
+%% @doc Like instance_volumes/0, but returning EC2's error as
+%% `{ec2_error, ErrorData}', and an UnauthorizedOperation without retrying it.
+%% rabbitmq_aws:api_get_request/2 retries an EC2 error response and then
+%% returns only "AWS service is unavailable", so a refusal could not be told
+%% from an outage. Returns `{error, credentials}' when no AWS credentials can
+%% be loaded.
+%% @end
+checked_instance_volumes() ->
+    instance_volumes(fun(Path) -> describe_volumes(Path, ?DESCRIBE_ATTEMPTS) end).
+
+instance_volumes(Get) ->
     case rabbitmq_aws_config:instance_id() of
         {ok, InstanceId} ->
             Path =
                 "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
                     InstanceId ++ "&Version=2016-11-15",
-            case rabbitmq_aws:api_get_request("ec2", Path) of
+            case Get(Path) of
                 {ok, Response} ->
                     case parse_volumes_response(Response) of
                         {ok, Volumes} -> {ok, {InstanceId, Volumes}};
@@ -327,6 +348,70 @@ ec2_get(SnapshotId, Path) ->
         Result ->
             Result
     end.
+
+%% DescribeVolumes, retried as rabbitmq_aws:api_get_request/2 retries it, but
+%% returning EC2's error: an UnauthorizedOperation at once, and any other
+%% failure once the attempts run out.
+-spec describe_volumes(string(), pos_integer()) -> {ok, term()} | {error, term()}.
+describe_volumes(Path, Attempts) ->
+    case rabbitmq_aws:get("ec2", Path) of
+        {error, {credentials, _}} ->
+            describe_volumes_loading_credentials(Path, ?CREDENTIALS_ATTEMPTS);
+        Result ->
+            case describe_volumes_result(Result) of
+                {ok, _} = Ok ->
+                    Ok;
+                {error, {ec2_error, ErrorData}} = Error ->
+                    case error_code(ErrorData) of
+                        {ok, "UnauthorizedOperation"} -> Error;
+                        _ -> retry_describe_volumes(Error, Path, Attempts)
+                    end;
+                {error, _} = Error ->
+                    retry_describe_volumes(Error, Path, Attempts)
+            end
+    end.
+
+retry_describe_volumes(Error, _Path, 1) ->
+    Error;
+retry_describe_volumes(Error, Path, Attempts) ->
+    ?LOG_WARNING("rqm: DescribeVolumes failed, ~b attempt(s) left: ~tp", [Attempts - 1, Error]),
+    timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
+    describe_volumes(Path, Attempts - 1).
+
+%% get/2 cannot sign a request on a node where nothing has loaded credentials
+%% yet, or once they have expired. api_get_request/2 loads them in this
+%% process (rabbitmq_aws:refresh_credentials/0 would load them inside the
+%% rabbitmq_aws server, which cannot then reach IMDS) and sends the request
+%% with its own retries, so its answer is used as it is, except that it ends
+%% an EC2 error as "AWS service is unavailable": then ask once more, with the
+%% credentials now loaded, for EC2's error. When no credentials can be
+%% loaded, try again, as the instance metadata service may not have answered.
+describe_volumes_loading_credentials(Path, Attempts) ->
+    case rabbitmq_aws:api_get_request("ec2", Path) of
+        {ok, Response} ->
+            {ok, Response};
+        {error, credentials} when Attempts > 1 ->
+            ?LOG_WARNING("rqm: no AWS credentials for DescribeVolumes, ~b attempt(s) left", [
+                Attempts - 1
+            ]),
+            timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
+            describe_volumes_loading_credentials(Path, Attempts - 1);
+        {error, credentials} = Error ->
+            Error;
+        {error, _} ->
+            describe_volumes_result(rabbitmq_aws:get("ec2", Path))
+    end.
+
+describe_volumes_result({ok, {_Headers, Response}}) ->
+    {ok, Response};
+describe_volumes_result({error, {credentials, _}}) ->
+    {error, credentials};
+describe_volumes_result({error, _Message, {_Headers, [{"Response", ErrorData}]}}) ->
+    {error, {ec2_error, ErrorData}};
+describe_volumes_result({error, Message, {_Headers, _Response}}) ->
+    {error, {unexpected_response, Message}};
+describe_volumes_result({error, Reason, undefined}) ->
+    {error, {request_failed, Reason}}.
 
 -spec categorize_delete_error(string(), term()) -> {error, term()} | retry.
 categorize_delete_error(SnapshotId, {_Headers, [{"Response", ErrorData}]}) ->

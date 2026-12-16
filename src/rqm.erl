@@ -478,6 +478,11 @@ handle_check_snapshot_permitted(
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_snapshot_not_permitted_error(RefusedNodes)]),
     Error;
 handle_check_snapshot_permitted(
+    {error, {no_aws_credentials_on_nodes, CredentialsNodes}} = Error, _Nodes, _Opts
+) ->
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_no_aws_credentials_error(CredentialsNodes)]),
+    Error;
+handle_check_snapshot_permitted(
     {error, {data_volume_not_found_on_nodes, NotFound}} = Error, _Nodes, _Opts
 ) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_data_volume_not_found_error(NotFound)]),

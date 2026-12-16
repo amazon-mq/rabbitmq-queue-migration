@@ -24,7 +24,7 @@ The validation chain is implemented as a series of recursive function calls. Eac
 12. `plugin_ready_on_all_nodes` - Check rabbitmq_queue_migration plugin reports `ready` on every running node
 13. `cluster_partitions` - Check no cluster partitions
 14. `eligible_queue_count` - Check at least one queue eligible for migration
-15. `snapshot_permitted` - In `ebs` mode, send each running node's `CreateSnapshot` request, tags included, with `DryRun` set, and fail if EC2 answers `UnauthorizedOperation` on any node, or if EC2 lists a node's volumes and none, or more than one, has the `ebs_volume_device` device, which the real snapshot would hit again. A refusal is reported before a missing volume, which is then logged. Any other outcome is logged and passes. It runs last because it sends EC2 requests from every node, which count against the account's request rates, so a start that a cheaper step refuses does not send them (#124)
+15. `snapshot_permitted` - In `ebs` mode, send each running node's `CreateSnapshot` request, tags included, with `DryRun` set, and fail if EC2 answers `UnauthorizedOperation` to it, or to the node's `DescribeVolumes`, on any node, if a node has no AWS credentials, or if EC2 lists a node's volumes and none, or more than one, has the `ebs_volume_device` device, which the real snapshot would hit again. A refusal is reported first, then missing credentials, then a missing volume; the others are logged. Any other outcome is logged and passes. It runs last because it sends EC2 requests from every node, which count against the account's request rates, so a start that a cheaper step refuses does not send them (#124)
 
 ### Queue Scope
 
