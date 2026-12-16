@@ -256,6 +256,7 @@
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
+    shovel_supervisor_not_running_test/1,
     validation_errors_are_readable_test/1,
     relaxed_checks_error_names_setting_test/1,
     memory_error_lists_nodes_test/1,
@@ -591,7 +592,8 @@ groups() ->
             compat_results_convert_latin1_queue_name_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
-            plugin_not_ready_error_is_readable_test
+            plugin_not_ready_error_is_readable_test,
+            shovel_supervisor_not_running_test
         ]},
         {validation_error_text, [parallel], [
             validation_errors_are_readable_test,
@@ -3056,6 +3058,44 @@ plugin_not_ready_error_is_readable_test(_Config) ->
         )
     ).
 
+%% The shovel plugin check refuses a start while a node's dynamic shovel
+%% supervisor is stopped, which a 3.13 mirrored_supervisor crash can leave
+%% for good (#136). A node that does not answer is not reported here.
+shovel_supervisor_not_running_test(_Config) ->
+    ok = meck:new(rabbit_plugins, [no_link]),
+    ok = meck:expect(rabbit_plugins, active, fun() -> [rabbitmq_shovel] end),
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), 'nohost@nohost'] end),
+    try
+        ?assertEqual(undefined, whereis(rabbit_shovel_dyn_worker_sup_sup)),
+        ?assertEqual(
+            {error, {shovel_supervisor_not_running, [node()]}}, rqm_checks:check_shovel_plugin()
+        ),
+        Sup = spawn(fun() ->
+            receive
+                stop -> ok
+            end
+        end),
+        true = register(rabbit_shovel_dyn_worker_sup_sup, Sup),
+        try
+            ?assertEqual(ok, rqm_checks:check_shovel_plugin())
+        after
+            Sup ! stop
+        end,
+        ?assertEqual(
+            <<
+                "The rabbitmq_shovel plugin's dynamic shovel supervisor is not running on 1 "
+                "node(s): a@host, so no shovel can start there and every queue those nodes lead "
+                "would fail to migrate. A known RabbitMQ 3.13 shovel supervisor crash leaves it "
+                "stopped. Restart RabbitMQ on each affected node ('rabbitmqctl stop_app' "
+                "followed by 'rabbitmqctl start_app') before migrating."
+            >>,
+            rqm_checks:format_validation_error({error, {shovel_supervisor_not_running, ['a@host']}})
+        )
+    after
+        meck:unload()
+    end.
+
 %% Batch allocation: the coordinator splits the batch evenly across the
 %% nodes, capped at the queues each node leads, so a batch never misses every
 %% leader and leaders stay balanced between batches.
@@ -3220,6 +3260,7 @@ batch_allocation_without_batch_size_test(_Config) ->
 validation_errors_are_readable_test(_Config) ->
     Errors = [
         shovel_plugin_not_enabled,
+        {shovel_supervisor_not_running, ['a@host']},
         khepri_enabled,
         relaxed_checks_disabled,
         {unsuitable_queues, #{problematic_queues => []}},

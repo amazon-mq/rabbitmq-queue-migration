@@ -645,7 +645,7 @@ curl -u guest:guest -X POST \
       {
         "check_type": "shovel_plugin",
         "status": "passed",
-        "message": "rabbitmq_shovel plugin is enabled"
+        "message": "rabbitmq_shovel plugin is enabled, and its shovel supervisor is running on every node"
       },
       {
         "check_type": "khepri_disabled",
@@ -737,7 +737,7 @@ curl -u guest:guest -X POST \
 
 These are the checks a start runs, in the same order. A check of `all` vhosts runs the checks that do not depend on the vhost once and reports the same result for each vhost.
 
-- `shovel_plugin` - rabbitmq_shovel plugin enabled
+- `shovel_plugin` - rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 - `khepri_disabled` - Khepri database disabled
 - `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`
 - `relaxed_checks_setting` - Relaxed argument checks enabled

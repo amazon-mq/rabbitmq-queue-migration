@@ -68,15 +68,34 @@
 %% API
 %%----------------------------------------------------------------------------
 
-%% @doc Check if rabbitmq_shovel plugin is enabled.
-%% This plugin is required for queue migration to work properly.
--spec check_shovel_plugin() -> ok | {error, shovel_plugin_not_enabled}.
+%% @doc Check if rabbitmq_shovel plugin is enabled, and that its dynamic
+%% shovel supervisor is running on every running node.
+%% This plugin is required for queue migration to work properly. On RabbitMQ
+%% 3.13, a mirrored_supervisor crash (rabbitmq/rabbitmq-server#15229) can shut
+%% the dynamic shovel supervisor down on a node for good; every shovel that
+%% node then starts fails, so every queue it leads would fail to migrate
+%% (#136).
+-spec check_shovel_plugin() ->
+    ok | {error, shovel_plugin_not_enabled | {shovel_supervisor_not_running, [node()]}}.
 check_shovel_plugin() ->
     ActivePlugins = rabbit_plugins:active(),
     case lists:member(rabbitmq_shovel, ActivePlugins) of
-        true -> ok;
-        false -> {error, shovel_plugin_not_enabled}
+        true ->
+            case shovel_supervisor_down_nodes(rabbit_nodes:list_running()) of
+                [] -> ok;
+                Down -> {error, {shovel_supervisor_not_running, Down}}
+            end;
+        false ->
+            {error, shovel_plugin_not_enabled}
     end.
+
+%% The nodes that answer that their dynamic shovel supervisor is not running.
+%% A node that does not answer is left to the plugin readiness check, which
+%% reports it.
+-spec shovel_supervisor_down_nodes([node()]) -> [node()].
+shovel_supervisor_down_nodes(Nodes) ->
+    Results = erpc:multicall(Nodes, erlang, whereis, [rabbit_shovel_dyn_worker_sup_sup], 5000),
+    [N || {N, {ok, undefined}} <- lists:zip(Nodes, Results)].
 
 %% @doc Check if khepri_db is disabled.
 %% Khepri must be disabled for queue migration to work properly.
@@ -1064,7 +1083,9 @@ check_system_migration_readiness(VHost, Opts) ->
 cluster_check_results() ->
     #{
         shovel_plugin => validation_result(
-            shovel_plugin, check_shovel_plugin(), <<"rabbitmq_shovel plugin is enabled">>
+            shovel_plugin,
+            check_shovel_plugin(),
+            <<"rabbitmq_shovel plugin is enabled, and its shovel supervisor is running on every node">>
         ),
         khepri_disabled => validation_result(
             khepri_disabled, check_khepri_disabled(), <<"Khepri is disabled">>
@@ -1153,6 +1174,15 @@ format_validation_error({error, shovel_plugin_not_enabled}) ->
         "rabbitmq_shovel plugin must be enabled for migration. "
         "Enable the plugin with: rabbitmq-plugins enable rabbitmq_shovel"
     >>;
+format_validation_error({error, {shovel_supervisor_not_running, Nodes}}) ->
+    rqm_util:unicode_format(
+        "The rabbitmq_shovel plugin's dynamic shovel supervisor is not running on ~b node(s): "
+        "~ts, so no shovel can start there and every queue those nodes lead would fail to "
+        "migrate. A known RabbitMQ 3.13 shovel supervisor crash leaves it stopped. Restart "
+        "RabbitMQ on each affected node ('rabbitmqctl stop_app' followed by "
+        "'rabbitmqctl start_app') before migrating.",
+        [length(Nodes), lists:join(", ", [atom_to_list(N) || N <- Nodes])]
+    );
 format_validation_error({error, khepri_enabled}) ->
     <<
         "khepri_db must be disabled for migration. "

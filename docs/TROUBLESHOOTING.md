@@ -43,6 +43,16 @@ Verify plugins are enabled:
 rabbitmq-plugins list | grep shovel
 ```
 
+**Error:** `shovel_supervisor_not_running`
+
+The rabbitmq_shovel plugin is enabled, but its dynamic shovel supervisor has stopped on the nodes listed. On RabbitMQ 3.13, a shovel supervisor crash (see [Known Issues on Open-Source RabbitMQ 3.13.7](OSS_313_KNOWN_ISSUES.md)) can stop it on a node for good, and no shovel can start there afterwards, so every queue that node leads would fail to migrate.
+
+**Solution:** restart RabbitMQ on each node listed:
+```bash
+rabbitmqctl stop_app
+rabbitmqctl start_app
+```
+
 ---
 
 #### 2. Insufficient Disk Space
