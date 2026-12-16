@@ -39,7 +39,7 @@ check_vhost(VHost, FilterMode) ->
 
 %% The same queues and the same rules as a migration start: the migration
 %% set, limited to queue_names when given, and the reasons the suitability
-%% check gives for each queue.
+%% and synchronization checks give for each queue.
 check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
     Queues = rqm_checks:migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
     check_vhost_internal(VHost, Queues, FilterMode, Opts).
@@ -49,9 +49,12 @@ check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
 %% Helper function to check all queues in a vhost and return summary statistics
 check_vhost_internal(VHost, Queues, FilterMode, Opts) ->
     SuitabilityResult = rqm_checks:check_queue_suitability(VHost, Opts),
+    Reasons = reasons_by_queue(
+        suitability_records(SuitabilityResult) ++ rqm_checks:unsynchronized_queues(Queues)
+    ),
 
     AllResults = [
-        {amqqueue:get_name(Q), check_queue_internal(Q, SuitabilityResult)}
+        {amqqueue:get_name(Q), check_queue_internal(Q, Reasons)}
      || Q <- Queues
     ],
 
@@ -97,25 +100,31 @@ count_compatible_queues(Results) ->
         Results
     ).
 
-%% A queue's issues are the suitability check's records for it, one per reason
-check_queue_internal(Queue, SuitabilityResult) ->
-    case queue_issues(amqqueue:get_name(Queue), SuitabilityResult) of
+%% A queue's issues are the suitability and synchronization checks' records
+%% for it, one per reason
+check_queue_internal(Queue, Reasons) ->
+    case maps:get(amqqueue:get_name(Queue), Reasons, []) of
         [] -> {compatible, []};
-        Issues -> {unsuitable, Issues}
+        QueueReasons -> {unsuitable, [{R, issue_message(R)} || R <- lists:usort(QueueReasons)]}
     end.
 
-queue_issues(_Resource, ok) ->
-    [];
-queue_issues(Resource, {error, {unsuitable_queues, Details}}) ->
-    Reasons = [
-        Reason
-     || #unsuitable_queue{resource = R, reason = Reason} <- maps:get(
-            problematic_queues, Details, []
-        ),
-        R =:= Resource
-    ],
-    [{Reason, issue_message(Reason)} || Reason <- lists:usort(Reasons)].
+%% Each queue's reasons, looked up once per queue rather than by scanning
+%% every record for each queue.
+reasons_by_queue(Records) ->
+    maps:groups_from_list(
+        fun(#unsuitable_queue{resource = R}) -> R end,
+        fun(#unsuitable_queue{reason = Reason}) -> Reason end,
+        Records
+    ).
 
+suitability_records(ok) ->
+    [];
+suitability_records({error, {unsuitable_queues, Details}}) ->
+    maps:get(problematic_queues, Details, []).
+
+issue_message(unsynchronized) ->
+    "Not all of the queue's mirrors are synchronized. Wait for them to synchronize, "
+    "or start with skip_unsuitable_queues to skip the queue";
 issue_message(unsuitable_overflow) ->
     "x-overflow=reject-publish-dlx is not supported in quorum queues. Quorum queues support drop-head and reject-publish, but reject-publish does not provide dead lettering like reject-publish-dlx does in classic queues.";
 issue_message(queue_expires) ->

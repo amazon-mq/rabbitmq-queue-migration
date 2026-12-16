@@ -404,6 +404,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
 - `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
 - `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
+- `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging; `/check` lists them per queue
 - `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`
 - `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
@@ -417,7 +418,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### `rqm_compat_checker.erl`
 - `check_all_vhosts/0` - Check compatibility across all vhosts
-- `check_vhost/1,2,3` - Per-queue results for the queues a migration of the vhost would move (`queue_names` honoured), with the suitability check's reasons
+- `check_vhost/1,2,3` - Per-queue results for the queues a migration of the vhost would move (`queue_names` honoured), with the suitability and synchronization checks' reasons
 - `check_migration_readiness/1,2,3` - Complete migration readiness assessment; `/3` takes `rqm_checks:cluster_check_results/0`, so checking every vhost runs the cluster-wide checks once
 
 ## Configuration Parameters

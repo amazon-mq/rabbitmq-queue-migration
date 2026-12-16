@@ -686,7 +686,7 @@ curl -u guest:guest -X POST \
 - `overall_ready` - Boolean indicating if migration can proceed
 - `queue_checks` - Queue-level validation results
   - `summary` - Aggregate queue statistics
-  - `results` - Array of individual queue issues (empty when all compatible)
+  - `results` - Array of individual queue issues (empty when all compatible). Each queue's `issues` are the reasons a start would refuse or skip it: each issue's `type` is `unsynchronized`, `unsuitable_overflow`, `queue_expires` or `message_ttl`, and its `reason` explains it
 - `system_checks` - System-level validation results
   - `all_passed` - Boolean indicating all system checks passed
   - `checks` - Array of individual check results

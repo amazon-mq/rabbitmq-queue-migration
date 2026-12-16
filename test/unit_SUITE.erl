@@ -190,6 +190,8 @@
     compat_results_honour_queue_names_test/1,
     compat_issues_come_from_suitability_test/1,
     compat_issues_honour_allow_message_ttl_test/1,
+    compat_issues_include_unsynchronized_test/1,
+    compat_results_convert_latin1_queue_name_test/1,
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
@@ -450,6 +452,8 @@ groups() ->
             compat_results_honour_queue_names_test,
             compat_issues_come_from_suitability_test,
             compat_issues_honour_allow_message_ttl_test,
+            compat_issues_include_unsynchronized_test,
+            compat_results_convert_latin1_queue_name_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
             plugin_not_ready_error_is_readable_test
@@ -2421,7 +2425,7 @@ flush_ineligible() ->
     end.
 
 %% /check per-queue results: the queues a migration would move, with the
-%% reasons the suitability check gives.
+%% reasons the suitability and synchronization checks give.
 
 compat_results_use_migration_set_test(_Config) ->
     mock_classic_queues([
@@ -2467,6 +2471,39 @@ compat_issues_honour_allow_message_ttl_test(_Config) ->
     {<<"/">>, Results, _} =
         rqm_compat_checker:check_vhost(<<"/">>, all, #{allow_message_ttl => true}),
     ?assertEqual([{<<"m.ttl">>, compatible}], compat_statuses(Results)).
+
+%% A queue a start would skip as unsynchronized is listed with that reason,
+%% and counted as unsuitable (#182).
+compat_issues_include_unsynchronized_test(_Config) ->
+    mock_classic_queues([
+        scope_queue(<<"m.ok">>, #{}),
+        scope_queue(<<"m.unsync">>, #{unsynchronized => true}),
+        scope_queue(<<"m.both">>, #{
+            unsynchronized => true, args => [{<<"x-expires">>, long, 3600000}]
+        })
+    ]),
+    {<<"/">>, Results, Summary} = rqm_compat_checker:check_vhost(<<"/">>, all, #{}),
+    ?assertEqual(
+        [{<<"m.both">>, [queue_expires, unsynchronized]}, {<<"m.unsync">>, [unsynchronized]}],
+        compat_issue_types(Results)
+    ),
+    ?assertMatch(
+        #{total_queues := 3, compatible_queues := 1, unsuitable_queues := 2},
+        Summary
+    ).
+
+%% A listed queue whose name is not valid UTF-8 is shown as Latin-1, as in
+%% migration status, rather than failing the response.
+compat_results_convert_latin1_queue_name_test(_Config) ->
+    mock_classic_queues([scope_queue(<<"caf", 16#E9>>, #{unsynchronized => true})]),
+    {<<"/">>, Results, Summary} = rqm_compat_checker:check_vhost(<<"/">>, all, #{}),
+    #{<<"results">> := [#{<<"name">> := Name}]} =
+        rabbit_json:decode(
+            rabbit_json:encode(
+                rqm_mgmt:format_queue_checks(#{summary => Summary, results => Results})
+            )
+        ),
+    ?assertEqual(<<"caf\x{E9}"/utf8>>, Name).
 
 compat_statuses(Results) ->
     lists:sort([{R#resource.name, Status} || {R, {Status, _}} <- Results]).

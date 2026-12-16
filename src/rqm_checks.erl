@@ -12,6 +12,7 @@
     check_leader_balance/2,
     check_leader_balance/3,
     check_queue_synchronization/2,
+    unsynchronized_queues/1,
     check_queue_suitability/2,
     check_eligible_queue_count/1,
     check_disk_space/3,
@@ -113,43 +114,44 @@ check_leader_balance(VHost, QueueNames, MaxImbalanceRatio) ->
 
 %% @doc Check if all mirrored classic queues are fully synchronized
 %% Returns ok if all queues have all mirrors synchronized,
-%% {error, {unsynchronized_queues, QueueNames}} if any queues are not fully synchronized.
+%% {error, {unsynchronized_queues, Records}}, with an unsuitable_queue record for
+%% each queue that is not fully synchronized.
 -spec check_queue_synchronization(rabbit_types:vhost(), undefined | [binary()]) ->
     ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}}.
 check_queue_synchronization(VHost, QueueNames) ->
     MigratableQueues = migration_queues(VHost, QueueNames),
-    UnsynchronizedQueues = lists:filter(
-        fun(Queue) ->
-            not rqm_util:has_all_mirrors_synchronized(Queue)
-        end,
-        MigratableQueues
-    ),
-    case UnsynchronizedQueues of
+    case unsynchronized_queues(MigratableQueues) of
         [] ->
             ?LOG_DEBUG(
                 "rqm: synchronization check: all ~tp migrate-able queues are fully synchronized",
                 [length(MigratableQueues)]
             ),
             ok;
-        _ ->
-            UnsuitableRecords = [
-                #unsuitable_queue{
-                    resource = amqqueue:get_name(Q),
-                    reason = unsynchronized,
-                    details = #{}
-                }
-             || Q <- UnsynchronizedQueues
-            ],
+        UnsuitableRecords ->
             QueueNameBinaries = [
                 rabbit_misc:rs(R#unsuitable_queue.resource)
              || R <- UnsuitableRecords
             ],
             ?LOG_ERROR(
                 "rqm: synchronization check: ~tp queues are not fully synchronized: ~tp",
-                [length(UnsynchronizedQueues), QueueNameBinaries]
+                [length(UnsuitableRecords), QueueNameBinaries]
             ),
             {error, {unsynchronized_queues, UnsuitableRecords}}
     end.
+
+%% @doc The queues, of those given, that the synchronization check fails, as
+%% the records a start with skip_unsuitable_queues skips them with. Logs
+%% nothing, so /check can list them per queue.
+-spec unsynchronized_queues([amqqueue:amqqueue()]) -> [#unsuitable_queue{}].
+unsynchronized_queues(Queues) ->
+    [
+        #unsuitable_queue{
+            resource = amqqueue:get_name(Q),
+            reason = unsynchronized,
+            details = #{}
+        }
+     || Q <- Queues, not rqm_util:has_all_mirrors_synchronized(Q)
+    ].
 
 %% @doc Check if mirrored classic queues have more messages than is allowed.
 %% Returns ok if no queue has too many messages.
