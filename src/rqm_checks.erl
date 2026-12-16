@@ -39,6 +39,7 @@
 %% Exported for testing
 -ifdef(TEST).
 -export([
+    queue_info/2,
     check_balance/3,
     determine_insufficient_space_reason/4,
     check_queue_count_result/3,
@@ -51,6 +52,15 @@
 
 -include_lib("kernel/include/logger.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
+-include_lib("rabbit/include/amqqueue.hrl").
+
+%% How long a check waits for one node or queue to answer. A healthy node or
+%% queue answers these calls in milliseconds; this only bounds a hung one.
+-ifdef(TEST).
+-define(CHECK_CALL_TIMEOUT_MS, 500).
+-else.
+-define(CHECK_CALL_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-endif.
 
 %%----------------------------------------------------------------------------
 %% API
@@ -325,8 +335,14 @@ within_ratio(NonZeroCounts, MaxImbalanceRatio) ->
     {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
 check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
-    FreeResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free, []),
-    LimitResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free_limit, []),
+    %% A start holds the migration lock while it is checked, so every call
+    %% here has a finite timeout (#213).
+    FreeResults = erpc:multicall(
+        RunningNodes, rabbit_disk_monitor, get_disk_free, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
+    LimitResults = erpc:multicall(
+        RunningNodes, rabbit_disk_monitor, get_disk_free_limit, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
 
     % Pair each node with its free/limit results
     NodeResults = lists:zip3(RunningNodes, FreeResults, LimitResults),
@@ -440,7 +456,7 @@ estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
 get_queue_disk_usage(Queue) ->
     QueueName = amqqueue:get_name(Queue),
     % Get queue information including message count and message bytes usage
-    QueueInfo = rabbit_amqqueue:info(Queue, [messages, message_bytes]),
+    QueueInfo = queue_info(Queue, [messages, message_bytes]),
     Messages = proplists:get_value(messages, QueueInfo, 0),
     MessageBytes = proplists:get_value(message_bytes, QueueInfo, 0),
     ?LOG_DEBUG(
@@ -448,6 +464,27 @@ get_queue_disk_usage(Queue) ->
         [QueueName, MessageBytes, Messages]
     ),
     MessageBytes.
+
+%% As rabbit_amqqueue:info/2, which waits for a classic queue's answer with
+%% no timeout, but with a finite one (#213). A queue that does not answer in
+%% time reports nothing, as one that cannot be reached does.
+-spec queue_info(amqqueue:amqqueue(), [atom()]) -> [{atom(), term()}].
+queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
+    QPid = amqqueue:get_pid(Queue),
+    try delegate:invoke(QPid, {gen_server2, call, [{info, Items}, ?CHECK_CALL_TIMEOUT_MS]}) of
+        {ok, Result} -> Result;
+        {error, _} -> [];
+        Result when is_list(Result) -> Result
+    catch
+        exit:{timeout, _} ->
+            ?LOG_WARNING(
+                "rqm: disk: queue ~ts did not report its size within ~b ms",
+                [rabbit_misc:rs(amqqueue:get_name(Queue)), ?CHECK_CALL_TIMEOUT_MS]
+            ),
+            []
+    end;
+queue_info(Queue, Items) ->
+    rabbit_amqqueue:info(Queue, Items).
 
 %% @doc Check if current disk space is sufficient for migration
 -spec check_disk_space_sufficiency(
@@ -647,8 +684,12 @@ check_memory_usage() ->
     MaxPercent = rqm_config:max_memory_usage_percent(),
     RunningNodes = rabbit_nodes:list_running(),
 
-    RssResults = erpc:multicall(RunningNodes, vm_memory_monitor, get_rss_memory, []),
-    TotalResults = erpc:multicall(RunningNodes, vm_memory_monitor, get_total_memory, []),
+    RssResults = erpc:multicall(
+        RunningNodes, vm_memory_monitor, get_rss_memory, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
+    TotalResults = erpc:multicall(
+        RunningNodes, vm_memory_monitor, get_total_memory, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
 
     Results = lists:zipwith3(
         fun(Node, RssResult, TotalResult) ->
