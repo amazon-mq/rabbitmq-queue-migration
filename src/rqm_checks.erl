@@ -32,7 +32,8 @@
     select_migration_queues/3,
     exclude_skipped/2,
     batch_limit/2,
-    unsuitable_queue_count/1
+    unsuitable_queue_count/1,
+    leaders_balanced/1
 ]).
 
 %% Exported for testing
@@ -271,7 +272,7 @@ check_balance(Distribution, MaxImbalanceRatio, TotalQueues) ->
                     0 -> infinity;
                     _ -> MaxCount / MinCount
                 end,
-            Balanced = ImbalanceRatio =< MaxImbalanceRatio,
+            Balanced = within_ratio(NonZeroCounts, MaxImbalanceRatio),
             Details = #{
                 total_queues => TotalQueues,
                 node_count => maps:size(Distribution),
@@ -299,6 +300,18 @@ check_balance(Distribution, MaxImbalanceRatio, TotalQueues) ->
                     {error, {imbalanced, Details}}
             end
     end.
+
+%% @doc Whether a distribution of queue leaders, as check_leader_balance/2
+%% counts them, would pass that check. Logs nothing.
+-spec leaders_balanced(#{node() => non_neg_integer()}) -> boolean().
+leaders_balanced(Distribution) ->
+    NonZeroCounts = [Count || Count <- maps:values(Distribution), Count > 0],
+    lists:sum(NonZeroCounts) < rqm_config:min_queues_for_balance_check() orelse
+        length(NonZeroCounts) < 2 orelse
+        within_ratio(NonZeroCounts, rqm_config:max_imbalance_ratio()).
+
+within_ratio(NonZeroCounts, MaxImbalanceRatio) ->
+    lists:max(NonZeroCounts) / lists:min(NonZeroCounts) =< MaxImbalanceRatio.
 
 %%----------------------------------------------------------------------------
 %% Disk Space Validation

@@ -2220,8 +2220,13 @@ snapshot_error_hint(_) ->
 %% across the nodes, as before, but no node gets more than the number of the
 %% run's queues it leads, and the spare goes to nodes that lead more. Splitting
 %% without that cap could give every share to nodes that lead none of the
-%% queues. Each node then picks its share in batch_order among the queues it
-%% leads.
+%% queues. If the split would leave the leaders too uneven for the next start
+%% to pass the leader balance check, queues are moved from the shares of the
+%% nodes that would lead the fewest to the nodes that would lead the most,
+%% one at a time, until it passes or no move helps, and the even split is kept
+%% if the moves do not get it to pass (#188). The check counts
+%% the queues a run skips too, since they stay classic queues. Each node then
+%% picks its share in batch_order among the queues it leads.
 compute_node_allocations(
     Nodes,
     #migration_opts{
@@ -2235,16 +2240,20 @@ compute_node_allocations(
         all ->
             [{Node, all} || Node <- Nodes];
         Limit ->
-            Queues = rqm_checks:exclude_skipped(
-                rqm_checks:migration_queues(VHost, QueueNames), UnsuitableQueues
-            ),
-            Led = lists:foldl(
-                fun(Q, Acc) -> maps:update_with(amqqueue:qnode(Q), fun(C) -> C + 1 end, 1, Acc) end,
-                #{},
-                Queues
-            ),
-            spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0))
+            AllQueues = rqm_checks:migration_queues(VHost, QueueNames),
+            Led = count_by_leader(rqm_checks:exclude_skipped(AllQueues, UnsuitableQueues)),
+            Held = maps:merge(maps:from_keys(Nodes, 0), count_by_leader(AllQueues)),
+            Shares0 = spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0)),
+            Shares = keep_leaders_balanced(Nodes, Led, Held, Shares0, Shares0),
+            [{N, maps:get(N, Shares)} || N <- Nodes]
     end.
+
+count_by_leader(Queues) ->
+    lists:foldl(
+        fun(Q, Acc) -> maps:update_with(amqqueue:qnode(Q), fun(C) -> C + 1 end, 1, Acc) end,
+        #{},
+        Queues
+    ).
 
 %% Hand out the batch one queue per node per round, in node order, skipping
 %% nodes that have no more queues to give.
@@ -2257,8 +2266,80 @@ spread_batch(Nodes, Led, Left, Shares) ->
             ),
             spread_batch(Nodes, Led, Left - length(Given), Shares1);
         _ ->
-            [{N, maps:get(N, Shares)} || N <- Nodes]
+            Shares
     end.
+
+%% Held counts each node's queues as the leader balance check does, Led those
+%% it can give to this run. Each move takes a queue from the share of the node
+%% that would be left leading the fewest and gives it to the node that would
+%% be left leading the most and can still give one, so the batch size is kept.
+%% Moves between nodes that would still lead queues are tried first: the
+%% check does not count a node left leading none, and taking from it makes the
+%% check count it again, with one queue. If the moves do not get the split to
+%% pass, the even split Shares0 is kept.
+keep_leaders_balanced(Nodes, Led, Held, Shares, Shares0) ->
+    Remaining = fun(N) -> maps:get(N, Held) - maps:get(N, Shares) end,
+    case rqm_checks:leaders_balanced(maps:from_list([{N, Remaining(N)} || N <- Nodes])) of
+        true ->
+            Shares;
+        false ->
+            Givers = [N || N <- Nodes, maps:get(N, Shares) > 0],
+            Takers = [N || N <- Nodes, maps:get(N, Led, 0) > maps:get(N, Shares)],
+            Move =
+                case leader_move(Remaining, [N || N <- Givers, Remaining(N) > 0], Takers) of
+                    false -> leader_move(Remaining, Givers, Takers);
+                    KeepsQueues -> KeepsQueues
+                end,
+            case Move of
+                {From, To} ->
+                    Shares1 = Shares#{
+                        From := maps:get(From, Shares) - 1,
+                        To := maps:get(To, Shares) + 1
+                    },
+                    keep_leaders_balanced(Nodes, Led, Held, Shares1, Shares0);
+                false ->
+                    Shares0
+            end
+    end.
+
+%% The move from the giver left leading the fewest to the taker left leading
+%% the most, if it narrows the gap between them.
+leader_move(_Remaining, [], _Takers) ->
+    false;
+leader_move(_Remaining, _Givers, []) ->
+    false;
+leader_move(Remaining, Givers, Takers) ->
+    From = min_by(Remaining, Givers),
+    To = max_by(Remaining, Takers),
+    case Remaining(To) - Remaining(From) > 1 of
+        true -> {From, To};
+        false -> false
+    end.
+
+%% The first of Nodes with the smallest, or largest, value of F.
+min_by(F, [First | Rest]) ->
+    lists:foldl(
+        fun(N, Best) ->
+            case F(N) < F(Best) of
+                true -> N;
+                false -> Best
+            end
+        end,
+        First,
+        Rest
+    ).
+
+max_by(F, [First | Rest]) ->
+    lists:foldl(
+        fun(N, Best) ->
+            case F(N) > F(Best) of
+                true -> N;
+                false -> Best
+            end
+        end,
+        First,
+        Rest
+    ).
 
 %% Helper function to sort queues by size and limit to batch count
 sort_and_limit_queues(Queues, all, _BatchOrder) ->
