@@ -502,7 +502,8 @@ handle_migration_exception(
                 [format_migration_id(MigrationId)]
             ),
             ErrorReason = format_migration_error(Class, Ex),
-            rqm_db:update_migration_error(MigrationId, ErrorReason);
+            {ok, _} = rqm_db:update_migration_error(MigrationId, ErrorReason),
+            ok;
         _ ->
             update_migration_failed_safe(Class, Ex, MigrationId)
     end;
