@@ -112,7 +112,7 @@ public class AuthorizationTest {
       String defaultStartPath = "/queue-migration/start";
       String interruptPath = "/queue-migration/interrupt/" + migrationId;
       String badStatus = "{\"status\":\"foo_bar\"}";
-      // A status update that got through authorization would be stored, so Phase 5 can see it.
+      // Phase 6 shows an authorized status update reaches the handler.
       String rollbackCompleted = "{\"status\":\"rollback_completed\"}";
 
       // A monitoring user is refused only on the admin routes, with the admin reason. A
@@ -162,7 +162,7 @@ public class AuthorizationTest {
       logger.info("=== Phase 5: Refused interrupt and status update change nothing ===");
       check("completed".equals(storedStatus(migrationId)), "refused requests changed the status");
 
-      logger.info("=== Phase 6: Status updates accept only rollback_completed ===");
+      logger.info("=== Phase 6: Status updates accept only rollback_completed, when pending ===");
       expectAllowed(adminUser, "POST", statusPath, badStatus, 400);
       expectAllowed(
           adminUser,
@@ -173,10 +173,17 @@ public class AuthorizationTest {
               + "\"}",
           400);
       check("completed".equals(storedStatus(migrationId)), "a refused status value was stored");
-      expectAllowed(adminUser, "POST", statusPath, rollbackCompleted, 200);
+      // Only a rollback_pending migration can be marked rolled back; this one completed.
+      expectConflict(statusPath, rollbackCompleted, "completed");
       check(
-          "rollback_completed".equals(storedStatus(migrationId)),
-          "rollback_completed was accepted but not stored");
+          "completed".equals(storedStatus(migrationId)),
+          "rollback_completed was stored for a completed migration");
+
+      logger.info("=== Phase 7: A completed migration cannot be interrupted ===");
+      expectConflict(interruptPath, null, "completed");
+      check(
+          "completed".equals(storedStatus(migrationId)),
+          "an interrupt changed a completed migration");
 
       if (!failures.isEmpty()) {
         throw new RuntimeException(failures.size() + " authorization check(s) failed");
@@ -220,6 +227,17 @@ public class AuthorizationTest {
     check(
         r.status == expectedStatus,
         user + " " + method + " " + path + ": expected " + expectedStatus + ", got " + r);
+  }
+
+  /** As administrator, the request must get a 409 naming the migration's current status. */
+  private static void expectConflict(String path, String body, String currentStatus)
+      throws Exception {
+    Response r = send(adminUser, adminPassword, "POST", path, body);
+    boolean ok =
+        r.status == 409
+            && "conflict".equals(mapper.readTree(r.body).path("error").asText())
+            && currentStatus.equals(mapper.readTree(r.body).path("status").asText());
+    check(ok, "POST " + path + ": expected 409 with status " + currentStatus + ", got " + r);
   }
 
   /** The request must be refused by authorization: a 401 with the expected reason. */

@@ -254,6 +254,9 @@
     failed_queue_error_keeps_unicode_test/1,
     unsynchronized_queues_message_keeps_unicode_test/1,
     rollback_pending_is_sticky_test/1,
+    interrupt_transition_test/1,
+    rollback_completed_transition_test/1,
+    transition_of_missing_migration_test/1,
     rollback_completed_after_pending_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
@@ -544,6 +547,9 @@ groups() ->
         {migration_records, [], [
             rollback_pending_is_sticky_test,
             rollback_completed_after_pending_test,
+            interrupt_transition_test,
+            rollback_completed_transition_test,
+            transition_of_missing_migration_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
@@ -3899,6 +3905,65 @@ rollback_pending_is_sticky_test(_Config) ->
     {ok, _} = rqm_db:update_migration_error(Id, <<"updated">>),
     {ok, #queue_migration{status = rollback_pending, error = <<"updated">>}} =
         rqm_db:get_migration(Id).
+
+%% The interrupt endpoint's transition: only an in_progress migration is
+%% interrupted, a repeat changes nothing, and any other status is a conflict
+%% that leaves the migration as it was.
+interrupt_transition_test(_Config) ->
+    Id = new_migration(interrupt),
+    ?assertMatch(
+        {ok, changed, #queue_migration{status = interrupted}},
+        rqm_db:transition_migration_status(Id, [in_progress], interrupted)
+    ),
+    ?assertMatch(
+        {ok, unchanged, #queue_migration{status = interrupted}},
+        rqm_db:transition_migration_status(Id, [in_progress], interrupted)
+    ),
+    Done = new_migration(interrupt_done),
+    {ok, _} = rqm_db:update_migration_completed(Done, completed),
+    ?assertEqual(
+        {error, {conflict, completed}},
+        rqm_db:transition_migration_status(Done, [in_progress], interrupted)
+    ),
+    ?assertEqual(completed, migration_status(Done)),
+    Pending = new_migration(interrupt_pending),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
+    ?assertEqual(
+        {error, {conflict, rollback_pending}},
+        rqm_db:transition_migration_status(Pending, [in_progress], interrupted)
+    ),
+    ?assertEqual(rollback_pending, migration_status(Pending)).
+
+%% The status endpoint's transition: only a rollback_pending migration is
+%% marked rollback_completed, and a repeat keeps the first completion time.
+rollback_completed_transition_test(_Config) ->
+    Running = new_migration(mark_running),
+    ?assertEqual(
+        {error, {conflict, in_progress}},
+        rqm_db:transition_migration_status(Running, [rollback_pending], rollback_completed)
+    ),
+    ?assertEqual(in_progress, migration_status(Running)),
+    Id = new_migration(mark_pending),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    {ok, changed, #queue_migration{status = rollback_completed, rollback_completed_at = At}} =
+        rqm_db:transition_migration_status(Id, [rollback_pending], rollback_completed),
+    ?assertNotEqual(undefined, At),
+    ?assertMatch(
+        {ok, unchanged, #queue_migration{rollback_completed_at = At}},
+        rqm_db:transition_migration_status(Id, [rollback_pending], rollback_completed)
+    ),
+    {ok, #queue_migration{rollback_completed_at = At}} = rqm_db:get_migration(Id).
+
+transition_of_missing_migration_test(_Config) ->
+    ?assertEqual(
+        {error, not_found},
+        rqm_db:transition_migration_status({missing, 1}, [in_progress], interrupted)
+    ),
+    %% Only a status that ends the rollback may replace rollback_pending.
+    ?assertError(
+        {badmatch, false},
+        rqm_db:transition_migration_status({missing, 1}, [rollback_pending], interrupted)
+    ).
 
 rollback_completed_after_pending_test(_Config) ->
     Id = new_migration(rollback_completed),

@@ -247,6 +247,26 @@ public class QueueMigrationClient {
     return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
   }
 
+  /**
+   * Posts to a migration's endpoint ("interrupt" or "status") and returns the response whatever its
+   * status. The body may be null.
+   */
+  public HttpResponse<String> postMigrationRaw(String endpoint, String migrationId, String body)
+      throws IOException, InterruptedException {
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/queue-migration/" + endpoint + "/" + migrationId))
+            .header("Authorization", authHeader)
+            .header("Content-Type", "application/json")
+            .POST(
+                body == null
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(body))
+            .timeout(Duration.ofSeconds(30))
+            .build();
+    return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+  }
+
   /** Interrupt an in-progress migration */
   public void interruptMigration(String migrationId) throws IOException, InterruptedException {
     logger.info("Interrupting migration: {}", migrationId);
