@@ -41,6 +41,7 @@
     start_waits_out_a_status_read_test/1,
     migration_without_lock_recorded_not_started_test/1,
     migration_lets_start_go_holding_lock_test/1,
+    migration_with_taken_id_refused_test/1,
     migration_waits_out_a_status_read_test/1,
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
@@ -520,6 +521,7 @@ groups() ->
             start_waits_out_a_status_read_test,
             migration_without_lock_recorded_not_started_test,
             migration_lets_start_go_holding_lock_test,
+            migration_with_taken_id_refused_test,
             migration_waits_out_a_status_read_test,
             unmatched_names_warned_only_for_a_start_that_passes_test
         ]},
@@ -3530,19 +3532,20 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
                 from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
         {ok, Opts}
     end),
-    ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
-    %% The migration's first write; hold the migration there.
-    ok = meck:expect(rqm_db, create_migration, fun(Id, _, _, _, _, _) ->
-        Self ! {created, Id, self()},
+    ok = mock_created_migration(),
+    %% The migration's first step after its record; hold the migration there.
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, start_link, fun() ->
+        Self ! {preparing, self()},
         receive
             stop -> error(stop_test_migration)
         end
     end),
     {ok, MigrationId} = rqm:validate_and_start(#{vhost => <<"/">>}),
+    ?assert(meck:called(rqm_db, create_migration, [MigrationId, '_', '_', '_', '_', '_'])),
     Migration =
         receive
-            {created, MigrationId, M} -> M
+            {preparing, M} -> M
         after 10000 -> ct:fail(migration_not_started)
         end,
     try
@@ -3565,13 +3568,12 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
 start_waits_out_a_status_read_test(_Config) ->
     mock_validation_chain(),
     Self = self(),
-    ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
-    %% The migration's first write; stop the migration there.
+    ok = mock_created_migration(),
     ok = meck:expect(rqm_db, create_migration, fun(Id, _, _, _, _, _) ->
         Self ! {created, Id},
-        error(stop_test_migration)
+        {ok, created}
     end),
+    ok = mock_stopped_preparation(),
     Holder = hold_migration_lock(),
     try
         %% Release the lock once the start is backing off after a refused attempt.
@@ -3602,12 +3604,12 @@ migration_without_lock_recorded_not_started_test(_Config) ->
     try
         ?assertEqual(
             {error, in_progress},
-            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun() ->
-                Self ! let_go
+            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+                Self ! {let_go, Started}
             end)
         ),
         receive
-            let_go -> ok
+            {let_go, Started} -> ?assertEqual(ok, Started)
         after 0 -> ct:fail(start_not_let_go)
         end,
         ?assert(
@@ -3619,39 +3621,82 @@ migration_without_lock_recorded_not_started_test(_Config) ->
         exit(Holder, kill)
     end.
 
-%% The migration lets its start go only once it holds the lock, so that the
-%% lock is held throughout.
+%% The migration lets its start go only once it holds the lock and has its
+%% record, so that the lock is held throughout and the id has a status.
 migration_lets_start_go_holding_lock_test(_Config) ->
-    ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) ->
-        error(stop_test_migration)
-    end),
+    ok = mock_created_migration(),
+    ok = mock_stopped_preparation(),
     Self = self(),
-    Opts = #migration_opts{vhost = <<"/">>, migration_id = {1, node()}},
-    %% create_migration is reached only once the migration holds the lock.
-    ?assertEqual(
-        {error, {exception, error, stop_test_migration}},
-        rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun() ->
+    MigrationId = {1, node()},
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
+    ?assertMatch(
+        {error, {migration_failed, {error, stop_test_migration}}},
+        rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
             {Pid, MRef} = spawn_monitor(fun() -> exit({status, rqm:status()}) end),
             receive
-                {'DOWN', MRef, process, Pid, Reason} -> Self ! {status_when_let_go, Reason}
+                {'DOWN', MRef, process, Pid, Reason} ->
+                    Self !
+                        {let_go, Started, Reason,
+                            meck:called(rqm_db, create_migration, [
+                                MigrationId, '_', '_', '_', '_', '_'
+                            ])}
             end,
             ok
         end)
     ),
     receive
-        {status_when_let_go, Status} -> ?assertEqual({status, {ok, in_progress}}, Status)
+        {let_go, Started, Status, Created} ->
+            ?assertEqual(ok, Started),
+            ?assertEqual({status, {ok, in_progress}}, Status),
+            ?assert(Created)
     after 0 -> ct:fail(start_not_let_go)
     end.
+
+%% A migration whose id already has a record does not run. Its start is told
+%% so, rather than being answered with the other migration's id (#212).
+migration_with_taken_id_refused_test(_Config) ->
+    ok = mock_created_migration(),
+    ok = meck:expect(rqm_db, create_migration, 6, {error, exists}),
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    Self = self(),
+    MigrationId = {1, node()},
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
+    ?assertEqual(
+        {error, {migration_exists, MigrationId}},
+        rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+            Self ! {let_go, Started}
+        end)
+    ),
+    receive
+        {let_go, Started} -> ?assertEqual({error, {migration_exists, MigrationId}}, Started)
+    after 0 -> ct:fail(start_not_let_go)
+    end,
+    ?assertEqual(0, meck:num_calls(rqm_gatherer, start_link, 0)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_migration_failed, '_')),
+    %% The lock was released.
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+    ?assertEqual(
+        <<"Another migration already has this start's migration ID. Start the migration again.">>,
+        rqm_checks:format_validation_error({error, {migration_exists, MigrationId}})
+    ).
+
+%% The migration's record is created, and its failures recorded, in a mock.
+mock_created_migration() ->
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
+    ok = meck:expect(rqm_db, create_migration, 6, {ok, created}),
+    ok = meck:expect(rqm_db, update_migration_failed, 2, {ok, failed}).
+
+%% The migration stops at its first step after its record.
+mock_stopped_preparation() ->
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, start_link, fun() -> error(stop_test_migration) end).
 
 %% A status read can hold the lock on a node the start did not lock. The
 %% migration waits it out, rather than being recorded as not started.
 migration_waits_out_a_status_read_test(_Config) ->
-    ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
-    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) ->
-        error(stop_test_migration)
-    end),
+    ok = mock_created_migration(),
+    ok = mock_stopped_preparation(),
     Self = self(),
     Opts = #migration_opts{vhost = <<"/">>, migration_id = {1, node()}},
     Holder = hold_migration_lock(),
@@ -3660,9 +3705,9 @@ migration_waits_out_a_status_read_test(_Config) ->
             ok = wait_until_backing_off(Self, 100),
             exit(Holder, kill)
         end),
-        ?assertEqual(
-            {error, {exception, error, stop_test_migration}},
-            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun() -> ok end)
+        ?assertMatch(
+            {error, {migration_failed, {error, stop_test_migration}}},
+            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(_) -> ok end)
         ),
         ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_'))
     after
@@ -3903,7 +3948,9 @@ write_completed_queue_status(Id, N) ->
 %% A start that never ran is recorded already failed, in one write. A
 %% migration that already has a record under the id keeps it.
 not_started_record_keeps_existing_migration_test(_Config) ->
-    Running = {erlang:system_time(millisecond), node()},
+    %% Ids the migration id clock cannot produce, so that no other test's
+    %% record can share them.
+    Running = {-erlang:unique_integer([positive]), node()},
     {ok, _} = rqm_db:create_migration(Running, <<"a">>, os:timestamp(), false, 3, undefined),
     ?assertEqual(
         {error, exists},
@@ -3913,7 +3960,7 @@ not_started_record_keeps_existing_migration_test(_Config) ->
         {ok, #queue_migration{vhost = <<"a">>, status = in_progress, skipped_queues = 3}},
         rqm_db:get_migration(Running)
     ),
-    NotStarted = {erlang:system_time(millisecond) + 1, node()},
+    NotStarted = {-erlang:unique_integer([positive]), node()},
     ok = rqm_db:create_not_started_migration(NotStarted, <<"b">>, true, 5.0, <<"Not started">>),
     {ok, #queue_migration{completed_at = CompletedAt} = M} = rqm_db:get_migration(NotStarted),
     ?assertMatch(

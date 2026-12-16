@@ -87,9 +87,9 @@ validate_migration(OptsMap) when is_map(OptsMap) ->
 %% and start the migration in the background with the validated options. The
 %% start holds the migration lock from before its checks until the migration
 %% holds it, so no other migration can run in between and make the checks
-%% stale. The returned id is the migration's: if the migration cannot take the
-%% lock after all, a failed migration is recorded under it, so its status can
-%% be read.
+%% stale. The returned id is the migration's, and its record exists by the
+%% time it is returned: if the migration cannot take the lock after all, a
+%% failed migration is recorded under it, so its status can be read.
 -spec validate_and_start(map()) -> {ok, term()} | {error, term()}.
 validate_and_start(OptsMap) when is_map(OptsMap) ->
     LockId = {?MODULE, make_ref()},
@@ -114,19 +114,21 @@ validate_and_hand_off(LockId, OptsMap) ->
             Self = self(),
             Ref = make_ref(),
             {Pid, MRef} = spawn_monitor(fun() ->
-                run_validated_migration(LockId, Nodes, StartOpts, fun() ->
-                    Self ! {Ref, lock_taken},
+                run_validated_migration(LockId, Nodes, StartOpts, fun(Started) ->
+                    Self ! {Ref, Started},
                     ok
                 end)
             end),
             %% Keep this start's hold on the lock until the migration has its
             %% own, so that the lock is never free in between.
-            receive
-                {Ref, lock_taken} -> ok;
-                {'DOWN', MRef, process, Pid, _} -> ok
-            end,
+            Result =
+                receive
+                    {Ref, ok} -> {ok, MigrationId};
+                    {Ref, {error, _} = Error} -> Error;
+                    {'DOWN', MRef, process, Pid, _} -> {ok, MigrationId}
+                end,
             erlang:demonitor(MRef, [flush]),
-            {ok, MigrationId};
+            Result;
         {error, _} = Error ->
             Error
     end.
@@ -421,11 +423,22 @@ run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, Le
     try
         case global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES) of
             true ->
-                LetStartGo(),
-                handle_migration_result(start_with_lock(LockId, Nodes, Opts), VHost);
+                %% Create the migration's record before letting the start
+                %% go, so that a start is never answered with an id whose
+                %% record belongs to another migration (#212).
+                case create_migration_record(LockId, Opts) of
+                    ok ->
+                        LetStartGo(ok),
+                        handle_migration_result(
+                            run_created_migration(LockId, Nodes, Opts), VHost
+                        );
+                    {error, _} = Error ->
+                        LetStartGo(Error),
+                        handle_migration_result(Error, VHost)
+                end;
             false ->
                 Result = record_not_started(Opts),
-                LetStartGo(),
+                LetStartGo(ok),
                 Result
         end
     catch
@@ -472,6 +485,9 @@ log_start_exception(Class, Reason, Stack) ->
 
 handle_migration_result(ok, VHost) ->
     ?LOG_INFO("rqm: completed successfully for vhost ~ts", [VHost]);
+handle_migration_result({error, {migration_exists, _}} = Error, _VHost) ->
+    %% Nothing ran, so there is nothing to roll back.
+    Error;
 handle_migration_result({error, MigrationError}, _VHost) ->
     ?LOG_ERROR("rqm: migration failed: ~p", [MigrationError]),
     ?LOG_WARNING("rqm: EBS snapshot can be used for rollback if needed"),
@@ -491,20 +507,26 @@ maybe_start_with_lock(false, _Nodes, _Opts) ->
     ?LOG_WARNING("rqm: already in progress."),
     {error, in_progress}.
 
-start_with_lock(
+start_with_lock(GlobalLockId, Nodes, Opts) ->
+    case create_migration_record(GlobalLockId, Opts) of
+        ok -> run_created_migration(GlobalLockId, Nodes, Opts);
+        {error, _} = Error -> Error
+    end.
+
+%% Create the migration's record FIRST, so that failures are always tracked.
+%% If it cannot be created, the migration does not run, so release its lock.
+create_migration_record(
     GlobalLockId,
-    Nodes,
     #migration_opts{
         vhost = VHost,
         skip_unsuitable_queues = SkipUnsuitableQueues,
         unsuitable_queues = UnsuitableQueues,
         migration_id = MigrationId,
         tolerance = Tolerance
-    } = Opts
+    }
 ) ->
-    %% Create migration record FIRST so failures are always tracked
     SkippedCount = rqm_checks:unsuitable_queue_count(UnsuitableQueues),
-    case
+    try
         rqm_db:create_migration(
             MigrationId,
             VHost,
@@ -515,7 +537,7 @@ start_with_lock(
         )
     of
         {ok, _} ->
-            run_created_migration(GlobalLockId, Nodes, Opts);
+            ok;
         {error, exists} ->
             %% Another migration has this id's record; leave it alone.
             global:del_lock(GlobalLockId),
@@ -524,6 +546,10 @@ start_with_lock(
                 [format_migration_id(MigrationId)]
             ),
             {error, {migration_exists, MigrationId}}
+    catch
+        Class:Reason:Stack ->
+            global:del_lock(GlobalLockId),
+            erlang:raise(Class, Reason, Stack)
     end.
 
 run_created_migration(
