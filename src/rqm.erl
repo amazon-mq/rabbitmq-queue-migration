@@ -2309,10 +2309,13 @@ snapshot_error_hint(_) ->
 %% queues. If the split would leave the leaders too uneven for the next start
 %% to pass the leader balance check, queues are moved from the shares of the
 %% nodes that would lead the fewest to the nodes that would lead the most,
-%% one at a time, until it passes or no move helps, and the even split is kept
-%% if the moves do not get it to pass (#188). The check counts
-%% the queues a run skips too, since they stay classic queues. Each node then
-%% picks its share in batch_order among the queues it leads.
+%% one at a time, until it passes or no move helps (#188). If no move helps,
+%% the nodes that lead the fewest queues, all of which this run can take, are
+%% drained: the check does not count a node left leading none. If neither
+%% gets the split to pass, the even split is kept and a warning is logged
+%% (#217). The check counts the queues a run skips too, since they stay
+%% classic queues. Each node then picks its share in batch_order among the
+%% queues it leads.
 compute_node_allocations(
     Nodes,
     #migration_opts{
@@ -2330,9 +2333,63 @@ compute_node_allocations(
             Led = count_by_leader(rqm_checks:exclude_skipped(AllQueues, UnsuitableQueues)),
             Held = maps:merge(maps:from_keys(Nodes, 0), count_by_leader(AllQueues)),
             Shares0 = spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0)),
-            Shares = keep_leaders_balanced(Nodes, Led, Held, Shares0, Shares0),
+            Shares =
+                case keep_leaders_balanced(Nodes, Led, Held, Shares0) of
+                    {balanced, Balanced} ->
+                        Balanced;
+                    unbalanced ->
+                        case drain_lightest_nodes(Nodes, Led, Held, Limit) of
+                            {balanced, Drained} ->
+                                Drained;
+                            unbalanced ->
+                                warn_leaders_unbalanced(VHost, Limit, Nodes, Held, Shares0),
+                                Shares0
+                        end
+                end,
             [{N, maps:get(N, Shares)} || N <- Nodes]
     end.
+
+%% The nodes that hold queues and whose every queue this run can take, fewest
+%% first, are drained one more at a time while their queues fit in the batch.
+%% The rest of the batch is split over the other nodes as above. The first
+%% split that passes the leader balance check is used.
+drain_lightest_nodes(Nodes, Led, Held, Limit) ->
+    Drainable = [
+        N
+     || {_, _, N} <- lists:sort([
+            {maps:get(N, Held), I, N}
+         || {I, N} <- lists:enumerate(Nodes),
+            maps:get(N, Held) > 0,
+            maps:get(N, Led, 0) =:= maps:get(N, Held)
+        ])
+    ],
+    drain_lightest_nodes(Nodes, Led, Held, Limit, Drainable, #{}).
+
+drain_lightest_nodes(_Nodes, _Led, _Held, _Left, [], _Drained) ->
+    unbalanced;
+drain_lightest_nodes(Nodes, Led, Held, Left, [Node | Drainable], Drained0) ->
+    case maps:get(Node, Held) of
+        Count when Count =< Left ->
+            Drained = Drained0#{Node => Count},
+            Rest = [N || N <- Nodes, not is_map_key(N, Drained)],
+            RestShares0 = spread_batch(Rest, Led, Left - Count, maps:from_keys(Rest, 0)),
+            case keep_leaders_balanced(Rest, Led, Held, RestShares0) of
+                {balanced, RestShares} ->
+                    {balanced, maps:merge(RestShares, Drained)};
+                unbalanced ->
+                    drain_lightest_nodes(Nodes, Led, Held, Left - Count, Drainable, Drained)
+            end;
+        _ ->
+            unbalanced
+    end.
+
+warn_leaders_unbalanced(VHost, Limit, Nodes, Held, Shares) ->
+    ?LOG_WARNING(
+        "rqm: no split of the batch of ~b queues in vhost ~tp across the nodes keeps queue "
+        "leaders balanced. After this run the nodes would lead ~tp classic queues, so the "
+        "next start may fail the leader balance check",
+        [Limit, VHost, maps:from_list([{N, maps:get(N, Held) - maps:get(N, Shares)} || N <- Nodes])]
+    ).
 
 count_by_leader(Queues) ->
     lists:foldl(
@@ -2361,13 +2418,12 @@ spread_batch(Nodes, Led, Left, Shares) ->
 %% be left leading the most and can still give one, so the batch size is kept.
 %% Moves between nodes that would still lead queues are tried first: the
 %% check does not count a node left leading none, and taking from it makes the
-%% check count it again, with one queue. If the moves do not get the split to
-%% pass, the even split Shares0 is kept.
-keep_leaders_balanced(Nodes, Led, Held, Shares, Shares0) ->
+%% check count it again, with one queue.
+keep_leaders_balanced(Nodes, Led, Held, Shares) ->
     Remaining = fun(N) -> maps:get(N, Held) - maps:get(N, Shares) end,
     case rqm_checks:leaders_balanced(maps:from_list([{N, Remaining(N)} || N <- Nodes])) of
         true ->
-            Shares;
+            {balanced, Shares};
         false ->
             Givers = [N || N <- Nodes, maps:get(N, Shares) > 0],
             Takers = [N || N <- Nodes, maps:get(N, Led, 0) > maps:get(N, Shares)],
@@ -2382,9 +2438,9 @@ keep_leaders_balanced(Nodes, Led, Held, Shares, Shares0) ->
                         From := maps:get(From, Shares) - 1,
                         To := maps:get(To, Shares) + 1
                     },
-                    keep_leaders_balanced(Nodes, Led, Held, Shares1, Shares0);
+                    keep_leaders_balanced(Nodes, Led, Held, Shares1);
                 false ->
-                    Shares0
+                    unbalanced
             end
     end.
 
@@ -2430,6 +2486,8 @@ max_by(F, [First | Rest]) ->
 %% Helper function to sort queues by size and limit to batch count
 sort_and_limit_queues(Queues, all, _BatchOrder) ->
     Queues;
+sort_and_limit_queues(_Queues, 0, _BatchOrder) ->
+    [];
 sort_and_limit_queues(Queues, Limit, BatchOrder) when is_integer(Limit) ->
     SortedQueues = sort_queues_by_size(Queues, BatchOrder),
     lists:sublist(SortedQueues, Limit).

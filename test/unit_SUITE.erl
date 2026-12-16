@@ -195,6 +195,8 @@
     batch_allocation_gives_spare_to_other_nodes_test/1,
     batch_allocation_stays_balanced_test/1,
     batch_allocation_moves_only_as_needed_test/1,
+    batch_allocation_drains_lightest_nodes_test/1,
+    batch_allocation_warns_when_unbalanced_test/1,
     batch_allocation_excludes_skipped_queues_test/1,
     batch_allocation_caps_at_eligible_queues_test/1,
     batch_allocation_without_batch_size_test/1,
@@ -502,6 +504,8 @@ groups() ->
             batch_allocation_gives_spare_to_other_nodes_test,
             batch_allocation_stays_balanced_test,
             batch_allocation_moves_only_as_needed_test,
+            batch_allocation_drains_lightest_nodes_test,
+            batch_allocation_warns_when_unbalanced_test,
             batch_allocation_excludes_skipped_queues_test,
             batch_allocation_caps_at_eligible_queues_test,
             batch_allocation_without_batch_size_test,
@@ -2892,6 +2896,76 @@ batch_allocation_moves_only_as_needed_test(_Config) ->
             (allocation_opts(3, smallest_first))#migration_opts{unsuitable_queues = Skipped}
         )
     ).
+
+%% When no move between the shares passes the check, the nodes leading the
+%% fewest queues are drained, since the check ignores a node left leading
+%% none, and the rest of the batch is split over the other nodes (#217).
+batch_allocation_drains_lightest_nodes_test(_Config) ->
+    mock_classic_queues(led_by('a@host', 10) ++ led_by('b@host', 10) ++ led_by('c@host', 2)),
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 0}, {'c@host', 2}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(2, smallest_first))
+    ),
+    ?assertEqual(
+        [{'a@host', 1}, {'b@host', 1}, {'c@host', 2}],
+        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, smallest_first))
+    ),
+    _ = meck:unload(),
+    Four = ['a@host', 'b@host', 'c@host', 'd@host'],
+    mock_classic_queues(
+        led_by('a@host', 10) ++ led_by('b@host', 10) ++ led_by('c@host', 1) ++ led_by('d@host', 2)
+    ),
+    ?assertEqual(
+        [{'a@host', 0}, {'b@host', 0}, {'c@host', 1}, {'d@host', 2}],
+        rqm:compute_node_allocations(Four, allocation_opts(3, smallest_first))
+    ).
+
+%% If no split passes the check, the even split is kept and a warning says
+%% the next start may be refused (#217); a split that passes logs nothing.
+batch_allocation_warns_when_unbalanced_test(_Config) ->
+    Self = self(),
+    ok = logger:add_primary_filter(
+        allocation_capture,
+        {
+            fun
+                (#{msg := {Format, _}} = Event, Pid) when is_list(Format) ->
+                    case string:find(Format, "keeps queue leaders balanced") of
+                        nomatch -> ok;
+                        _ -> Pid ! leaders_unbalanced_warning
+                    end,
+                    Event;
+                (Event, _) ->
+                    Event
+            end,
+            Self
+        }
+    ),
+    try
+        mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 4) ++ led_by('c@host', 5)),
+        #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(
+            undefined, [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 5)]
+        ),
+        ?assertEqual(
+            [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
+            rqm:compute_node_allocations(
+                ?ALLOC_NODES,
+                (allocation_opts(3, smallest_first))#migration_opts{unsuitable_queues = Skipped}
+            )
+        ),
+        ?assertEqual(1, count_unbalanced_warnings()),
+        _ = meck:unload(),
+        mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 5) ++ led_by('c@host', 5)),
+        _ = rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(3, smallest_first)),
+        ?assertEqual(0, count_unbalanced_warnings())
+    after
+        logger:remove_primary_filter(allocation_capture)
+    end.
+
+count_unbalanced_warnings() ->
+    receive
+        leaders_unbalanced_warning -> 1 + count_unbalanced_warnings()
+    after 0 -> 0
+    end.
 
 batch_allocation_excludes_skipped_queues_test(_Config) ->
     mock_classic_queues([
