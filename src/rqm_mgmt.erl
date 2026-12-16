@@ -532,7 +532,10 @@ format_snapshot({Node, SnapshotId, VolumeId, InstanceId}) ->
         snapshot_id => SnapshotId,
         volume_id => VolumeId,
         instance_id => InstanceId
-    }.
+    };
+%% Records written by 1.0.0 and 1.0.1 have no instance ID.
+format_snapshot({Node, SnapshotId, VolumeId}) ->
+    format_snapshot({Node, SnapshotId, VolumeId, null}).
 
 parse_migration_options(VHost, ReqData) ->
     maybe_parse_json_body(#{vhost => VHost}, read_body(ReqData)).

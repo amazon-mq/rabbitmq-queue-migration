@@ -215,6 +215,7 @@
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
     rollback_pending_failure_returns_error_test/1,
+    old_snapshot_record_json_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -454,7 +455,8 @@ groups() ->
             rollback_completed_after_pending_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
-            rollback_pending_failure_returns_error_test
+            rollback_pending_failure_returns_error_test,
+            old_snapshot_record_json_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -2926,4 +2928,25 @@ status_json_converts_latin1_queue_name_test(_Config) ->
             {<<"caf\x{E9}"/utf8>>, <<"caf\x{E9}"/utf8>>},
             {<<"\x{6CE8}\x{6587}"/utf8>>, <<"\x{6CE8}\x{6587}"/utf8>>}
         ]
+    ).
+
+%% Records written by 1.0.0 and 1.0.1 store each snapshot as
+%% {Node, SnapshotId, VolumeId}, with no instance ID (#129).
+old_snapshot_record_json_test(_Config) ->
+    Id = rqm_util:generate_migration_id(),
+    {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:update_migration_snapshots(Id, [{node(), <<"snap-1">>, <<"vol-1">>}]),
+    {ok, Migration} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    %% The status detail and rollback-pending endpoints both encode this.
+    Json = rabbit_json:decode(rabbit_json:encode(rqm_mgmt:migration_to_json_detail(Migration))),
+    ?assertEqual(
+        [
+            #{
+                <<"node">> => atom_to_binary(node()),
+                <<"snapshot_id">> => <<"snap-1">>,
+                <<"volume_id">> => <<"vol-1">>,
+                <<"instance_id">> => null
+            }
+        ],
+        maps:get(<<"snapshots">>, Json)
     ).

@@ -790,7 +790,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 - Standard migration fields (id, vhost, status, etc.)
 - `snapshots` - Array of snapshot information for rollback:
   - `node` - RabbitMQ node name
-  - `instance_id` - EC2 instance ID
+  - `instance_id` - EC2 instance ID; the host name for tar snapshots, empty with snapshot mode `none`, and `null` for migrations recorded by plugin 1.0.0 or 1.0.1, which did not store it
   - `snapshot_id` - EBS snapshot ID or tar file path
   - `volume_id` - EBS volume ID or tar file path
 
