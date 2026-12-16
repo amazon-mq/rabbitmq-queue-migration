@@ -362,7 +362,7 @@ curl -u guest:guest \
 
 **Cause:** The destination queue ended up with fewer (or more) messages than the source, by more than the configured tolerance. On a large under-delivery the usual culprit is message expiry from a TTL, most often on a dead-letter or `_error` queue. This has two forms: publisher-set per-message TTL (the `expiration` property), and a queue-level TTL whose stamped expiry survives even after you delete the `message-ttl` policy or `x-message-ttl` argument. If you cleared a TTL policy before migrating and the check then passed, this is very likely your cause: see [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
 
-**Solution:** See [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md#the-message_count_mismatch-error) for how to read the numbers, confirm the cause, and re-run with an appropriate `tolerance` (or drain the queue first). Do not raise the tolerance to force a migration through when you cannot explain the missing messages.
+**Solution:** See [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md#the-message_count_mismatch-error) for how to read the numbers, confirm the cause, and re-run with an appropriate `tolerance` (or drain the queue first). Before re-running, mark the failed `rollback_pending` migration `rollback_skipped` (see [Partial Migration Recovery](#partial-migration-recovery)). Do not raise the tolerance to force a migration through when you cannot explain the missing messages.
 
 #### 2. Shovel Transfer Failed
 
@@ -498,8 +498,9 @@ Since automatic rollback is not implemented in this plugin, the safest recovery 
 1. **Stop RabbitMQ on all nodes**
 2. **Restore from snapshots** (EBS or tar - see [Snapshots Guide](SNAPSHOTS.md))
 3. **Restart RabbitMQ cluster**
-4. **Fix the issue that caused failure**
-5. **Start new migration when ready**
+4. **Mark the migration `rollback_completed`** with `POST /api/queue-migration/status/<migration_id>` and the body `{"status": "rollback_completed"}` (see [HTTP API](HTTP_API.md#authentication)). Until a `rollback_pending` migration is marked, no other migration can start
+5. **Fix the issue that caused failure**
+6. **Start new migration when ready**
 
 **Why snapshot restore is recommended:**
 - Migration state is complex (some queues completed, some failed at different phases)
@@ -524,9 +525,20 @@ Since automatic rollback is not implemented in this plugin, the safest recovery 
 If only a few queues failed:
 1. Investigate the failure cause (check error field in queue status)
 2. Fix the underlying issue
-3. Start a new migration - idempotency ensures already-migrated queues are skipped
+3. Mark the failed migration `rollback_skipped`, either with the **Keep Cluster As Is (Skip Rollback)** button on its details page in the management UI, or with the HTTP API:
+   ```bash
+   curl -u guest:guest -X POST -H "Content-Type: application/json" \
+     -d '{"status": "rollback_skipped"}' \
+     http://localhost:15672/api/queue-migration/status/<migration_id>
+   ```
+   While a migration is `rollback_pending`, no other migration can start. Skipping the rollback means its snapshots must not be used afterwards: restoring from them would undo the next migration.
+4. Start a new migration - idempotency ensures already-migrated queues are skipped
 
-**Note:** Failed queues may be in inconsistent state (classic queue deleted, temporary quorum queue exists). Starting a new migration will attempt to migrate these queues again.
+**Note:** A new migration does not recover the failed queues. A queue that failed may be left in an inconsistent state: its messages may be in a temporary quorum queue named `tmp_<timestamp>_<queue name>`, and its classic queue may already be deleted, in which case no later migration selects it. Check each failed queue in the migration's details, and move any messages left in its temporary queue back by hand (for example with a shovel) before deleting the temporary queue.
+
+**Note:** A skipped migration's snapshots are not deleted automatically, and `GET /api/queue-migration/rollback-pending` no longer lists them. Delete them once you are sure you will not restore from them: in `ebs` mode they are tagged `rabbitmq-queue-migration:purpose=pre-migration` (see [Snapshots](SNAPSHOTS.md)); in `tar` mode they are the archives the migration's details list.
+
+**Note:** If a queue of the skipped migration still fails afterwards, which can only happen when the migration's coordinating node died without finishing it, the migration goes back to `rollback_pending` and must be marked again.
 
 **Option 2: Full rollback to pre-migration state**
 

@@ -152,7 +152,7 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
 ```
 
-Repeat until all queues are migrated.
+Repeat until all queues are migrated. If a batch fails and ends `rollback_pending`, mark it `rollback_skipped` (or, after a restore from its snapshots, `rollback_completed`) before the next batch: no migration can start while one is `rollback_pending`. See [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery).
 
 ### Workflow 3: Resume After Interruption
 
@@ -166,6 +166,14 @@ curl -u guest:guest \
 # Step 2: Start a new migration to pick up the rest
 curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
+```
+
+An interrupted migration does not block the next one. If a queue failed before the interrupt took effect, the migration ends `rollback_pending` instead; mark it `rollback_skipped` before Step 2:
+
+```bash
+curl -u guest:guest -X POST -H "Content-Type: application/json" \
+  -d '{"status": "rollback_skipped"}' \
+  http://localhost:15672/api/queue-migration/status/<migration_id>
 ```
 
 ### Workflow 4: Skip and Fix

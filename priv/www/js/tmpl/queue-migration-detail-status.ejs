@@ -56,6 +56,28 @@ SPDX-License-Identifier: Apache-2.0
     </table>
   </div>
 
+  <!-- updatable, so this section appears or goes when the status changes while the page is open -->
+  <div class="updatable">
+  <% if (user_administrator && queue_migration_detail_status.migration.status === 'rollback_pending') { %>
+  <%   var rqmHasSnapshots = (queue_migration_detail_status.migration.snapshots || []).some(function(s) { return s.snapshot_id && s.snapshot_id !== 'none'; }); %>
+  <div class="section">
+    <h2>Rollback Pending</h2>
+    <p>
+      No other migration can start until this one's rollback is resolved.
+      <% if (rqmHasSnapshots) { %>
+      If no migration has completed since this one failed, you can restore the cluster from this
+      migration's snapshots and then mark it <code>rollback_completed</code> through the HTTP API.
+      Restoring from a migration's snapshots undoes every later migration.
+      <% } %>
+      Otherwise keep the cluster as it is. A new migration does not recover this migration's failed
+      queues: check each one, and recover any messages left in its temporary queue
+      (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>) by hand. See the plugin's troubleshooting guide.
+    </p>
+    <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>">Keep Cluster As Is (Skip Rollback)</button>
+  </div>
+  <% } %>
+  </div>
+
   <div class="section">
     <button type="button" onclick="window.location.hash='#/queue-migration/status'">⬅ Back to Migration List</button>
   </div>

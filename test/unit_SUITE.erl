@@ -316,6 +316,11 @@
     interrupt_transition_test/1,
     rollback_completed_transition_test/1,
     transition_of_missing_migration_test/1,
+    rollback_skipped_ends_rollback_pending_test/1,
+    rollback_pending_blocks_start_test/1,
+    rollback_pending_error_names_migration_test/1,
+    start_refused_while_rollback_pending_test/1,
+    status_endpoint_marks_rollback_test/1,
     rollback_completed_after_pending_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
@@ -626,7 +631,9 @@ groups() ->
             unanswered_queue_info_times_out_test,
             unanswered_queue_fails_disk_check_test,
             migration_waits_out_a_status_read_test,
-            unmatched_names_warned_only_for_a_start_that_passes_test
+            unmatched_names_warned_only_for_a_start_that_passes_test,
+            start_refused_while_rollback_pending_test,
+            rollback_pending_error_names_migration_test
         ]},
         {worker_outcome, [], [
             wait_for_migration_timeout_names_queue_test,
@@ -670,6 +677,9 @@ groups() ->
             interrupt_transition_test,
             rollback_completed_transition_test,
             transition_of_missing_migration_test,
+            rollback_skipped_ends_rollback_pending_test,
+            rollback_pending_blocks_start_test,
+            status_endpoint_marks_rollback_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
@@ -4560,6 +4570,7 @@ mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
     ok = meck:expect(rqm_checks, check_shovel_plugin, 0, ok),
     ok = meck:expect(rqm_checks, check_khepri_disabled, 0, ok),
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, 0, ok),
     ok = meck:expect(rqm_checks, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
@@ -4807,6 +4818,153 @@ transition_of_missing_migration_test(_Config) ->
         {badmatch, false},
         rqm_db:transition_migration_status({missing, 1}, [rollback_pending], interrupted)
     ).
+
+%% An administrator can end a pending rollback without restoring: only from
+%% rollback_pending, and the status then stays rollback_skipped.
+rollback_skipped_ends_rollback_pending_test(_Config) ->
+    Running = new_migration(skip_running),
+    ?assertEqual(
+        {error, {conflict, in_progress}},
+        rqm_db:transition_migration_status(Running, [rollback_pending], rollback_skipped)
+    ),
+    Id = new_migration(skip_pending),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    ?assertMatch(
+        {ok, changed, #queue_migration{status = rollback_skipped}},
+        rqm_db:transition_migration_status(Id, [rollback_pending], rollback_skipped)
+    ),
+    ?assertMatch(
+        {ok, unchanged, _},
+        rqm_db:transition_migration_status(Id, [rollback_pending], rollback_skipped)
+    ),
+    %% rollback_skipped is not sticky: a queue that fails afterwards, which
+    %% needs a coordinator that died without finishing the migration, makes the
+    %% migration rollback_pending again, since the skip predates that failure.
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q2 failed">>),
+    ?assertEqual(rollback_pending, migration_status(Id)),
+    %% keep_rollback_pending/2 lets rollback_skipped replace rollback_pending.
+    Other = new_migration(skip_update),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Other, <<"q1 failed">>),
+    {ok, _} = rqm_db:update_migration_status(Other, rollback_skipped),
+    ?assertEqual(rollback_skipped, migration_status(Other)).
+
+%% A start is refused while any migration is rollback_pending, and allowed
+%% again once that migration's rollback is completed or skipped.
+rollback_pending_blocks_start_test(_Config) ->
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    Restored = new_migration(blocks_restored),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Restored, <<"q1 failed">>),
+    ?assertEqual(
+        {error, {rollback_pending, [{Restored, <<"/">>}]}}, rqm_checks:check_no_rollback_pending()
+    ),
+    {ok, changed, _} =
+        rqm_db:transition_migration_status(Restored, [rollback_pending], rollback_completed),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    %% Every rollback_pending migration is listed, most recent first, as an
+    %% upgraded cluster can hold several.
+    Older = new_migration(blocks_older),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Older, <<"q2 failed">>),
+    timer:sleep(2),
+    Kept = new_migration(blocks_kept),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Kept, <<"q3 failed">>),
+    ?assertEqual(
+        {error, {rollback_pending, [{Kept, <<"/">>}, {Older, <<"/">>}]}},
+        rqm_checks:check_no_rollback_pending()
+    ),
+    [
+        {ok, changed, _} = rqm_db:transition_migration_status(
+            M, [rollback_pending], rollback_skipped
+        )
+     || M <- [Kept, Older]
+    ],
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()).
+
+%% The status endpoint's handler: each body's 200, repeat and 409 replies.
+status_endpoint_marks_rollback_test(_Config) ->
+    ok = meck:new(cowboy_req, [passthrough, no_link]),
+    ok = meck:expect(cowboy_req, read_body, fun(#{body := B} = R) -> {ok, B, R} end),
+    ok = meck:expect(cowboy_req, set_resp_body, fun(B, R) -> R#{resp => B} end),
+    ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    Post = fun(Id, Status) ->
+        Req = #{body => rabbit_json:encode(#{status => Status})},
+        Reply =
+            case rqm_mgmt:accept_status_update(rqm_util:format_migration_id(Id), Req, {s, ctx}) of
+                {true, #{resp := Body}, _} -> {200, Body};
+                {stop, #{code := Code, resp := Body}, _} -> {Code, Body}
+            end,
+        {element(1, Reply), rabbit_json:decode(element(2, Reply))}
+    end,
+    Pending = fun(Name) ->
+        Id = {erlang:system_time(millisecond), list_to_atom(Name ++ "@host")},
+        {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
+        {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+        Id
+    end,
+    Skip = Pending("skip"),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Skip, <<"rollback_skipped">>)),
+    ?assertMatch({200, #{<<"updated">> := false}}, Post(Skip, <<"rollback_skipped">>)),
+    ?assertEqual(rollback_skipped, migration_status(Skip)),
+    ?assertMatch(
+        {409, #{<<"error">> := <<"conflict">>, <<"status">> := <<"rollback_skipped">>}},
+        Post(Skip, <<"rollback_completed">>)
+    ),
+    Done = Pending("done"),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Done, <<"rollback_completed">>)),
+    ?assertMatch(
+        {409, #{<<"status">> := <<"rollback_completed">>}}, Post(Done, <<"rollback_skipped">>)
+    ),
+    %% A record restored from a snapshot is in_progress: it can be marked
+    %% rolled back, but its rollback cannot be skipped.
+    Restored = {erlang:system_time(millisecond), 'restored@host'},
+    {ok, _} = rqm_db:create_migration(Restored, <<"/">>, os:timestamp(), false, 0, undefined),
+    ?assertMatch(
+        {409, #{<<"status">> := <<"in_progress">>}}, Post(Restored, <<"rollback_skipped">>)
+    ),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Restored, <<"rollback_completed">>)),
+    %% While a migration runs, nothing is marked.
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    Running = Pending("running"),
+    {409, #{<<"reason">> := Reason}} = Post(Running, <<"rollback_skipped">>),
+    ?assertNotEqual(nomatch, binary:match(Reason, <<"A migration is running">>)),
+    ?assertMatch({409, _}, Post(Running, <<"rollback_completed">>)),
+    ?assertEqual(rollback_pending, migration_status(Running)),
+    ?assertMatch({400, _}, Post(Running, <<"interrupted">>)).
+
+%% The start's 400 and /check name the migration whose rollback is pending.
+%% Each is named by vhost and start time as well as id, and a restore is
+%% suggested only when snapshots are taken.
+rollback_pending_error_names_migration_test(_Config) ->
+    Id = {1700000000000, 'rabbit@node1'},
+    Error = {error, {rollback_pending, [{Id, <<"orders">>}]}},
+    Message = rqm_checks:format_validation_error(Error),
+    Has = fun(M, Part) -> binary:match(M, Part) =/= nomatch end,
+    ?assert(Has(Message, rqm_util:format_migration_id(Id))),
+    ?assert(Has(Message, <<"orders (2023-11-14 22:13:20) on rabbit@node1">>)),
+    ?assert(Has(Message, <<"1 earlier migration(s)">>)),
+    ?assert(Has(Message, <<"rollback_skipped">>)),
+    ?assert(Has(Message, <<"rollback_completed">>)),
+    application:set_env(rabbitmq_queue_migration, snapshot_mode, none),
+    try
+        NoSnapshots = rqm_checks:format_validation_error(Error),
+        ?assert(Has(NoSnapshots, <<"rollback_skipped">>)),
+        ?assertNot(Has(NoSnapshots, <<"restore">>))
+    after
+        application:unset_env(rabbitmq_queue_migration, snapshot_mode)
+    end.
+
+%% A start is refused while a migration is rollback_pending: the chain runs
+%% the check after khepri_disabled and stops there.
+start_refused_while_rollback_pending_test(_Config) ->
+    mock_validation_chain(),
+    Pending = {rollback_pending, [{{1, node()}, <<"/">>}]},
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, 0, {error, Pending}),
+    ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_khepri_disabled, 0)),
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, 0)),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_relaxed_checks_setting, 0)).
 
 rollback_completed_after_pending_test(_Config) ->
     Id = new_migration(rollback_completed),

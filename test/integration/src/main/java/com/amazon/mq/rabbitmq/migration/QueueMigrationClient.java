@@ -29,7 +29,13 @@ public class QueueMigrationClient {
 
   /** Statuses after which the server does no more work on a migration (see rqm.hrl). */
   private static final Set<String> TERMINAL_STATUSES =
-      Set.of("completed", "failed", "interrupted", "rollback_pending", "rollback_completed");
+      Set.of(
+          "completed",
+          "failed",
+          "interrupted",
+          "rollback_pending",
+          "rollback_completed",
+          "rollback_skipped");
 
   /** Statuses the tests treat as a failed migration. */
   private static final Set<String> FAILED_STATUSES = Set.of("failed", "rollback_pending");
@@ -265,6 +271,26 @@ public class QueueMigrationClient {
             .timeout(Duration.ofSeconds(30))
             .build();
     return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+  }
+
+  /** The id of the most recent rollback_pending migration, or null if there is none. */
+  public String getRollbackPendingMigrationId() throws IOException, InterruptedException {
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/queue-migration/rollback-pending"))
+            .header("Authorization", authHeader)
+            .GET()
+            .timeout(Duration.ofSeconds(10))
+            .build();
+    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    if (response.statusCode() == 404) {
+      return null;
+    }
+    if (response.statusCode() != 200) {
+      throw new MigrationApiException(
+          "Failed to get rollback pending migration", response.statusCode(), response.body());
+    }
+    return objectMapper.readTree(response.body()).path("id").asText();
   }
 
   /** Interrupt an in-progress migration */

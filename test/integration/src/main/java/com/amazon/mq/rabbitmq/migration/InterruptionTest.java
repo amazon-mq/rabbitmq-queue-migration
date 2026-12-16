@@ -140,6 +140,10 @@ public class InterruptionTest {
     HttpResponse<String> refused = client.postMigrationRaw("interrupt", migrationId, null);
     valid &= expect(refused, 409, "interrupt of a rolled-back migration");
     valid &= expectField(refused, "status", "rollback_completed");
+    HttpResponse<String> notSkipped =
+        client.postMigrationRaw("status", migrationId, "{\"status\":\"rollback_skipped\"}");
+    valid &= expect(notSkipped, 409, "rollback_skipped for a rolled-back migration");
+    valid &= expectField(notSkipped, "status", "rollback_completed");
     return valid;
   }
 
@@ -226,6 +230,16 @@ public class InterruptionTest {
       }
 
       if (completedCount >= threshold) {
+        // While the migration runs, its rollback can be neither skipped nor marked completed.
+        HttpResponse<String> whileRunning =
+            client.postMigrationRaw("status", migrationId, "{\"status\":\"rollback_skipped\"}");
+        if (whileRunning.statusCode() != 409) {
+          logger.error(
+              "❌ rollback_skipped while running: expected 409, got {} {}",
+              whileRunning.statusCode(),
+              whileRunning.body());
+          return false;
+        }
         logger.info("Threshold reached: {} queues completed, interrupting...", completedCount);
         client.interruptMigration(migrationId);
         return true;

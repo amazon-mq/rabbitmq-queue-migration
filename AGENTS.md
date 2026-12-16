@@ -43,7 +43,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
     total_queues,                    % Total number of queues to migrate
     completed_queues,                % Number of queues completed
     skipped_queues = 0,              % Number of queues skipped
-    status :: migration_status(),    % Status: 'pending', 'in_progress', 'completed', 'failed', 'interrupted', 'rollback_pending', 'rollback_completed'
+    status :: migration_status(),    % Status: 'pending', 'in_progress', 'completed', 'failed', 'interrupted', 'rollback_pending', 'rollback_completed', 'rollback_skipped'
     error,                           % Error details if failed (null otherwise)
     rollback_started_at,             % Timestamp when rollback started
     rollback_completed_at,           % Timestamp when rollback completed
@@ -247,8 +247,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Transactions**: Atomic updates for consistency
 - **Dirty Operations**: Used for performance where consistency allows
 - **Migration record updates**: workers on every node update the same `queue_migration` record. `rqm_db:update_migration/2` reads it with a write lock and writes it in one transaction, and every status, error, count and snapshot update goes through it, except the HTTP API's checked transitions (below), which do the same read and write in their own transaction. Don't add a dirty read followed by a dirty write of this record: a stale write can undo another node's update (#178).
-- **`rollback_pending` is sticky**: once a migration is `rollback_pending`, `keep_rollback_pending/2` lets its status change only to `rollback_completed`. Other fields, such as the error, can still change.
-- **The HTTP API changes status only from the expected state**: the interrupt endpoint and the status-update endpoint use `rqm_db:transition_migration_status/3`, which checks the current status and writes the new one in one transaction. Interrupt moves only `in_progress` to `interrupted`. `rollback_completed` is set only while no migration is running, from `rollback_pending`, `in_progress` or `interrupted` (a record restored from a snapshot). A repeat of a change already made returns `200`; any other current status returns `409`. `transition_migration_status/3` does not go through `update_migration/2`, so `keep_rollback_pending/2` does not apply to it: never pass `rollback_pending` in its `From` list unless the target is a status that ends a rollback.
+- **`rollback_pending` is sticky**: once a migration is `rollback_pending`, `keep_rollback_pending/2` lets its status change only to `rollback_completed` or `rollback_skipped` (`ends_rollback/1`). Other fields, such as the error, can still change. While any migration is `rollback_pending`, the `no_rollback_pending` validation step refuses every start, because restoring from that migration's snapshots would undo a later migration (#196).
+- **The HTTP API changes status only from the expected state**: the interrupt endpoint and the status-update endpoint use `rqm_db:transition_migration_status/3`, which checks the current status and writes the new one in one transaction. Interrupt moves only `in_progress` to `interrupted`. `rollback_completed` is set only while no migration is running, from `rollback_pending`, `in_progress` or `interrupted` (a record restored from a snapshot); `rollback_skipped` likewise, but only from `rollback_pending`. A repeat of a change already made returns `200`; any other current status returns `409`. `transition_migration_status/3` does not go through `update_migration/2`, so `keep_rollback_pending/2` does not apply to it: never pass `rollback_pending` in its `From` list unless the target is a status that ends a rollback.
 - **Queue status records keep their counts**: `update_queue_status_completed/2` and `update_queue_status_failed/6` update the existing record. They keep the migrated count that verification measured, and the original arguments and bindings that rollback needs.
 
 ### Progress Tracking
@@ -309,6 +309,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 **System Checks:**
 - `check_shovel_plugin/0` - Verify shovel plugin enabled
 - `check_khepri_disabled/0` - Verify Khepri not enabled
+- `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
 - `check_relaxed_checks_setting/0` - Verify `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled
 - `check_leader_balance/2` - Verify queue leaders balanced (signature: `(VHost, QueueNames)`)
 - `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
@@ -415,6 +416,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_checks.erl`
 - `check_shovel_plugin/0` - Validate rabbitmq_shovel plugin is enabled
 - `check_khepri_disabled/0` - Validate Khepri database is disabled
+- `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
 - `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
 - `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
@@ -496,7 +498,7 @@ queue_migration.shovel_prefetch_count = 128
 **Automatic rollback is not implemented in this open-source plugin.** The migration record includes rollback-related fields (`rollback_started_at`, `rollback_completed_at`, `rollback_errors`) but these are not currently used.
 
 When a migration fails:
-- Migration status is set to `rollback_pending`, and stays there until it is marked `rollback_completed`
+- Migration status is set to `rollback_pending`, and stays there until it is marked `rollback_completed` (after a restore) or `rollback_skipped` (kept as it is). No other migration can start until then
 - Failed queue is marked with error details
 - Shovels are cleaned up automatically
 - Destination quorum queues remain (not automatically deleted)

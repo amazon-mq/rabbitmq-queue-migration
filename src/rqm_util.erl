@@ -24,6 +24,7 @@
     generate_migration_id/0,
     init_migration_id_clock/0,
     format_migration_id/1,
+    format_display_id/2,
     parse_migration_id/1,
     to_unicode/1,
     unicode_format/2,
@@ -129,6 +130,19 @@ add_base64_padding(Data) ->
 format_migration_id({Timestamp, Node}) ->
     MigrationId = {Timestamp, Node},
     base64url_encode(term_to_binary(MigrationId)).
+
+%% @doc A readable name for a migration: its vhost, start time (UTC) and node.
+-spec format_display_id({integer(), atom()}, binary()) -> binary().
+format_display_id({Timestamp, Node}, VHost) ->
+    {{Year, Month, Day}, {Hour, Minute, Second}} =
+        calendar:system_time_to_universal_time(Timestamp, millisecond),
+    NodeStr = atom_to_list(Node),
+    list_to_binary(
+        io_lib:format(
+            "~s (~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w) on ~s",
+            [VHost, Year, Month, Day, Hour, Minute, Second, NodeStr]
+        )
+    ).
 
 %% @doc Return a new migration id: a millisecond timestamp and this node.
 %% The timestamp never repeats on a node while it runs, so two starts whose
