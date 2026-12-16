@@ -777,9 +777,10 @@ check_eligible_queue_count(
 %% @doc Check that the number of queues this run will migrate is within
 %% max_queues_for_migration. EligibleCount excludes skipped queues. A run
 %% migrates at most batch_size queues, unless queue_names is given, which
-%% overrides batch_size. The coordinator gives a node's unused share of
-%% batch_size to the nodes that lead more queues, so a run migrates the
-%% smaller of batch_size and the eligible count, the count checked here.
+%% overrides batch_size. This is an upper bound: the coordinator gives a
+%% node's unused share of batch_size to the nodes that lead more queues, so a
+%% run migrates the smaller of batch_size and the eligible count, but queues
+%% that go away after the check, such as auto-delete queues, are not migrated.
 %% The limit applies to the run, so skipping queues cannot get past it;
 %% batch_size or queue_names can.
 -spec check_queue_count(non_neg_integer(), all | pos_integer(), undefined | [binary()]) ->

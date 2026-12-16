@@ -2342,7 +2342,7 @@ compute_node_allocations(
                             {balanced, Drained} ->
                                 Drained;
                             unbalanced ->
-                                warn_leaders_unbalanced(VHost, Limit, Nodes, Held, Shares0),
+                                warn_leaders_unbalanced(VHost, Nodes, Held, Shares0),
                                 Shares0
                         end
                 end,
@@ -2383,12 +2383,16 @@ drain_lightest_nodes(Nodes, Led, Held, Left, [Node | Drainable], Drained0) ->
             unbalanced
     end.
 
-warn_leaders_unbalanced(VHost, Limit, Nodes, Held, Shares) ->
+warn_leaders_unbalanced(VHost, Nodes, Held, Shares) ->
     ?LOG_WARNING(
         "rqm: no split of the batch of ~b queues in vhost ~tp across the nodes keeps queue "
         "leaders balanced. After this run the nodes would lead ~tp classic queues, so the "
         "next start may fail the leader balance check",
-        [Limit, VHost, maps:from_list([{N, maps:get(N, Held) - maps:get(N, Shares)} || N <- Nodes])]
+        [
+            lists:sum(maps:values(Shares)),
+            VHost,
+            maps:from_list([{N, maps:get(N, Held) - maps:get(N, Shares)} || N <- Nodes])
+        ]
     ).
 
 count_by_leader(Queues) ->
