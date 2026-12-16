@@ -27,6 +27,7 @@
     maybe_parse_json_body/2,
     migration_to_json/1,
     queue_status_to_json/1,
+    format_queue_checks/1,
     requires_admin/2
 ]).
 -endif.
@@ -764,10 +765,10 @@ format_queue_checks(#{summary := Summary, results := Results}) ->
 queue_sort_key(#resource{virtual_host = VHost, name = Name}) -> {VHost, Name}.
 
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {compatible, _}}) ->
-    #{name => Name, vhost => VHost, compatible => true, issues => []};
+    #{name => json_text(Name), vhost => VHost, compatible => true, issues => []};
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {unsuitable, Issues}}) ->
     #{
-        name => Name,
+        name => json_text(Name),
         vhost => VHost,
         compatible => false,
         issues => [format_issue(I) || I <- Issues]

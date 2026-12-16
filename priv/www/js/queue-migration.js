@@ -371,6 +371,7 @@ function fmt_issue_type(type) {
         'lazy_mode': 'Lazy Mode',
         'overflow_behavior': 'Overflow Behavior',
         'unsuitable_overflow': 'Unsuitable Overflow',
+        'unsynchronized': 'Unsynchronized Mirrors',
         'too_many_queues': 'Too Many Queues'
     };
     return typeMap[type] || type;
