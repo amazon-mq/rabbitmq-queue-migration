@@ -9,6 +9,9 @@ endef
 
 DEPS = rabbit_common rabbit rabbitmq_management rabbitmq_aws
 TEST_DEPS = rabbitmq_ct_helpers rabbitmq_ct_client_helpers meck
+# erlang.mk's package index fetches meck's master branch, which no longer
+# exists; pin a release instead.
+dep_meck = git https://github.com/eproxus/meck v1.2.1
 
 PLT_APPS += mnesia rabbitmq_shovel
 
