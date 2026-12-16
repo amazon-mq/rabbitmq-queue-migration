@@ -17,6 +17,13 @@
 -define(START_LOCK_RETRIES, 3).
 %% Shovel completion stability check iterations
 -define(SHOVEL_STABILITY_ITERATIONS, 15).
+%% Long enough for rabbitmq_shovel to stop a shovel while other shovels hold
+%% its global lock.
+-ifdef(TEST).
+-define(CLEAR_SHOVELS_TIMEOUT_MS, 1000).
+-else.
+-define(CLEAR_SHOVELS_TIMEOUT_MS, 600000).
+-endif.
 %% Long enough for rabbitmq_aws to make and retry a DeleteSnapshot request.
 -define(PREPARATION_CLEANUP_TIMEOUT_MS, 60000).
 %% How long, after a node fails preparation, to wait for the others to finish
@@ -1311,6 +1318,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
     {ok, Status} = rqm_db:update_queue_status_started(Resource, MigrationId, TotalMessageCount),
 
     Fun = fun() ->
+        ok = kill_child_with_worker(PPid, self()),
         % Note:
         % In testing, it has been observed that some shovels exit with the following reason
         % when they are stopping:
@@ -1403,7 +1411,6 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
                 end
             catch
                 CrashClass:CrashReason:CrashStack ->
-                    % A crash here would kill the linked worker before it reports.
                     PPid !
                         {
                             self(),
@@ -1412,13 +1419,12 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
                                 Resource, MigrationId, Status, CrashClass, CrashReason, CrashStack
                             )
                         }
-            end,
-        unlink(PPid)
+            end
     end,
 
     ?LOG_DEBUG("rqm: spawning worker process for ~ts", [rabbit_misc:rs(Resource)]),
     % Note: must be in its own process to handle ra event messages
-    CPid = spawn_link(Fun),
+    {CPid, MRef} = spawn_monitor(Fun),
     ?LOG_DEBUG(
         "rqm: waiting for worker completion for ~ts (timeout: ~w retries)",
         [rabbit_misc:rs(Resource), rqm_config:queue_migration_timeout_retries()]
@@ -1428,8 +1434,10 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             wait_for_migration(CPid, Ref, Resource, rqm_config:queue_migration_timeout_retries())
         of
             {error, _, timeout} = Timeout -> stop_child(CPid, Ref, Timeout);
+            {child_exited, ExitReason} -> child_exited(Resource, MigrationId, Status, ExitReason);
             Reported -> Reported
         end,
+    true = erlang:demonitor(MRef, [flush]),
 
     case Result of
         {ok, _QueueResource, QueueName} ->
@@ -1455,6 +1463,74 @@ worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ?LOG_ERROR("~tp", [Stack]),
     ok = fail_queue(Resource, MigrationId, Status, Class, Reason, Stack),
     {error, Resource, {Class, Reason, Stack}}.
+
+%% The child ended without reporting, killed by an exit signal: it has not
+%% marked the queue failed, and it did not clear the shovel it may have been
+%% running, which would otherwise go on moving messages once listeners are
+%% resumed.
+child_exited(Resource, MigrationId, Status, Reason) ->
+    ?LOG_ERROR(
+        "rqm: worker for ~ts (migration ~s) exited without reporting: ~tp",
+        [rabbit_misc:rs(Resource), format_migration_id(MigrationId), Reason]
+    ),
+    ok = clear_migration_shovels(Resource),
+    ok = fail_queue(Resource, MigrationId, Status, exit, Reason, []),
+    {error, Resource, {exit, Reason, []}}.
+
+%% Never raises: the caller must still report to the gatherer. Each shovel is
+%% cleared in a short-lived process of its own: stopping a shovel takes a
+%% global lock that a failed stop can leave held, and global releases it only
+%% when its holder exits, which a pool worker does not. A clear that takes too
+%% long is left to finish rather than killed: killed after deleting the
+%% shovel's parameter, it would leave the shovel running with nothing left to
+%% find it by.
+clear_migration_shovels(Resource) ->
+    lists:foreach(
+        fun(Phase) -> clear_migration_shovel(Resource, Phase) end,
+        [phase_one, phase_two]
+    ).
+
+clear_migration_shovel(Resource, Phase) ->
+    {Pid, MRef} = spawn_monitor(fun() -> clear_migration_shovel_now(Resource, Phase) end),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    after ?CLEAR_SHOVELS_TIMEOUT_MS ->
+        true = erlang:demonitor(MRef, [flush]),
+        ?LOG_ERROR("rqm: still clearing the ~ts migration shovel of ~ts, continuing", [
+            Phase, rabbit_misc:rs(Resource)
+        ])
+    end,
+    ok.
+
+clear_migration_shovel_now(#resource{virtual_host = VHost} = Resource, Phase) ->
+    ShovelName = create_migration_shovel_name(Resource, Phase),
+    try
+        case rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+            not_found -> ok;
+            _ -> rqm_shovel:cleanup(ShovelName, VHost)
+        end
+    catch
+        Class:Reason ->
+            ?LOG_ERROR("rqm: could not clear shovel ~ts: ~tp:~tp", [
+                ShovelName, Class, Reason
+            ])
+    end.
+
+%% The child is monitored, not linked: an exit signal that kills it then
+%% cannot also kill the worker before it reports. The child must still not
+%% outlive the worker, as it did not when they were linked, so it starts this
+%% guard before anything else; a worker already gone is reported to the guard
+%% at once.
+kill_child_with_worker(PPid, CPid) ->
+    _ = spawn(fun() ->
+        PMRef = erlang:monitor(process, PPid),
+        CMRef = erlang:monitor(process, CPid),
+        receive
+            {'DOWN', PMRef, process, PPid, _} -> exit(CPid, kill);
+            {'DOWN', CMRef, process, CPid, _} -> ok
+        end
+    end),
+    ok.
 
 %% Kills a child that did not report in time. A child can report just before
 %% it is killed; that result is used, and taking it out of the mailbox matters
@@ -1517,10 +1593,18 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ?LOG_DEBUG("rqm: migration ~tp status updated to rollback_pending", [MigrationId]),
     ok.
 
+%% Waits Retries times queue_migration_timeout_ms for the child's result.
+%% Other messages do not extend a wait. The child's result arrives before its
+%% 'DOWN', so a 'DOWN' first means it never reported.
 wait_for_migration(_CPid, _Ref, Resource, 0) ->
     ?LOG_ERROR("rqm: final do_migration timeout!"),
     {error, Resource, timeout};
-wait_for_migration(CPid, Ref, Resource, Retries0) ->
+wait_for_migration(CPid, Ref, Resource, Retries) ->
+    Deadline = erlang:monotonic_time(millisecond) + rqm_config:queue_migration_timeout_ms(),
+    wait_for_migration(CPid, Ref, Resource, Retries, Deadline).
+
+wait_for_migration(CPid, Ref, Resource, Retries0, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
         {CPid, Ref, {ok, QueueResource, QName}} ->
             ?LOG_DEBUG("rqm: migrated queue ~tp", [QName]),
@@ -1531,10 +1615,12 @@ wait_for_migration(CPid, Ref, Resource, Retries0) ->
         {CPid, Ref, {aborted, QueueResource, Reason}} ->
             ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
             {aborted, QueueResource, Reason};
+        {'DOWN', _MRef, process, CPid, Reason} ->
+            {child_exited, Reason};
         Other ->
             ?LOG_DEBUG("rqm: handled other message: ~tp", [Other]),
-            wait_for_migration(CPid, Ref, Resource, Retries0)
-    after rqm_config:queue_migration_timeout_ms() ->
+            wait_for_migration(CPid, Ref, Resource, Retries0, Deadline)
+    after Timeout ->
         Retries1 = Retries0 - 1,
         ?LOG_ERROR("rqm: do_migration timeout, retrying. Retries remaining: ~B", [Retries1]),
         wait_for_migration(CPid, Ref, Resource, Retries1)
