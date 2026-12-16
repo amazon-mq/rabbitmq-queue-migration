@@ -208,6 +208,8 @@
     unchecked_node_passes_snapshot_check_test/1,
     migration_error_with_non_latin1_queue_name_test/1,
     missing_data_volume_test/1,
+    snapshots_in_progress_checks_data_volume_test/1,
+    snapshots_in_progress_skipped_without_data_volume_test/1,
     status_json_converts_latin1_error_test/1,
     status_json_converts_latin1_queue_name_test/1,
 
@@ -530,6 +532,8 @@ groups() ->
             unchecked_node_passes_snapshot_check_test,
             migration_error_with_non_latin1_queue_name_test,
             missing_data_volume_test,
+            snapshots_in_progress_checks_data_volume_test,
+            snapshots_in_progress_skipped_without_data_volume_test,
             status_json_converts_latin1_error_test,
             status_json_converts_latin1_queue_name_test,
             unsynchronized_queues_message_keeps_unicode_test
@@ -1981,6 +1985,52 @@ missing_data_volume_test(_Config) ->
     ),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
 
+%% The in-progress check must look up the snapshots of the data volume, not
+%% the root volume listed before it, and report a pending one.
+snapshots_in_progress_checks_data_volume_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    Snapshots = rabbitmq_aws_xml:parse(
+        "<DescribeSnapshotsResponse><snapshotSet><item><snapshotId>snap-1</snapshotId>"
+        "<volumeId>vol-data</volumeId><status>pending</status><progress>10%</progress>"
+        "</item></snapshotSet></DescribeSnapshotsResponse>"
+    ),
+    Volumes = describe_volumes_response([
+        describe_volumes_item("vol-root", "/dev/xvda", [{"Name", "root-disk"}]),
+        describe_volumes_item("vol-data", "/dev/sdh", [{"Name", "my-cluster"}])
+    ]),
+    ok = meck:expect(rabbitmq_aws, api_get_request, fun
+        ("ec2", "/?Action=DescribeVolumes" ++ _) -> {ok, Volumes};
+        ("ec2", "/?Action=DescribeSnapshots" ++ _) -> {ok, Snapshots}
+    end),
+    ?assertEqual(
+        {error,
+            {snapshot_in_progress, #{
+                volume_id => "vol-data", snapshot_id => "snap-1", state => "pending"
+            }}},
+        rqm_snapshot:check_no_snapshots_in_progress()
+    ),
+    SnapshotsPath = meck:capture(last, rabbitmq_aws, api_get_request, '_', 2),
+    ?assertMatch(
+        "/?Action=DescribeSnapshots&Filter.1.Name=volume-id&Filter.1.Value.1=vol-data&" ++ _,
+        SnapshotsPath
+    ).
+
+%% Without a data volume at the configured device there is nothing to check:
+%% the check passes and sends no DescribeSnapshots.
+snapshots_in_progress_skipped_without_data_volume_test(_Config) ->
+    mock_ebs_instance(
+        [describe_volumes_item("vol-root", "/dev/xvda", [{"Name", "root-disk"}])],
+        {error, unexpected}
+    ),
+    ?assertEqual(ok, rqm_snapshot:check_no_snapshots_in_progress()),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+
+describe_volumes_response(VolumeItems) ->
+    rabbitmq_aws_xml:parse(
+        "<DescribeVolumesResponse><volumeSet>" ++ lists:append(VolumeItems) ++
+            "</volumeSet></DescribeVolumesResponse>"
+    ).
+
 %% Mock an EC2 instance with a root volume listed before the RabbitMQ data
 %% volume, and have CreateSnapshot return PostResult.
 mock_ebs_instance(PostResult) ->
@@ -1995,10 +2045,7 @@ mock_ebs_instance(PostResult) ->
 mock_ebs_instance(VolumeItems, PostResult) ->
     ok = application:set_env(rabbitmq_queue_migration, snapshot_mode, ebs),
     ok = application:set_env(rabbitmq_queue_migration, ebs_volume_device, "/dev/sdh"),
-    DescribeVolumes = rabbitmq_aws_xml:parse(
-        "<DescribeVolumesResponse><volumeSet>" ++ lists:append(VolumeItems) ++
-            "</volumeSet></DescribeVolumesResponse>"
-    ),
+    DescribeVolumes = describe_volumes_response(VolumeItems),
     ok = meck:new(rabbitmq_aws_config, [no_link]),
     ok = meck:expect(rabbitmq_aws_config, region, fun() -> {ok, "us-east-1"} end),
     ok = meck:expect(rabbitmq_aws_config, instance_id, fun() -> {ok, "i-1"} end),
