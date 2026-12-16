@@ -718,15 +718,7 @@ check_eligible_queue_count(
             undefined ->
                 AllQueues;
             _ ->
-                Filtered = rqm_util:filter_by_queue_names(AllQueues, QueueNames),
-                %% This check runs on the coordinator over the cluster-wide queue
-                %% set, so a specified name that matches nothing here is genuinely
-                %% not found anywhere in the cluster and is worth a single warning.
-                %% Warn only for an actual migration: a migration start runs this
-                %% chain twice (a synchronous validation_only pass, then the
-                %% migration), and warning in both would double-log.
-                warn_unmatched_queue_names(Mode, Filtered, QueueNames),
-                Filtered
+                rqm_util:filter_by_queue_names(AllQueues, QueueNames)
         end,
     Eligible = exclude_skipped(FilteredQueues, UnsuitableQueues),
     %% Used only when no queue is eligible, so every filtered queue is unsuitable.
@@ -734,8 +726,16 @@ check_eligible_queue_count(
     case Eligible of
         [_ | _] ->
             case check_queue_count(length(Eligible), BatchSize, QueueNames) of
-                ok -> {ok, Opts};
-                {error, _} = Error -> Error
+                ok ->
+                    %% This check runs on the coordinator over the cluster-wide
+                    %% queue set, so a specified name that matches nothing here
+                    %% is not found anywhere in the cluster and is worth a single
+                    %% warning. Warn only for a start that passed every check,
+                    %% not for /check or a refused start.
+                    warn_unmatched_queue_names(Mode, FilteredQueues, QueueNames),
+                    {ok, Opts};
+                {error, _} = Error ->
+                    Error
             end;
         [] when QueueNames =/= undefined, Unsuitable =:= [] ->
             {error,
@@ -786,12 +786,14 @@ check_queue_count(EligibleCount, BatchSize, QueueNames) ->
 %% @doc Warn about specified queue names that match no queue in the cluster-wide
 %% set. Only call this from a coordinator context that sees all queues; a
 %% per-node caller cannot distinguish "not found anywhere" from "hosted
-%% elsewhere". Warn only in migration mode: a migration start runs the check
-%% chain twice (validation_only, then migration), so warning in both double-logs.
+%% elsewhere". Warn only in migration mode, not for /check, and only for a
+%% start that passed the check.
 -spec warn_unmatched_queue_names(
-    validation_only | migration, [amqqueue:amqqueue()], [binary()]
+    validation_only | migration, [amqqueue:amqqueue()], undefined | [binary()]
 ) -> ok.
 warn_unmatched_queue_names(validation_only, _FilteredQueues, _QueueNames) ->
+    ok;
+warn_unmatched_queue_names(migration, _FilteredQueues, undefined) ->
     ok;
 warn_unmatched_queue_names(migration, FilteredQueues, QueueNames) ->
     FoundNames = [

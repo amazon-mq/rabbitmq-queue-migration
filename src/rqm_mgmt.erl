@@ -214,15 +214,10 @@ accept_migration_start(VHost, ReqData, {EndpointType, Context} = ContextArg) ->
     end.
 
 start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
-    % First, run validation synchronously to catch errors before spawning
-    % rqm:start/1 runs the whole validation chain again before it creates the
-    % migration record, so every check runs twice per start, including the
-    % EC2 calls in snapshot_permitted (#123).
-    case rqm:validate_migration(Opts0) of
-        ok ->
-            MigrationId = rqm_util:generate_migration_id(),
-            Opts1 = Opts0#{migration_id => MigrationId},
-            spawn(rqm, start, [Opts1]),
+    % Validation runs once, before the reply; the migration then starts in the
+    % background with the validated options (#123).
+    case rqm:validate_and_start(Opts0) of
+        {ok, MigrationId} ->
             Json = rabbit_json:encode(#{
                 migration_id => rqm_util:format_migration_id(MigrationId),
                 status => <<"started">>

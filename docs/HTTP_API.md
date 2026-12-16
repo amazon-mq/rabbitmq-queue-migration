@@ -215,6 +215,8 @@ The body is optional. An empty body means the defaults. Any other body must be a
 
 > [!NOTE]
 > The migration runs asynchronously. Use the returned `migration_id` with the `/api/queue-migration/status/:migration_id` endpoint to monitor progress.
+>
+> The checks run once, before this response. A start while another migration is running, or while another start is being checked, is refused with `400` (see [Migration Already Running](#error-handling)). A start holds the migration lock from before its checks until its migration holds it, so no other migration can run in between, and `GET /api/queue-migration/status` reports `in_progress` while a start is being checked. A migration keeps the migration lock until it has fully finished, which can be minutes after its status shows `interrupted` or `rollback_pending` and is a moment after any other final state, so wait for `GET /api/queue-migration/status` to report `not_running` before starting another. After a failed preparation, the plugin waits up to 10 minutes more for the nodes still preparing, then up to a minute to clean up, and leaves in place any snapshot a node finishes later (see [SNAPSHOTS.md](SNAPSHOTS.md)). If the migration cannot take the lock after all, which needs a node to join the cluster during the checks, the returned id is recorded as a `failed` migration with the error `Not started: another migration is in progress`.
 
 **Error Responses:**
 
@@ -349,7 +351,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
 **Response Fields:**
 - `status` - Overall system status:
   - `not_running` - No active migration
-  - `in_progress` - Migration currently running
+  - `in_progress` - A migration is running, or a start is being checked
 - `version` - The plugin's deployed version. For a tagged release this matches the release tag (e.g. `1.2.1`); untagged/dirty builds carry a commit/`+dirty` suffix.
 - `migrations` - Array of migration records (most recent first)
 
@@ -881,7 +883,7 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
   "reason": "Migration validation failed: in_progress"
 }
 ```
-**Action:** Wait for current migration to complete or check its status.
+**Action:** Wait for the current migration to complete, or for the start being checked to finish, or check its status.
 
 **Validation Failed:**
 ```json

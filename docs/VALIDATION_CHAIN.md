@@ -43,17 +43,19 @@ given.
 
 ### Terminal Behavior (Step 14)
 
-The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the end of the chain. It has different behavior based on mode:
+The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the end of the chain. The chain never starts a migration, in either mode:
 
-**Validation Mode (`validation_only`):**
-- Returns `ok` if eligible queues exist
+- Returns `{ok, Nodes, Opts}` if eligible queues exist, with the validated options (including the `unsuitable_queues` found)
 - Returns `{error, no_eligible_queues}` if none; with `queue_names`, `{error, no_matching_queues}` if no named queue exists, or `{error, unsuitable_named_queues}` if every named queue is unsuitable
 - Returns `{error, too_many_queues}` if the run would migrate more than `max_queues_for_migration` queues
-- Does NOT start migration
 
-**Migration Mode (`migration`):**
-- Calls `start_migration/2` to begin migration
-- Returns result of migration
+The callers decide what to do with the result:
+
+- `rqm:validate_migration/1` (`validation_only` mode) returns `ok`.
+- `rqm:start/1` (`migration` mode) starts the migration with the validated options.
+- `rqm:validate_and_start/1` (`migration` mode), used by `POST /start`, takes the migration lock, refusing with `{error, in_progress}` while a migration or another start holds it, then runs the chain once, returns the new migration id and starts the migration in the background with the validated options. It keeps the lock until the migration holds it, so no other migration can make the checks stale. If the migration cannot take the lock after all, a failed migration is recorded under that id (#123).
+
+The mode only decides whether `check_eligible_queue_count` warns about `queue_names` that match no queue: it warns in `migration` mode only, so `/check` does not.
 
 ### Code Flow
 
@@ -72,12 +74,9 @@ handle_check_shovel_plugin(ok, Opts) ->
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
     handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes).
 
-% Mode-dependent terminal behavior
-handle_check_eligible_queue_count({ok, #migration_opts{mode = validation_only}}, _Nodes) ->
-    ok;
-handle_check_eligible_queue_count({ok, #migration_opts{vhost = VHost} = Opts}, Nodes) ->
-    MigrationResult = start_migration(Nodes, Opts),
-    handle_migration_result(MigrationResult, VHost);
+% Terminal result, the same in both modes
+handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
+    {ok, Nodes, Opts};
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
 ```
@@ -102,9 +101,8 @@ cluster_partitions -> eligible_queue_count -> queue_suitability -> ... -> cluste
 **What happened:** Removed the mode check from `handle_check_eligible_queue_count`, causing validation to start actual migrations.
 
 **How to avoid:**
-- `handle_check_eligible_queue_count` MUST check mode
-- Validation mode returns `ok`
-- Migration mode starts migration
+- The chain no longer starts migrations: `handle_check_eligible_queue_count` returns `{ok, Nodes, Opts}` in both modes, and only `rqm:start/1` and `rqm:validate_and_start/1` start one
+- Do not start a migration from inside the chain
 
 ### Mistake 3: Breaking the Chain
 
@@ -191,8 +189,8 @@ validation_checks() ->
 run_validation_chain(Opts) ->
     run_validation_chain(validation_checks(), Opts, []).
 
-run_validation_chain([], Opts, _Nodes) ->
-    {ok, Opts};
+run_validation_chain([], Opts, Nodes) ->
+    {ok, Nodes, Opts};
 run_validation_chain([{CheckName, CheckFun} | Rest], Opts, Nodes) ->
     case apply_check(CheckFun, Opts) of
         ok ->
@@ -206,12 +204,9 @@ run_validation_chain([{CheckName, CheckFun} | Rest], Opts, Nodes) ->
             Error
     end.
 
-% After chain completes, check mode and start migration if appropriate
-finalize_validation({ok, Opts}, Nodes) ->
-    case Opts#migration_opts.mode of
-        validation_only -> ok;
-        migration -> start_migration(Nodes, Opts)
-    end.
+% The chain only validates: it returns {ok, Nodes, Opts} and the caller
+% (rqm:start/1, rqm:validate_migration/1 or rqm:validate_and_start/1)
+% decides whether to start the migration.
 ```
 
 ### Benefits of Refactor
@@ -221,7 +216,6 @@ finalize_validation({ok, Opts}, Nodes) ->
 3. **Can't create loops** - Linear list prevents cycles
 4. **Easy to modify** - Add/remove/reorder checks in the list
 5. **Testable** - Can test chain execution independently
-6. **Mode handling** - Centralized in `finalize_validation`
 
 ### Implementation Plan
 
@@ -235,7 +229,7 @@ finalize_validation({ok, Opts}, Nodes) ->
 ## Rules for Future Modifications
 
 1. **NEVER add `eligible_queue_count` to the middle of the chain**
-2. **ALWAYS check mode in terminal handler**
+2. **NEVER start a migration from inside the chain**
 3. **DRAW the chain on paper before modifying**
 4. **TEST both validation and migration modes after changes**
 5. **When in doubt, ask before implementing**
@@ -245,7 +239,7 @@ finalize_validation({ok, Opts}, Nodes) ->
 After modifying the validation chain, test:
 
 - [ ] Validation mode returns ok without starting migration
-- [ ] Migration mode starts migration after validation
+- [ ] `rqm:start/1` and `rqm:validate_and_start/1` start the migration after validation
 - [ ] Each check can fail and stop the chain
 - [ ] skip_unsuitable_queues updates Opts correctly
 - [ ] No infinite loops (validation completes in reasonable time)

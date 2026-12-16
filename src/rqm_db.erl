@@ -17,6 +17,7 @@
 %% Migration record operations
 -export([
     create_migration/6,
+    create_not_started_migration/5,
     update_migration_status/2,
     update_migration_failed/2,
     update_migration_error/2,
@@ -127,6 +128,40 @@ create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCou
     },
     mnesia:dirty_write(MigrationRecord),
     {ok, MigrationRecord}.
+
+%% @doc Record a migration that was validated but never started, already
+%% failed with Error. Writes nothing if a migration with this id exists: two
+%% starts on one node can be given the same id, and the one that started must
+%% keep its record.
+-spec create_not_started_migration(term(), binary(), boolean(), undefined | float(), binary()) ->
+    ok | {error, exists}.
+create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance, Error) ->
+    Now = os:timestamp(),
+    F = fun() ->
+        case mnesia:read(queue_migration, MigrationId, write) of
+            [_] ->
+                {error, exists};
+            [] ->
+                mnesia:write(#queue_migration{
+                    id = MigrationId,
+                    vhost = VHost,
+                    started_at = Now,
+                    completed_at = Now,
+                    total_queues = 0,
+                    completed_queues = 0,
+                    skipped_queues = 0,
+                    status = failed,
+                    error = Error,
+                    snapshots = [],
+                    skip_unsuitable_queues = SkipUnsuitableQueues,
+                    tolerance = Tolerance
+                })
+        end
+    end,
+    case mnesia:transaction(F) of
+        {atomic, Result} -> Result;
+        {aborted, Reason} -> error({migration_create_aborted, MigrationId, Reason})
+    end.
 
 %% @doc Update migration status
 -spec update_migration_status(term(), migration_status()) ->

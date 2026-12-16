@@ -11,6 +11,10 @@
 -include_lib("rabbit/include/amqqueue.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
+%% A status read takes the migration lock for a moment, so a start retries
+%% briefly before deciding that a migration holds it; global backs off for up
+%% to a quarter, half and one second.
+-define(START_LOCK_RETRIES, 3).
 %% Shovel completion stability check iterations
 -define(SHOVEL_STABILITY_ITERATIONS, 15).
 %% Long enough for rabbitmq_aws to make and retry a DeleteSnapshot request.
@@ -22,6 +26,7 @@
 -export([
     start/1,
     validate_migration/1,
+    validate_and_start/1,
     status/0,
     get_rollback_pending_migration_json/0,
     start_migration_preparation_on_node/2,
@@ -41,7 +46,8 @@
     clean_up_preparation_snapshots/1,
     do_migration/3,
     wait_for_migration/4,
-    stop_child/3
+    stop_child/3,
+    run_validated_migration/4
 ]).
 -endif.
 
@@ -50,13 +56,13 @@
 start(OptsMap) when is_map(OptsMap) ->
     try
         Opts = build_migration_opts(migration, OptsMap),
-        pre_migration_validation(shovel_plugin, Opts)
+        case pre_migration_validation(shovel_plugin, Opts) of
+            {ok, Nodes, ValidatedOpts} -> run_migration(Nodes, ValidatedOpts);
+            {error, _} = Error -> Error
+        end
     catch
         Class:Reason:Stack ->
-            ?LOG_ERROR("rqm: exception in ~tp", [?MODULE]),
-            ?LOG_ERROR(" - class ~tp", [Class]),
-            ?LOG_ERROR(" - rsn ~tp", [Reason]),
-            ?LOG_ERROR("~tp", [Stack]),
+            log_start_exception(Class, Reason, Stack),
             {error, {exception, Class, Reason}}
     end.
 
@@ -65,7 +71,58 @@ start(OptsMap) when is_map(OptsMap) ->
 %% ok if validation passes, or {error, Reason} if validation fails.
 validate_migration(OptsMap) when is_map(OptsMap) ->
     Opts = build_migration_opts(validation_only, OptsMap),
-    pre_migration_validation(shovel_plugin, Opts).
+    case pre_migration_validation(shovel_plugin, Opts) of
+        {ok, _Nodes, _Opts} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+%% @doc Refuse a start while a migration is running, otherwise validate once
+%% and start the migration in the background with the validated options. The
+%% start holds the migration lock from before its checks until the migration
+%% holds it, so no other migration can run in between and make the checks
+%% stale. The returned id is the migration's: if the migration cannot take the
+%% lock after all, a failed migration is recorded under it, so its status can
+%% be read.
+-spec validate_and_start(map()) -> {ok, term()} | {error, term()}.
+validate_and_start(OptsMap) when is_map(OptsMap) ->
+    LockId = {?MODULE, make_ref()},
+    case global:set_lock(LockId, [node() | nodes()], ?START_LOCK_RETRIES) of
+        false ->
+            ?LOG_WARNING("rqm: already in progress."),
+            {error, in_progress};
+        true ->
+            try
+                validate_and_hand_off(LockId, OptsMap)
+            after
+                global:del_lock(LockId)
+            end
+    end.
+
+validate_and_hand_off(LockId, OptsMap) ->
+    Opts = build_migration_opts(migration, OptsMap),
+    case pre_migration_validation(shovel_plugin, Opts) of
+        {ok, Nodes, ValidatedOpts} ->
+            MigrationId = rqm_util:generate_migration_id(),
+            StartOpts = ValidatedOpts#migration_opts{migration_id = MigrationId},
+            Self = self(),
+            Ref = make_ref(),
+            {Pid, MRef} = spawn_monitor(fun() ->
+                run_validated_migration(LockId, Nodes, StartOpts, fun() ->
+                    Self ! {Ref, lock_taken},
+                    ok
+                end)
+            end),
+            %% Keep this start's hold on the lock until the migration has its
+            %% own, so that the lock is never free in between.
+            receive
+                {Ref, lock_taken} -> ok;
+                {'DOWN', MRef, process, Pid, _} -> ok
+            end,
+            erlang:demonitor(MRef, [flush]),
+            {ok, MigrationId};
+        {error, _} = Error ->
+            Error
+    end.
 
 status() ->
     Id = {?MODULE, self()},
@@ -336,16 +393,75 @@ handle_check_cluster_partitions({error, partitions_detected}, _Opts) ->
     ?LOG_ERROR("rqm: cluster partitions detected. Resolve partitions before migration."),
     {error, partitions_detected}.
 
-handle_check_eligible_queue_count({ok, #migration_opts{mode = validation_only}}, _Nodes) ->
-    ok;
-handle_check_eligible_queue_count({ok, #migration_opts{vhost = VHost} = Opts}, Nodes) ->
-    MigrationResult = start_migration(Nodes, Opts),
-    handle_migration_result(MigrationResult, VHost);
+handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
+    {ok, Nodes, Opts};
 handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_too_many_queues_error(Details)]),
     Error;
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
+
+run_migration(Nodes, #migration_opts{vhost = VHost} = Opts) ->
+    handle_migration_result(start_migration(Nodes, Opts), VHost).
+
+%% The migration takes the lock under the same requester id as the start
+%% that validated it, which still holds it, then tells the start it may let
+%% go. It retries like the start, which matters only on a node that joined
+%% after the start took the lock: the start's own hold never blocks it. If it
+%% still cannot take the lock, it records a failed migration before letting
+%% the start go, so that the id the start endpoint returns has a status.
+run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, LetStartGo) ->
+    try
+        case global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES) of
+            true ->
+                LetStartGo(),
+                handle_migration_result(start_with_lock(LockId, Nodes, Opts), VHost);
+            false ->
+                Result = record_not_started(Opts),
+                LetStartGo(),
+                Result
+        end
+    catch
+        Class:Reason:Stack ->
+            log_start_exception(Class, Reason, Stack),
+            {error, {exception, Class, Reason}}
+    end.
+
+record_not_started(
+    #migration_opts{
+        vhost = VHost,
+        migration_id = MigrationId,
+        skip_unsuitable_queues = SkipUnsuitableQueues,
+        tolerance = Tolerance
+    }
+) ->
+    ?LOG_ERROR("rqm: migration ~s not started: another migration is in progress", [
+        format_migration_id(MigrationId)
+    ]),
+    case
+        rqm_db:create_not_started_migration(
+            MigrationId,
+            VHost,
+            SkipUnsuitableQueues,
+            Tolerance,
+            <<"Not started: another migration is in progress">>
+        )
+    of
+        ok ->
+            ok;
+        {error, exists} ->
+            ?LOG_WARNING(
+                "rqm: migration ~s already has a record; leaving it as it is",
+                [format_migration_id(MigrationId)]
+            )
+    end,
+    {error, in_progress}.
+
+log_start_exception(Class, Reason, Stack) ->
+    ?LOG_ERROR("rqm: exception in ~tp", [?MODULE]),
+    ?LOG_ERROR(" - class ~tp", [Class]),
+    ?LOG_ERROR(" - rsn ~tp", [Reason]),
+    ?LOG_ERROR("~tp", [Stack]).
 
 handle_migration_result(ok, VHost) ->
     ?LOG_INFO("rqm: completed successfully for vhost ~ts", [VHost]);
