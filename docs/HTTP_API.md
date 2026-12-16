@@ -749,7 +749,7 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 - `memory_usage` - Memory usage within configured threshold
 - `snapshot_not_in_progress` - No EBS snapshots currently in progress
 - `plugin_ready_on_all_nodes` - The queue migration plugin is ready on every running node
-- `snapshot_permitted` - In `ebs` mode, EC2 permits each node's snapshot (a DryRun request)
+- `snapshot_permitted` - In `ebs` mode, EC2 permits each node's snapshot (a DryRun request), and each node's data volume is found at `ebs_volume_device`
 - `cluster_partitions` - All cluster nodes running and booted, with no partitions
 - `queue_count` - At least one queue to migrate, and no more than `max_queues_for_migration`
 

@@ -246,6 +246,21 @@ This leaves queues alone. If the plugin does not come back, restart RabbitMQ on 
 
 ---
 
+### EBS Data Volume Not Found
+
+**Error:** `The EBS data volume to snapshot was not found on N node(s)`
+
+**Cause:** In `ebs` snapshot mode, each node looks up its RabbitMQ data volume with `DescribeVolumes` before a migration starts. EC2 listed the instance's volumes, but none, or more than one, has the device set in `queue_migration.ebs_volume_device`, so the real snapshot would fail too. The reason is shown for each listed node:
+
+- `no attached EBS volume has device ...`: the setting does not match the device name EC2 reports for the data volume's attachment. EC2 reports the name the volume was attached with, such as `/dev/sdh`, not the NVMe name the operating system shows, such as `/dev/nvme1n1`.
+- `N attached EBS volumes have device ...`: more than one attached volume reports that device name. The plugin snapshots exactly one volume.
+
+**Solution:** Set `queue_migration.ebs_volume_device` in `rabbitmq.conf` on the listed nodes to the device name that `aws ec2 describe-volumes --filters Name=attachment.instance-id,Values=<instance-id>` shows for the data volume, or use another [snapshot mode](SNAPSHOTS.md). The setting is read from `rabbitmq.conf` when the node starts, so restart each changed node, then start the migration again. Nothing was disconnected: the check runs before migration preparation.
+
+Other volume discovery failures, such as no instance ID from the instance metadata service or no volumes listed at all, can be transient. They are logged as warnings and do not block a start.
+
+---
+
 ### Network Partition Detected
 
 **Error:** `partitions_detected`

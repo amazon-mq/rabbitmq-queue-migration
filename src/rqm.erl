@@ -470,6 +470,11 @@ handle_check_snapshot_permitted(
     {error, {snapshot_not_permitted_on_nodes, Nodes}} = Error, _Opts
 ) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_snapshot_not_permitted_error(Nodes)]),
+    Error;
+handle_check_snapshot_permitted(
+    {error, {data_volume_not_found_on_nodes, NotFound}} = Error, _Opts
+) ->
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_data_volume_not_found_error(NotFound)]),
     Error.
 
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
