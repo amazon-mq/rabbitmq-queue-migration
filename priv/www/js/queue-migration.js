@@ -160,10 +160,10 @@ $(document).ready(function() {
                 $('#batch_limited').prop('checked', true);
             }
             $('#batch_size').val(savedSize);
-            // With no saved vhost, select / if it is listed. A saved vhost may
-            // have been deleted since: select no vhost then, so that checking
-            // or starting asks the user to pick one rather than using a vhost
-            // they did not choose.
+            // With no saved vhost, select / if it is listed. Otherwise select
+            // no vhost, so that checking or starting asks the user to pick one
+            // rather than using a vhost they did not choose: a saved vhost may
+            // have been deleted since, and so may /.
             var wantedVhost = savedVhost === null ? '/' : savedVhost;
             var vhostOption = $('#migration-vhost').find('option').filter(function() {
                 return this.value === wantedVhost;
@@ -173,6 +173,8 @@ $(document).ready(function() {
             } else if (savedVhost !== null) {
                 $('#migration-vhost').prop('selectedIndex', -1)
                     .data('rqm-missing-vhost', savedVhost);
+            } else {
+                $('#migration-vhost').prop('selectedIndex', -1);
             }
             $('#skip_unsuitable_queues').prop('checked', savedSkip);
             $('#batch_order').val(savedOrder);
@@ -214,8 +216,8 @@ function rqm_selected_vhost() {
         if (select.find('option').length === 0) {
             show_popup('warn', 'No virtual host is available to check or migrate.');
         } else if (typeof missing === 'string') {
-            show_popup('warn', 'The virtual host ' + fmt_escape_html(missing) +
-                       ' selected earlier no longer exists. Select a virtual host.');
+            show_popup('warn', 'The saved virtual host ' + fmt_escape_html(missing) +
+                       ' is not in the list. Select a virtual host.');
         } else {
             show_popup('warn', 'Select a virtual host.');
         }
