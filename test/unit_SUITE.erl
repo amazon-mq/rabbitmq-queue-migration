@@ -3247,8 +3247,9 @@ queue_completed_as_budget_ends_reported_completed_test(_Config) ->
     true = ets:delete(rqm_test_child).
 
 %% The child marks its queue failed, then the budget ends before it reports.
-%% The queue keeps the child's error rather than a bare timeout, and the
-%% migration is still marked rollback_pending (#260).
+%% The queue keeps the child's error rather than a bare timeout, the worker
+%% reports that error, and the migration is still marked rollback_pending
+%% (#260).
 queue_failed_as_budget_ends_keeps_its_error_test(_Config) ->
     mock_worker_db(),
     rqm_test_child = ets:new(rqm_test_child, [public, named_table]),
@@ -3279,7 +3280,14 @@ queue_failed_as_budget_ends_keeps_its_error_test(_Config) ->
     ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
     ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
-    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    %% The child's error is what the worker reports, so the migration's final
+    %% error names it rather than the timeout.
+    Reported = run_worker(Resource),
+    ?assertEqual([{error, Resource, <<"error: boom">>}], Reported),
+    ?assertEqual(
+        <<"Migration failed: 1 error(s), 0 aborted. Rollback pending. First error: q - error: boom">>,
+        rqm:format_migration_error(error, {migration_failed_rollback_pending, {errors, Reported}})
+    ),
     ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(
         1, meck:num_calls(rqm_db, update_migration_rollback_pending, ['_', <<"error: boom">>])
