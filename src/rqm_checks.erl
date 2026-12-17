@@ -23,6 +23,7 @@
     cluster_check_results/0,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
+    orphans_detectable/1,
     check_plugin_ready_on_all_nodes/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
@@ -123,15 +124,25 @@ check_no_rollback_pending() ->
     check_no_rollback_pending(false).
 
 check_no_orphaned_in_progress(LockHeld) ->
-    case LockHeld orelse rqm:status() =:= {ok, not_running} of
-        false ->
+    case rqm_db:get_in_progress_migrations() of
+        [] ->
             ok;
-        true ->
-            case rqm_db:get_in_progress_migrations() of
-                [] -> ok;
-                Migrations -> {error, {orphaned_in_progress, unresolved_migrations(Migrations)}}
+        Migrations ->
+            case orphans_detectable(LockHeld) of
+                true -> {error, {orphaned_in_progress, unresolved_migrations(Migrations)}};
+                false -> ok
             end
     end.
+
+%% A migration is only known to have lost its coordinator when nothing runs
+%% and every cluster node is up and connected: across a partition, or while a
+%% node is down, the coordinator may be alive on the far side, holding a lock
+%% this side cannot see. A start is refused then anyway, by
+%% check_cluster_partitions/0.
+-spec orphans_detectable(boolean()) -> boolean().
+orphans_detectable(LockHeld) ->
+    (LockHeld orelse rqm:status() =:= {ok, not_running}) andalso
+        element(1, ?MODULE:check_cluster_partitions()) =:= ok.
 
 unresolved_migrations(Migrations) ->
     [
@@ -1287,14 +1298,17 @@ format_rollback_pending_error(Migrations) ->
         [length(Migrations), Names, rollback_pending_restore_advice(AnySnapshots)]
     ).
 
-%% A migration left in_progress whose coordinator is gone, for example after
-%% a node crash (#246).
+%% A migration left unfinished whose coordinator is gone, for example after
+%% a node crash (#246). The other nodes may still be migrating the queues
+%% they were given, so the message does not say that nothing runs.
 format_orphaned_in_progress_error(Migrations) ->
     AnySnapshots = lists:any(fun({_, _, HasSnapshots}) -> HasSnapshots end, Migrations),
     rqm_util:unicode_format(
-        "~b earlier migration(s) are in_progress although no migration is running, so they "
-        "stopped without finishing: ~ts. Before starting another migration, mark each one "
-        "rollback_skipped to keep the cluster as it is~ts.",
+        "~b earlier migration(s) did not finish, because their coordinator stopped: ~ts. "
+        "Other nodes may still be migrating the queues they were given. Before starting "
+        "another migration, mark each one rollback_skipped to keep the cluster as it is~ts. "
+        "See Coordinator Stopped in the plugin's troubleshooting guide for what to check "
+        "after marking it.",
         [
             length(Migrations),
             migration_names(Migrations),

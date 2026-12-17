@@ -756,13 +756,29 @@ invalid_option(Option, Detail) ->
 %% cluster as it is (#246).
 rollback_end_from(_To, true) ->
     [];
-rollback_end_from(_To, false) ->
-    [rollback_pending, in_progress, interrupted].
+rollback_end_from(rollback_completed, false) ->
+    [rollback_pending, in_progress, interrupted];
+rollback_end_from(rollback_skipped, false) ->
+    %% One left in_progress or interrupted is only known to be orphaned when
+    %% every node is up and connected: across a partition its coordinator may
+    %% still be running on the far side.
+    case rqm_checks:orphans_detectable(true) of
+        true -> [rollback_pending, in_progress, interrupted];
+        false -> [rollback_pending]
+    end.
 
 rollback_end_conflict_reason(To, true, _Status) ->
     rqm_util:unicode_format(
         "A migration is running. A migration can be marked ~ts only when no migration is running.",
         [To]
+    );
+rollback_end_conflict_reason(rollback_skipped, false, Status) when
+    Status =:= in_progress; Status =:= interrupted
+->
+    rqm_util:unicode_format(
+        "The migration is ~ts, but not every cluster node is running and connected, so its "
+        "coordinator may still be running. Wait until every node is up, then repeat the request.",
+        [Status]
     );
 rollback_end_conflict_reason(rollback_skipped, false, Status) ->
     rabbit_data_coercion:to_binary(
@@ -811,12 +827,10 @@ acting_user(_Context) ->
 migration_running() ->
     rqm:status() =:= {ok, in_progress}.
 
-%% A migration left in_progress while no migration runs lost its coordinator
-%% (#246).
-orphaned(#queue_migration{status = in_progress}) ->
-    not migration_running();
-orphaned(#queue_migration{}) ->
-    false.
+%% A migration left unfinished while no migration runs, and every node is up,
+%% lost its coordinator (#246).
+orphaned(#queue_migration{} = Migration) ->
+    rqm_db:is_unfinished(Migration) andalso rqm_checks:orphans_detectable(false).
 
 conflict_reason(Status, Required, Action) ->
     rabbit_data_coercion:to_binary(

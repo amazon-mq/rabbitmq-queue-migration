@@ -4379,6 +4379,8 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
             ?assertEqual({error, in_progress}, Start)
     after 0 -> ct:fail(checks_not_run)
     end,
+    %% It checks for left-over migrations knowing it holds the lock (#246).
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
     ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
     Holder = hold_migration_lock(),
     try
@@ -4691,6 +4693,20 @@ failed_queue_without_record_test(_Config) ->
 %% Migration record updates (#178)
 %%--------------------------------------------------------------------
 
+%% Whether every cluster node is up and connected, for the checks that report
+%% a migration whose coordinator is gone.
+cluster_healthy(Healthy) ->
+    case catch meck:new(rqm_checks, [passthrough, no_link]) of
+        ok -> ok;
+        {'EXIT', {{already_started, _}, _}} -> ok
+    end,
+    Result =
+        case Healthy of
+            true -> {ok, [node()]};
+            false -> {error, nodes_down}
+        end,
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, Result).
+
 new_migration(Name) ->
     Id = {Name, erlang:unique_integer([positive])},
     {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
@@ -4902,11 +4918,25 @@ orphaned_in_progress_blocks_start_test(_Config) ->
     {atomic, ok} = mnesia:clear_table(queue_migration),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    %% An interrupt the coordinator finished is not left over.
+    Finished = new_migration(finished),
+    {ok, _} = rqm_db:update_migration_completed(Finished, interrupted),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
     Orphaned = new_migration(orphaned),
     Orphans = {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
     ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
     ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending()),
+    %% While a node is down or partitioned, the coordinator may be running on
+    %% the other side.
+    cluster_healthy(false),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    cluster_healthy(true),
+    %% So is one interrupted before its coordinator finished it.
+    {ok, _} = rqm_db:update_migration_status(Orphaned, interrupted),
+    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    {ok, _} = rqm_db:update_migration_status(Orphaned, in_progress),
     %% While a migration runs, /check cannot tell its record from a left-over one.
     ok = meck:expect(rqm, status, 0, {ok, in_progress}),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
@@ -4923,12 +4953,18 @@ orphaned_in_progress_blocks_start_test(_Config) ->
         )
      || M <- [Pending, Orphaned]
     ],
+    [
+        {ok, changed, _} = rqm_db:transition_migration_status(
+            M, [interrupted], rollback_completed
+        )
+     || M <- [Finished]
+    ],
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
     Message = rqm_checks:format_validation_error(
         {error, {orphaned_in_progress, [{{1700000000000, 'rabbit@node1'}, <<"orders">>, true}]}}
     ),
     Has = fun(Part) -> binary:match(Message, Part) =/= nomatch end,
-    ?assert(Has(<<"1 earlier migration(s) are in_progress although no migration is running">>)),
+    ?assert(Has(<<"1 earlier migration(s) did not finish, because their coordinator stopped">>)),
     ?assert(Has(<<"orders">>)),
     ?assert(Has(<<"mark each one rollback_skipped">>)),
     ?assert(Has(<<"restore the cluster from its snapshots">>)).
@@ -4944,10 +4980,18 @@ orphaned_migration_detail_test(_Config) ->
         maps:get(<<"migration">>, rabbit_json:decode(Json))
     end,
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
     ?assertMatch(#{<<"status">> := <<"in_progress">>, <<"orphaned">> := true}, Detail()),
     ok = meck:expect(rqm, status, 0, {ok, in_progress}),
     ?assertMatch(#{<<"orphaned">> := false}, Detail()),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(false),
+    ?assertMatch(#{<<"orphaned">> := false}, Detail()),
+    cluster_healthy(true),
+    {ok, _} = rqm_db:update_migration_status(Id, interrupted),
+    ?assertMatch(#{<<"status">> := <<"interrupted">>, <<"orphaned">> := true}, Detail()),
+    {ok, _} = rqm_db:update_migration_completed(Id, interrupted),
+    ?assertMatch(#{<<"orphaned">> := false}, Detail()),
     {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
     ?assertMatch(#{<<"status">> := <<"rollback_pending">>, <<"orphaned">> := false}, Detail()).
 
@@ -4959,6 +5003,7 @@ status_endpoint_marks_rollback_test(_Config) ->
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
     Post = fun(Id, Status) ->
         Req = #{body => rabbit_json:encode(#{status => Status})},
         Reply =
@@ -4996,6 +5041,13 @@ status_endpoint_marks_rollback_test(_Config) ->
     %% its rollback skipped (#246).
     Orphaned = {erlang:system_time(millisecond), 'orphaned@host'},
     {ok, _} = rqm_db:create_migration(Orphaned, <<"/">>, os:timestamp(), false, 0, undefined),
+    %% Not while a node is down or partitioned: the coordinator may be running
+    %% on the other side.
+    cluster_healthy(false),
+    {409, #{<<"reason">> := DownReason}} = Post(Orphaned, <<"rollback_skipped">>),
+    ?assertNotEqual(nomatch, binary:match(DownReason, <<"not every cluster node">>)),
+    ?assertEqual(in_progress, migration_status(Orphaned)),
+    cluster_healthy(true),
     ?assertMatch({200, #{<<"updated">> := true}}, Post(Orphaned, <<"rollback_skipped">>)),
     ?assertEqual(rollback_skipped, migration_status(Orphaned)),
     Interrupted = {erlang:system_time(millisecond), 'interrupted@host'},

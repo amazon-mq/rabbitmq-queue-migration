@@ -326,11 +326,18 @@ rabbitmq-plugins enable rabbitmq_shovel
 
 #### 3. Coordinator Stopped
 
-**Symptom:** The migration shows `in_progress`, but `GET /api/queue-migration/status` reports `not_running`, and a new start is refused because the migration stopped without finishing.
+**Symptom:** The migration shows `in_progress` (or `interrupted`, without a completion time), but `GET /api/queue-migration/status` reports `not_running`, and a new start is refused because the migration did not finish.
 
-**Cause:** The node coordinating the migration was restarted or crashed while it ran. Its record was never finished, and its queues may be partly migrated.
+**Cause:** The node coordinating the migration was restarted or crashed while it ran, so its record was never finished. The other nodes may still be migrating the queues they were given, and the lost node's shovels can be restarted on another node, so its queues can keep changing after it stopped.
 
-**Solution:** Check each of its queues as for [Partial Migration Recovery](#partial-migration-recovery), then mark the migration `rollback_skipped` (the **Keep Cluster As Is (Skip Rollback)** button on its details page) or, after a restore from its snapshots, `rollback_completed`.
+The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
+
+**Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.
+
+1. Mark the migration `rollback_skipped` (the **Keep Cluster As Is (Skip Rollback)** button on its details page), so the queues not yet started are skipped. After a restore from its snapshots, mark it `rollback_completed` instead, and stop here.
+2. Wait until its queues' statuses stop changing on its details page. If a queue fails meanwhile, the migration becomes `rollback_pending`; mark it `rollback_skipped` again.
+3. Check `GET /api/shovels` for shovels named `migration_<queue name>_p1` or `_p2`, and delete any left for its queues.
+4. Check each queue still `in_progress` or `failed` as for [Partial Migration Recovery](#partial-migration-recovery), and recover any messages left in its temporary queue (`tmp_<timestamp>_<queue name>`).
 
 #### 4. Network Issues
 

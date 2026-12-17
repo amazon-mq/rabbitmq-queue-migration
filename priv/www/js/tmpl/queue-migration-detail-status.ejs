@@ -65,9 +65,11 @@ SPDX-License-Identifier: Apache-2.0
     <h2><%= rqmOrphaned ? 'Migration Stopped Without Finishing' : 'Rollback Pending' %></h2>
     <p>
       <% if (rqmOrphaned) { %>
-      This migration is still in progress, but no migration is running: it stopped without
-      finishing, for example because a node restarted while it ran. Its queues may be partly
-      migrated.
+      This migration did not finish: its coordinator stopped, for example because a node
+      restarted while it ran. Other nodes may still be migrating the queues they were given, so
+      its queues can keep changing. Mark it first, wait until its queues stop changing, then
+      follow Coordinator Stopped in the plugin's troubleshooting guide before you touch any
+      temporary queue.
       <% } %>
       No other migration can start until this one's rollback is resolved.
       <% if (rqmHasSnapshots) { %>

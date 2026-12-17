@@ -98,8 +98,11 @@ start(OptsMap) when is_map(OptsMap) ->
 %% start/1 already holds.
 validate_and_run(LockId, OptsMap) ->
     try
-        Opts = build_migration_opts(migration, OptsMap),
-        case pre_migration_validation(shovel_plugin, Opts) of
+        %% start/1 holds the lock through the checks, as a validated start
+        %% does, so a record left in_progress is not a running migration.
+        Opts0 = build_migration_opts(migration, OptsMap),
+        Opts1 = Opts0#migration_opts{lock_held = true},
+        case pre_migration_validation(shovel_plugin, Opts1) of
             {ok, Nodes, ValidatedOpts} -> run_migration(LockId, Nodes, ValidatedOpts);
             {error, _} = Error -> Error
         end
