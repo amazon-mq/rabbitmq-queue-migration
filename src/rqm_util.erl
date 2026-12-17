@@ -26,6 +26,7 @@
     to_unicode/1,
     unicode_format/2,
     suspend_non_http_listeners/0,
+    suspend_each_non_http_listener/0,
     close_all_client_connections/0,
     resume_non_http_listeners/1,
     resume_all_non_http_listeners/0,
@@ -219,6 +220,16 @@ unicode_format(Format, Args) ->
 %% Returns {ok, SuspendedListeners} on success, {error, Reason} on failure
 -spec suspend_non_http_listeners() -> {ok, [rabbit_types:listener()]} | {error, term()}.
 suspend_non_http_listeners() ->
+    case suspend_each_non_http_listener() of
+        {ok, Listeners} -> {ok, Listeners};
+        {error, Error, _Suspended} -> {error, Error}
+    end.
+
+%% @doc As suspend_non_http_listeners/0, but a failure also returns the
+%% listeners that were suspended before it, so the caller can resume them.
+-spec suspend_each_non_http_listener() ->
+    {ok, [rabbit_types:listener()]} | {error, term(), [rabbit_types:listener()]}.
+suspend_each_non_http_listener() ->
     AllListeners = rabbit_networking:node_client_listeners(node()),
     NonHttpListeners = lists:filter(fun is_non_http_listener/1, AllListeners),
 
@@ -228,8 +239,18 @@ suspend_non_http_listeners() ->
         [length(NonHttpListeners)]
     ),
 
-    Results = lists:foldl(fun suspend_listener_with_logging/2, [], NonHttpListeners),
-    case lists:foldl(fun ok_or_first_error/2, ok, Results) of
+    {Suspended, Result} = lists:foldl(
+        fun(Listener, {Suspended0, Result0}) ->
+            case suspend_listener_with_logging(Listener, []) of
+                [ok] -> {[Listener | Suspended0], Result0};
+                [Error] -> {Suspended0, ok_or_first_error(Error, Result0)};
+                [] -> {Suspended0, Result0}
+            end
+        end,
+        {[], ok},
+        NonHttpListeners
+    ),
+    case Result of
         ok ->
             ?LOG_DEBUG("rqm: successfully suspended ~b non-HTTP listeners", [
                 length(NonHttpListeners)
@@ -237,7 +258,7 @@ suspend_non_http_listeners() ->
             {ok, NonHttpListeners};
         Error ->
             ?LOG_ERROR("rqm: failed to suspend some non-HTTP listeners: ~p", [Error]),
-            {error, Error}
+            {error, Error, lists:reverse(Suspended)}
     end.
 
 %% @doc Close all client connections

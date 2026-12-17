@@ -119,6 +119,15 @@
     preparation_missing_result_fails_test/1,
     guard_resumes_when_coordinator_lost_test/1,
     guard_waits_for_local_work_test/1,
+    guard_drops_tasks_of_exited_pool_test/1,
+    guard_counts_task_of_exited_pool_test/1,
+    guard_submits_to_counted_pool_test/1,
+    guard_keeps_partial_suspend_while_draining_test/1,
+    suspend_each_reports_suspended_test/1,
+    guard_drops_work_of_exited_process_test/1,
+    guard_ignores_task_without_pool_test/1,
+    guard_exit_does_not_skip_task_test/1,
+    guard_undoes_partial_suspend_test/1,
     guard_keeps_newer_suspension_test/1,
     guard_refuses_older_migration_test/1,
     guard_refuses_ended_coordinator_test/1,
@@ -346,6 +355,15 @@ groups() ->
         {listener_guard, [], [
             guard_resumes_when_coordinator_lost_test,
             guard_waits_for_local_work_test,
+            guard_drops_tasks_of_exited_pool_test,
+            guard_counts_task_of_exited_pool_test,
+            guard_submits_to_counted_pool_test,
+            guard_keeps_partial_suspend_while_draining_test,
+            suspend_each_reports_suspended_test,
+            guard_drops_work_of_exited_process_test,
+            guard_ignores_task_without_pool_test,
+            guard_exit_does_not_skip_task_test,
+            guard_undoes_partial_suspend_test,
             guard_keeps_newer_suspension_test,
             guard_refuses_older_migration_test,
             guard_refuses_ended_coordinator_test,
@@ -690,8 +708,9 @@ init_per_testcase(_TestCase, Config) ->
     Config.
 
 end_per_testcase(_TestCase, _Config) ->
-    %% A guard left by a test that timed out.
+    %% A guard or fake pool left by a test that failed or timed out.
     _ = catch gen_server:stop(rqm_listener_guard),
+    _ = catch exit(whereis(rqm_test_pool), kill),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
@@ -5074,7 +5093,7 @@ successful_preparation_keeps_snapshots_test(_Config) ->
 start_listener_guard() ->
     Self = self(),
     ok = meck:new(rqm_util, [passthrough, no_link]),
-    ok = meck:expect(rqm_util, suspend_non_http_listeners, fun() -> {ok, [l1]} end),
+    ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1]} end),
     ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
         Self ! {resumed, Listeners},
         {ok, Listeners}
@@ -5144,22 +5163,291 @@ guard_resumes_when_coordinator_lost_test(_Config) ->
         stop_listener_guard(Guard)
     end.
 
+%% A stand-in for the worker pool, registered as Pool: each task submitted
+%% to it is sent to the test process, which runs it.
+fake_pool(Pool) ->
+    Self = self(),
+    Pid = spawn(fun() -> fake_pool_loop(Self) end),
+    true = register(Pool, Pid),
+    Pid.
+
+fake_pool_loop(Test) ->
+    receive
+        {'$gen_cast', {run_async, Fun}} ->
+            Test ! {task, Fun},
+            fake_pool_loop(Test);
+        stop ->
+            ok
+    end.
+
+stop_fake_pool(Pool) ->
+    exit(Pool, kill),
+    catch unregister(rqm_test_pool),
+    ok.
+
+next_task() ->
+    receive
+        {task, Fun} -> Fun
+    after 5000 -> ct:fail(no_task_submitted)
+    end.
+
+%% Runs a submitted task in its own process, as a pool worker would, and
+%% returns once it has started; the task then waits for go.
+run_task(Task) ->
+    Pid = spawn(Task),
+    receive
+        {started, Pid} -> Pid
+    after 5000 -> ct:fail(task_not_started)
+    end.
+
+%% The guard counts a task's start before the task runs, so {started, Pid}
+%% comes after it.
+waiting_task() ->
+    Self = self(),
+    fun() ->
+        Self ! {started, self()},
+        receive
+            go -> ok
+        end
+    end.
+
 %% The listeners stay suspended until the node's own migration work ends, and
 %% no new dispatch from the lost coordinator starts.
 guard_waits_for_local_work_test(_Config) ->
     Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
     try
         Coordinator = coordinator(),
         {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
-        ok = rqm_listener_guard:work_queued(),
-        ok = rqm_listener_guard:work_begin(Coordinator),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        Task = next_task(),
+        {ok, Dispatch} = rqm_listener_guard:work_begin(Coordinator),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed(),
         ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator)),
-        ok = rqm_listener_guard:work_done(),
+        ok = rqm_listener_guard:work_done(Dispatch),
         assert_not_resumed(),
-        ok = rqm_listener_guard:work_done(),
+        Runner = run_task(Task),
+        assert_not_resumed(),
+        ?assertEqual(1, rqm_listener_guard:work_count()),
+        Runner ! go,
         assert_resumed([l1])
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% Queued tasks stop holding the listeners suspended once their pool has
+%% exited and the grace period (500 ms under TEST) has passed without them
+%% starting (#296).
+guard_drops_tasks_of_exited_pool_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        _ = next_task(),
+        _ = next_task(),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed(),
+        exit(Pool, kill),
+        assert_not_resumed(),
+        ?assertEqual(2, rqm_listener_guard:work_count()),
+        assert_resumed([l1]),
+        ?assertEqual(0, rqm_listener_guard:work_count())
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% A task that its pool handed to a worker before exiting still runs; it
+%% holds the listeners suspended until it ends (#296).
+guard_counts_task_of_exited_pool_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        Task = next_task(),
+        exit(Pool, kill),
+        ok = stop_coordinator(Coordinator),
+        Runner = run_task(Task),
+        timer:sleep(1000),
+        assert_not_resumed(),
+        Runner ! go,
+        assert_resumed([l1])
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% A task is handed to the pool process the count watches, not to a later
+%% holder of the pool's name (#296).
+guard_submits_to_counted_pool_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        ok = meck:new(worker_pool, [passthrough, no_link]),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        _ = next_task(),
+        ?assert(meck:called(worker_pool, submit_async, [Pool, '_']))
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% A task or dispatch whose process exits without reporting its end stops
+%% holding the listeners suspended (#296).
+guard_drops_work_of_exited_process_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        Runner = run_task(next_task()),
+        Self = self(),
+        Dispatch = spawn(fun() ->
+            {ok, _} = rqm_listener_guard:work_begin(Coordinator),
+            Self ! dispatching,
+            receive
+                go -> ok
+            end
+        end),
+        receive
+            dispatching -> ok
+        after 5000 -> ct:fail(dispatch_not_started)
+        end,
+        ok = stop_coordinator(Coordinator),
+        exit(Runner, kill),
+        assert_not_resumed(),
+        exit(Dispatch, kill),
+        assert_resumed([l1]),
+        ?assertEqual(0, rqm_listener_guard:work_count())
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% A task runs even if the guard exits while counting it, so that its
+%% migration does not wait for a result that never comes.
+guard_exit_does_not_skip_task_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        Task = next_task(),
+        ok = sys:suspend(Guard),
+        Runner = spawn(Task),
+        ok = wait_until(fun() -> is_waiting(Runner) end, 50),
+        exit(Guard, kill),
+        receive
+            {started, Runner} -> Runner ! go
+        after 5000 -> ct:fail(task_skipped)
+        end
+    after
+        stop_fake_pool(Pool)
+    end.
+
+is_waiting(Pid) ->
+    {status, waiting} =:= process_info(Pid, status).
+
+wait_until(_Fun, 0) ->
+    ct:fail(condition_not_met);
+wait_until(Fun, N) ->
+    case Fun() of
+        true ->
+            ok;
+        false ->
+            timer:sleep(20),
+            wait_until(Fun, N - 1)
+    end.
+
+%% A task submitted while no pool is running is not counted, since it will
+%% not run.
+guard_ignores_task_without_pool_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        ?assertEqual(0, rqm_listener_guard:work_count())
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A suspension that fails part way resumes the listeners it suspended,
+%% and only those, unless an earlier suspension still watches them (#296).
+guard_undoes_partial_suspend_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
+            {error, failed, [l2]}
+        end),
+        First = coordinator(),
+        ?assertEqual({error, failed}, rqm_listener_guard:suspend({First, migration_id(1)})),
+        assert_resumed([l2]),
+        assert_not_resumed(),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1]} end),
+        {ok, [l1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
+            {error, failed, [l2]}
+        end),
+        Second = coordinator(),
+        ?assertEqual({error, failed}, rqm_listener_guard:suspend({Second, migration_id(3)})),
+        assert_not_resumed(),
+        ok = stop_coordinator(First),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A failed suspension reports the listeners it suspended before the
+%% failure, and still tries the rest (#296).
+suspend_each_reports_suspended_test(_Config) ->
+    L1 = #listener{
+        node = node(), protocol = amqp, host = "h", ip_address = {127, 0, 0, 1}, port = 1
+    },
+    L2 = #listener{
+        node = node(), protocol = amqp, host = "h", ip_address = {127, 0, 0, 1}, port = 2
+    },
+    L3 = #listener{
+        node = node(), protocol = mqtt, host = "h", ip_address = {127, 0, 0, 1}, port = 3
+    },
+    Http = #listener{
+        node = node(), protocol = http, host = "h", ip_address = {127, 0, 0, 1}, port = 4
+    },
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> [L1, L2, Http, L3] end),
+    ok = meck:new(ranch, [no_link]),
+    ok = meck:expect(ranch, suspend_listener, fun(Ref) ->
+        case Ref =:= rabbit_networking:ranch_ref({127, 0, 0, 1}, 2) of
+            true -> {error, failed};
+            false -> ok
+        end
+    end),
+    ?assertEqual(
+        {error, {error, failed}, [L1, L3]}, rqm_util:suspend_each_non_http_listener()
+    ),
+    ?assertEqual({error, {error, failed}}, rqm_util:suspend_non_http_listeners()),
+    ?assertEqual(6, meck:num_calls(ranch, suspend_listener, '_')).
+
+%% A drained node keeps the listeners a failed suspension suspended.
+guard_keeps_partial_suspend_while_draining_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        ok = meck:new(rabbit_maintenance, [no_link]),
+        ok = meck:expect(rabbit_maintenance, is_being_drained_local_read, fun(_) -> true end),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
+            {error, failed, [l2]}
+        end),
+        Coordinator = coordinator(),
+        ?assertEqual(
+            {error, failed}, rqm_listener_guard:suspend({Coordinator, migration_id(1)})
+        ),
+        assert_not_resumed(),
+        ?assert(meck:called(rabbit_maintenance, is_being_drained_local_read, [node()]))
     after
         stop_listener_guard(Guard)
     end.
@@ -5200,7 +5488,7 @@ guard_refuses_older_migration_test(_Config) ->
             {error, {superseded, migration_id(2)}},
             rqm_listener_guard:suspend({Old, migration_id(1)})
         ),
-        ?assertEqual(1, meck:num_calls(rqm_util, suspend_non_http_listeners, [])),
+        ?assertEqual(1, meck:num_calls(rqm_util, suspend_each_non_http_listener, [])),
         ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Old)),
         ok = stop_coordinator(Old),
         assert_not_resumed(),
@@ -5220,7 +5508,7 @@ guard_refuses_ended_coordinator_test(_Config) ->
             {error, coordinator_lost},
             rqm_listener_guard:suspend({Coordinator, migration_id(1)})
         ),
-        ?assertEqual(0, meck:num_calls(rqm_util, suspend_non_http_listeners, [])),
+        ?assertEqual(0, meck:num_calls(rqm_util, suspend_each_non_http_listener, [])),
         ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
     after
         stop_listener_guard(Guard)
@@ -5232,11 +5520,11 @@ guard_refuses_work_only_for_lost_coordinator_test(_Config) ->
     Guard = start_listener_guard(),
     try
         Coordinator = coordinator(),
-        ?assertEqual(ok, rqm_listener_guard:work_begin(Coordinator)),
-        ok = rqm_listener_guard:work_done(),
+        {ok, T1} = rqm_listener_guard:work_begin(Coordinator),
+        ok = rqm_listener_guard:work_done(T1),
         {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
-        ?assertEqual(ok, rqm_listener_guard:work_begin(Coordinator)),
-        ok = rqm_listener_guard:work_done(),
+        {ok, T2} = rqm_listener_guard:work_begin(Coordinator),
+        ok = rqm_listener_guard:work_done(T2),
         ok = stop_coordinator(Coordinator),
         assert_resumed([l1]),
         ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
@@ -5322,7 +5610,7 @@ guard_resumes_each_listener_test(_Config) ->
     Guard = start_listener_guard(),
     Self = self(),
     try
-        ok = meck:expect(rqm_util, suspend_non_http_listeners, fun() -> {ok, [l1, l2, l3]} end),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1, l2, l3]} end),
         ok = meck:expect(rqm_util, resume_non_http_listeners, fun
             ([l1]) ->
                 error(gone);

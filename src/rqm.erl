@@ -1096,7 +1096,6 @@ start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
     %% 3 - EBS snapshot
     ?LOG_DEBUG("rqm: preparation: node ~tp starting for vhost ~tp", [node(), VHost]),
     ok = rqm_gatherer:fork(PrepGatherer),
-    ok = rqm_listener_guard:work_queued(),
     PreparationFun = fun() ->
         try
             Result =
@@ -1111,11 +1110,10 @@ start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
             ok = rqm_gatherer:in(PrepGatherer, Result)
         after
             ?LOG_DEBUG("rqm: node ~tp finished migration preparation for vhost ~tp", [node(), VHost]),
-            ok = rqm_gatherer:finish(PrepGatherer),
-            ok = rqm_listener_guard:work_done()
+            ok = rqm_gatherer:finish(PrepGatherer)
         end
     end,
-    ok = submit_to_worker_pool(PreparationFun).
+    ok = submit_migration_work(PreparationFun).
 
 do_migration_preparation(VHost, Owner) ->
     {ok, ConnectionPreparationState} = prepare_node_connections(VHost, Owner),
@@ -1454,11 +1452,11 @@ start_migration_on_each_node(
 %% if this node already knows Coordinator is lost (#285).
 start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts, Coordinator) ->
     case rqm_listener_guard:work_begin(Coordinator) of
-        ok ->
+        {ok, Ticket} ->
             try
                 start_node_queues(QueueCountGatherer, Gatherer, NodeBatchSize, Opts)
             after
-                rqm_listener_guard:work_done()
+                rqm_listener_guard:work_done(Ticket)
             end;
         {error, coordinator_lost} = Error ->
             ok = rqm_gatherer:in(QueueCountGatherer, Error),
@@ -1542,16 +1540,9 @@ start_node_queues(
 process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;
 process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Opts) ->
-    MigrationFun = fun() ->
-        try
-            do_migration(ClassicQ, Gatherer, Opts)
-        after
-            rqm_listener_guard:work_done()
-        end
-    end,
+    MigrationFun = fun() -> do_migration(ClassicQ, Gatherer, Opts) end,
     ok = rqm_gatherer:fork(Gatherer),
-    ok = rqm_listener_guard:work_queued(),
-    ok = submit_to_worker_pool(MigrationFun),
+    ok = submit_migration_work(MigrationFun),
     process_queues_for_migration(Rest, Gatherer, Opts).
 
 %% Every queue a worker takes on must report exactly one result to the
@@ -3031,6 +3022,11 @@ quiesce_and_flush_node(VHost) ->
 
 submit_to_worker_pool(Fun) ->
     ok = worker_pool:submit_async(rqm_config:worker_pool_name(), Fun).
+
+%% The task counts as migration work on this node until it ends, so that the
+%% listener guard does not resume this node's listeners meanwhile (#285).
+submit_migration_work(Fun) ->
+    ok = rqm_listener_guard:submit(rqm_config:worker_pool_name(), Fun).
 
 %% @doc Extract and store snapshot information from preparation state
 -spec store_snapshot_information(term(), map()) -> ok.
