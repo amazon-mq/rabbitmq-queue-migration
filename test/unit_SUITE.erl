@@ -247,6 +247,7 @@
     crashed_worker_reports_once_test/1,
     timed_out_worker_reports_once_test/1,
     queue_completed_as_budget_ends_reported_completed_test/1,
+    queue_failed_as_budget_ends_keeps_its_error_test/1,
     shovel_wait_takes_what_is_left_of_budget_test/1,
     completed_shovel_wait_ok_after_budget_test/1,
     timed_out_child_shovels_cleared_after_failing_queue_test/1,
@@ -549,6 +550,7 @@ groups() ->
             crashed_worker_reports_once_test,
             timed_out_worker_reports_once_test,
             queue_completed_as_budget_ends_reported_completed_test,
+            queue_failed_as_budget_ends_keeps_its_error_test,
             shovel_wait_takes_what_is_left_of_budget_test,
             completed_shovel_wait_ok_after_budget_test,
             timed_out_child_shovels_cleared_after_failing_queue_test,
@@ -3242,6 +3244,47 @@ queue_completed_as_budget_ends_reported_completed_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_completed, 2)),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_completed_count, 1)),
+    true = ets:delete(rqm_test_child).
+
+%% The child marks its queue failed, then the budget ends before it reports.
+%% The queue keeps the child's error rather than a bare timeout, and the
+%% migration is still marked rollback_pending (#260).
+queue_failed_as_budget_ends_keeps_its_error_test(_Config) ->
+    mock_worker_db(),
+    rqm_test_child = ets:new(rqm_test_child, [public, named_table]),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                true = ets:insert(rqm_test_child, {child, self()}),
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
+        [{_, Child}] = ets:lookup(rqm_test_child, child),
+        false = is_process_alive(Child),
+        {ok, #queue_migration_status{
+            key = {R, M},
+            queue_resource = R,
+            migration_id = M,
+            status = failed,
+            error = <<"error: boom">>
+        }}
+    end),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(
+        1, meck:num_calls(rqm_db, update_migration_rollback_pending, ['_', <<"error: boom">>])
+    ),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')),
     true = ets:delete(rqm_test_child).
 
 %% A shovel wait runs until the queue's budget ends, rather than for a
