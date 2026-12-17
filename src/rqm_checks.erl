@@ -39,6 +39,8 @@
 %% Exported for testing
 -ifdef(TEST).
 -export([
+    queue_info/2,
+    estimate_queues_disk_usage/1,
     check_balance/3,
     determine_insufficient_space_reason/4,
     check_queue_count_result/3,
@@ -51,6 +53,15 @@
 
 -include_lib("kernel/include/logger.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
+-include_lib("rabbit/include/amqqueue.hrl").
+
+%% How long a check waits for one node or queue to answer. A healthy node or
+%% queue answers these calls in milliseconds; this only bounds a hung one.
+-ifdef(TEST).
+-define(CHECK_CALL_TIMEOUT_MS, 500).
+-else.
+-define(CHECK_CALL_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-endif.
 
 %%----------------------------------------------------------------------------
 %% API
@@ -325,8 +336,14 @@ within_ratio(NonZeroCounts, MaxImbalanceRatio) ->
     {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
 check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
-    FreeResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free, []),
-    LimitResults = erpc:multicall(RunningNodes, rabbit_disk_monitor, get_disk_free_limit, []),
+    %% A start holds the migration lock while it is checked, so every call
+    %% here has a finite timeout (#213).
+    FreeResults = erpc:multicall(
+        RunningNodes, rabbit_disk_monitor, get_disk_free, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
+    LimitResults = erpc:multicall(
+        RunningNodes, rabbit_disk_monitor, get_disk_free_limit, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
 
     % Pair each node with its free/limit results
     NodeResults = lists:zip3(RunningNodes, FreeResults, LimitResults),
@@ -348,15 +365,25 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
                     message => "Unable to determine current free disk space"
                 }}};
         {CurrentFree, DiskFreeLimit} ->
-            EstimatedUsage = estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues),
-            RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
-            check_disk_space_sufficiency(
-                CurrentFree,
-                DiskFreeLimit,
-                RequiredFree,
-                EstimatedUsage,
-                VHost
-            )
+            case estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) of
+                {ok, EstimatedUsage} ->
+                    RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
+                    check_disk_space_sufficiency(
+                        CurrentFree,
+                        DiskFreeLimit,
+                        RequiredFree,
+                        EstimatedUsage,
+                        VHost
+                    );
+                {error, {queue_size_unknown, Unanswered}} ->
+                    %% Fail closed: a queue that does not answer now would
+                    %% also stall the migration once clients are disconnected.
+                    {error,
+                        {insufficient_disk_space, #{
+                            reason => queue_size_unknown,
+                            queues => Unanswered
+                        }}}
+            end
     end.
 
 %% @doc Find the node with the least available disk space.
@@ -398,8 +425,9 @@ find_most_constrained_node(NodeResults) ->
 %%----------------------------------------------------------------------------
 
 %% @doc Estimate the disk space required for migration
+%% Refused if a queue does not report its size in time.
 -spec estimate_migration_disk_usage(rabbit_types:vhost(), undefined | [binary()], list()) ->
-    non_neg_integer().
+    {ok, non_neg_integer()} | {error, {queue_size_unknown, [rabbit_types:r(queue)]}}.
 estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
     MigratableQueues = exclude_skipped(migration_queues(VHost, QueueNames), UnsuitableQueues),
 
@@ -408,46 +436,81 @@ estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
     case QueueCount of
         0 ->
             ?LOG_DEBUG("rqm: disk: no migratable queues found in vhost ~ts", [VHost]),
-            0;
+            {ok, 0};
         _ ->
-            % Sum total size of all migratable queues
-            TotalUsage = lists:sum([get_queue_disk_usage(Queue) || Queue <- MigratableQueues]),
-
-            % Apply multiplier for peak usage during migration.
-            % During migration, disk temporarily holds both classic queue data
-            % AND quorum queue data before GC reclaims the classic segments.
-            % Empirical testing shows peak disk usage reaches 1.5-1.8x baseline,
-            % so 2x provides adequate safety margin.
-            PeakMultiplier = rqm_config:disk_usage_peak_multiplier(),
-            RequiredSpace = round(TotalUsage * PeakMultiplier),
-
-            ?LOG_INFO(
-                "rqm: disk: estimated peak usage for ~p queues: ~pMB "
-                "(~pMB total × ~.1f multiplier)",
-                [
-                    QueueCount,
-                    RequiredSpace div (1024 * 1024),
-                    TotalUsage div (1024 * 1024),
-                    PeakMultiplier
-                ]
-            ),
-
-            RequiredSpace
+            estimate_queues_disk_usage(MigratableQueues)
     end.
 
-%% @doc Get disk usage for a single queue
--spec get_queue_disk_usage(amqqueue:amqqueue()) -> non_neg_integer().
+estimate_queues_disk_usage(Queues) ->
+    Usages = [get_queue_disk_usage(Queue) || Queue <- Queues],
+    case [Name || {timeout, Name} <- Usages] of
+        [] ->
+            {ok, estimate_peak_usage(length(Queues), lists:sum(Usages))};
+        Unanswered ->
+            {error, {queue_size_unknown, Unanswered}}
+    end.
+
+estimate_peak_usage(QueueCount, TotalUsage) ->
+    % Apply multiplier for peak usage during migration.
+    % During migration, disk temporarily holds both classic queue data
+    % AND quorum queue data before GC reclaims the classic segments.
+    % Empirical testing shows peak disk usage reaches 1.5-1.8x baseline,
+    % so 2x provides adequate safety margin.
+    PeakMultiplier = rqm_config:disk_usage_peak_multiplier(),
+    RequiredSpace = round(TotalUsage * PeakMultiplier),
+
+    ?LOG_INFO(
+        "rqm: disk: estimated peak usage for ~p queues: ~pMB "
+        "(~pMB total × ~.1f multiplier)",
+        [
+            QueueCount,
+            RequiredSpace div (1024 * 1024),
+            TotalUsage div (1024 * 1024),
+            PeakMultiplier
+        ]
+    ),
+
+    RequiredSpace.
+
+%% @doc Get disk usage for a single queue, or `{timeout, QueueName}' if it
+%% does not report it in time.
+-spec get_queue_disk_usage(amqqueue:amqqueue()) ->
+    non_neg_integer() | {timeout, rabbit_types:r(queue)}.
 get_queue_disk_usage(Queue) ->
     QueueName = amqqueue:get_name(Queue),
     % Get queue information including message count and message bytes usage
-    QueueInfo = rabbit_amqqueue:info(Queue, [messages, message_bytes]),
-    Messages = proplists:get_value(messages, QueueInfo, 0),
-    MessageBytes = proplists:get_value(message_bytes, QueueInfo, 0),
-    ?LOG_DEBUG(
-        "rqm: disk: queue ~tp usage ~tp bytes (~tp messages)",
-        [QueueName, MessageBytes, Messages]
-    ),
-    MessageBytes.
+    case queue_info(Queue, [messages, message_bytes]) of
+        timeout ->
+            {timeout, QueueName};
+        QueueInfo ->
+            Messages = proplists:get_value(messages, QueueInfo, 0),
+            MessageBytes = proplists:get_value(message_bytes, QueueInfo, 0),
+            ?LOG_DEBUG(
+                "rqm: disk: queue ~tp usage ~tp bytes (~tp messages)",
+                [QueueName, MessageBytes, Messages]
+            ),
+            MessageBytes
+    end.
+
+%% As rabbit_amqqueue:info/2, which waits for a classic queue's answer with
+%% no timeout, but returns `timeout' if it does not answer in time (#213).
+-spec queue_info(amqqueue:amqqueue(), [atom()]) -> [{atom(), term()}] | timeout.
+queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
+    QPid = amqqueue:get_pid(Queue),
+    try delegate:invoke(QPid, {gen_server2, call, [{info, Items}, ?CHECK_CALL_TIMEOUT_MS]}) of
+        {ok, Result} -> Result;
+        {error, _} -> [];
+        Result when is_list(Result) -> Result
+    catch
+        exit:{timeout, _} ->
+            ?LOG_WARNING(
+                "rqm: disk: queue ~ts did not report its size within ~b ms",
+                [rabbit_misc:rs(amqqueue:get_name(Queue)), ?CHECK_CALL_TIMEOUT_MS]
+            ),
+            timeout
+    end;
+queue_info(Queue, Items) ->
+    rabbit_amqqueue:info(Queue, Items).
 
 %% @doc Check if current disk space is sufficient for migration
 -spec check_disk_space_sufficiency(
@@ -647,8 +710,12 @@ check_memory_usage() ->
     MaxPercent = rqm_config:max_memory_usage_percent(),
     RunningNodes = rabbit_nodes:list_running(),
 
-    RssResults = erpc:multicall(RunningNodes, vm_memory_monitor, get_rss_memory, []),
-    TotalResults = erpc:multicall(RunningNodes, vm_memory_monitor, get_total_memory, []),
+    RssResults = erpc:multicall(
+        RunningNodes, vm_memory_monitor, get_rss_memory, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
+    TotalResults = erpc:multicall(
+        RunningNodes, vm_memory_monitor, get_total_memory, [], ?CHECK_CALL_TIMEOUT_MS
+    ),
 
     Results = lists:zipwith3(
         fun(Node, RssResult, TotalResult) ->
@@ -1127,6 +1194,15 @@ format_validation_error({error, {unsuitable_queues, Details}}) ->
         [unsuitable_queue_count(maps:get(problematic_queues, Details, []))]
     );
 %% Errors without a clause above, such as in_progress, keep this text.
+format_validation_error(
+    {error, {insufficient_disk_space, #{reason := queue_size_unknown, queues := Queues}}}
+) ->
+    rqm_util:unicode_format(
+        "Queue(s) did not report their size within ~b seconds, so the disk space "
+        "needed cannot be estimated: ~ts. Check that these queues are responsive "
+        "before migration.",
+        [?CHECK_CALL_TIMEOUT_MS div 1000, format_queue_list(Queues)]
+    );
 format_validation_error({error, {migration_exists, _}}) ->
     <<"Another migration already has this start's migration ID. Start the migration again.">>;
 format_validation_error({error, Other}) ->
@@ -1257,6 +1333,12 @@ check_disk_space_result(VHost, QueueNames, Skipped) ->
                 status => failed,
                 message => <<"Unable to determine free disk space on one or more cluster nodes.">>
             };
+        {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error ->
+            #{
+                check_type => disk_space,
+                status => failed,
+                message => format_validation_error(Error)
+            };
         {error, {insufficient_disk_space, Details}} ->
             #{
                 check_type => disk_space,
@@ -1303,6 +1385,9 @@ format_leader_balance_error({imbalanced, Details}) ->
                 []
             )
     end.
+
+format_queue_list(Resources) ->
+    lists:join(", ", [rabbit_misc:rs(R) || R <- Resources]).
 
 format_disk_space_error({insufficient_disk_space, Details}) ->
     % Extract specific disk space details from the error map

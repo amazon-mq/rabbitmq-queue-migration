@@ -234,7 +234,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### Distributed Coordination
 
-- **Global Locks**: Prevents concurrent migrations using the `rqm` lock: `{rqm, reference()}`, shared by a `POST /start` and the migration it hands the lock to, and `{rqm, pid()}` for status reads and `rqm:start/1`
+- **Global Locks**: Prevents concurrent migrations using the `rqm` lock: `{rqm, reference()}`, shared by a `POST /start` and the migration it hands the lock to, `{rqm, status}`, shared by every status read so that overlapping reads do not see each other as a migration, and `{rqm, pid()}` for `rqm:start/1`
 - **Node-Specific Processing**: Each node processes queues local to it
 - **Gatherer Pattern**: Coordinates completion across all cluster nodes
 - **ERPC Communication**: Uses `erpc:call/4` for inter-node communication

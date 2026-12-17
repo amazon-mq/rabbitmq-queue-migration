@@ -42,6 +42,10 @@
     migration_without_lock_recorded_not_started_test/1,
     migration_lets_start_go_holding_lock_test/1,
     migration_with_taken_id_refused_test/1,
+    overlapping_status_reads_test/1,
+    start_from_shell_waits_out_a_status_read_test/1,
+    unanswered_queue_info_times_out_test/1,
+    unanswered_queue_fails_disk_check_test/1,
     migration_waits_out_a_status_read_test/1,
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
@@ -522,6 +526,10 @@ groups() ->
             migration_without_lock_recorded_not_started_test,
             migration_lets_start_go_holding_lock_test,
             migration_with_taken_id_refused_test,
+            overlapping_status_reads_test,
+            start_from_shell_waits_out_a_status_read_test,
+            unanswered_queue_info_times_out_test,
+            unanswered_queue_fails_disk_check_test,
             migration_waits_out_a_status_read_test,
             unmatched_names_warned_only_for_a_start_that_passes_test
         ]},
@@ -3574,7 +3582,7 @@ start_waits_out_a_status_read_test(_Config) ->
         {ok, created}
     end),
     ok = mock_stopped_preparation(),
-    Holder = hold_migration_lock(),
+    Holder = hold_status_lock(),
     try
         %% Release the lock once the start is backing off after a refused attempt.
         _ = spawn(fun() ->
@@ -3680,6 +3688,108 @@ migration_with_taken_id_refused_test(_Config) ->
         rqm_checks:format_validation_error({error, {migration_exists, MigrationId}})
     ).
 
+%% Two status reads that overlap both see that nothing runs, and neither
+%% frees the other's hold (#213).
+overlapping_status_reads_test(_Config) ->
+    Holder = hold_status_lock(),
+    try
+        ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+        %% The holder's read still holds the lock.
+        ?assertEqual(
+            false,
+            from_other_process(fun() -> global:set_lock({rqm, self()}, [node()], 0) end)
+        )
+    after
+        exit(Holder, kill)
+    end.
+
+%% rqm:start/1 waits out a status read, as a validated start does (#213).
+start_from_shell_waits_out_a_status_read_test(_Config) ->
+    mock_validation_chain(),
+    ok = mock_created_migration(),
+    ok = mock_stopped_preparation(),
+    Self = self(),
+    Holder = hold_status_lock(),
+    try
+        _ = spawn(fun() ->
+            ok = wait_until_backing_off(Self, 100),
+            exit(Holder, kill)
+        end),
+        ?assertMatch(
+            {error, {migration_failed, {error, stop_test_migration}}},
+            rqm:start(#{vhost => <<"/">>})
+        ),
+        ?assertEqual(1, meck:num_calls(rqm_db, create_migration, 6))
+    after
+        exit(Holder, kill)
+    end.
+
+%% A classic queue that does not answer is reported as reporting nothing,
+%% rather than blocking the disk check, and with it every start (#213).
+unanswered_queue_info_times_out_test(_Config) ->
+    Self = self(),
+    QPid = spawn(fun() ->
+        receive
+            Request -> Self ! {asked, Request}
+        end,
+        timer:sleep(infinity)
+    end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Q = amqqueue:new(Resource, QPid, true, false, none, [], <<"/">>, #{}),
+    try
+        ?assertEqual(
+            timeout,
+            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+        ),
+        receive
+            {asked, _} -> ok
+        after 0 -> ct:fail(queue_not_asked)
+        end
+    after
+        exit(QPid, kill)
+    end.
+
+%% The disk check refuses a start, naming the queue, when a queue does not
+%% report its size, rather than counting it as empty (#213).
+unanswered_queue_fails_disk_check_test(_Config) ->
+    QPid = spawn(fun() -> timer:sleep(infinity) end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Q = amqqueue:new(Resource, QPid, true, false, none, [], <<"/">>, #{}),
+    try
+        ?assertEqual(
+            {error, {queue_size_unknown, [Resource]}},
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+        ),
+        ?assertEqual(
+            <<
+                "Queue(s) did not report their size within 0 seconds, so the disk space "
+                "needed cannot be estimated: queue 'q' in vhost '/'. Check that these queues "
+                "are responsive before migration."
+            >>,
+            rqm_checks:format_validation_error(
+                {error,
+                    {insufficient_disk_space, #{
+                        reason => queue_size_unknown, queues => [Resource]
+                    }}}
+            )
+        )
+    after
+        exit(QPid, kill)
+    end.
+
+%% Holds the migration lock as a status read does, until killed.
+hold_status_lock() ->
+    Self = self(),
+    Holder = spawn(fun() ->
+        true = global:set_lock({rqm, status}, [node()], 0),
+        Self ! {locked, self()},
+        timer:sleep(infinity)
+    end),
+    receive
+        {locked, Holder} -> Holder
+    after 5000 -> ct:fail(lock_not_taken)
+    end.
+
 %% The migration's record is created, and its failures recorded, in a mock.
 mock_created_migration() ->
     ok = meck:new(rqm_db, [no_link]),
@@ -3699,7 +3809,7 @@ migration_waits_out_a_status_read_test(_Config) ->
     ok = mock_stopped_preparation(),
     Self = self(),
     Opts = #migration_opts{vhost = <<"/">>, migration_id = {1, node()}},
-    Holder = hold_migration_lock(),
+    Holder = hold_status_lock(),
     try
         _ = spawn(fun() ->
             ok = wait_until_backing_off(Self, 100),

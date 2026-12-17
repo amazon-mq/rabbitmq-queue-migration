@@ -15,6 +15,8 @@
 %% briefly before deciding that a migration holds it; global backs off for up
 %% to a quarter, half and one second.
 -define(START_LOCK_RETRIES, 3).
+%% The migration lock's requester id for status reads.
+-define(STATUS_LOCK_ID, {?MODULE, status}).
 %% Shovel completion stability check iterations
 -define(SHOVEL_STABILITY_ITERATIONS, 15).
 %% Long enough for rabbitmq_shovel to stop a shovel while other shovels hold
@@ -134,7 +136,9 @@ validate_and_hand_off(LockId, OptsMap) ->
     end.
 
 status() ->
-    Id = {?MODULE, self()},
+    %% Every status read uses the same requester id, so reads that overlap
+    %% share the lock rather than seeing each other as a migration (#213).
+    Id = ?STATUS_LOCK_ID,
     Nodes = [node() | nodes()],
     try
         case global:set_lock(Id, Nodes, 0) of
@@ -324,6 +328,11 @@ handle_check_queue_suitability({error, {unsuitable_queues, _}} = Error, _Opts) -
 
 handle_check_disk_space({ok, sufficient}, Opts) ->
     pre_migration_validation(active_alarms, Opts);
+handle_check_disk_space(
+    {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error, _Opts
+) ->
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error;
 handle_check_disk_space({error, {insufficient_disk_space, Details}}, _Opts) ->
     RequiredMB = maps:get(required_free_mb, Details, 0),
     AvailableMB = maps:get(available_for_migration_mb, Details, 0),
@@ -600,12 +609,16 @@ run_created_migration(
 
         ok = post_migration_restore(Nodes, PreparationState, VHost),
 
-        ok = post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus),
-
         %% The migration succeeded; optionally set the vhost default queue type.
         %% This is best-effort: a failure here is logged but does not fail the
-        %% migration, which has already completed and restored normal operations.
+        %% migration, which has already restored normal operations.
         maybe_set_default_queue_type(VHost, SetDefaultQueueType),
+
+        %% A completed migration's final status is written last, just before
+        %% the lock is released, so a client that sees it can start again at
+        %% once (#213). (An interrupted one was marked when the interrupt was
+        %% requested.)
+        ok = post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus),
         ok
     catch
         Class:Reason:Stack ->
@@ -622,7 +635,7 @@ run_created_migration(
 %% was parsed. Overwrites any existing default queue type.
 %%
 %% This is strictly best-effort and MUST never fail the migration, which has
-%% already completed and restored normal operations by this point. Both the
+%% already migrated its queues and restored normal operations by this point. Both the
 %% `{error, _}` return and any raised exception (rabbit_vhost:update_metadata
 %% throws if its Mnesia transaction fails) are caught and logged; this function
 %% always returns ok.
@@ -2275,7 +2288,9 @@ qstr(Q) when ?is_amqqueue(Q) ->
     {true, {?MODULE, pid()}} | false.
 get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
     Id = {?MODULE, self()},
-    case global:set_lock(Id, Nodes, 0) of
+    %% Retried, as a validated start is, so that a status read does not
+    %% refuse it (#213).
+    case global:set_lock(Id, Nodes, ?START_LOCK_RETRIES) of
         true ->
             {true, Id};
         false ->
