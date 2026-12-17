@@ -404,7 +404,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `unicode_format/2` - Format string using io_lib:format and convert to Unicode binary
 - `suspend_non_http_listeners/0` - Suspend AMQP listeners for snapshot preparation
 - `resume_non_http_listeners/1` - Resume previously suspended listeners
-- `close_all_client_connections/0` - Close all client connections
+- `close_all_client_connections/0` - Close the client connections of every protocol, through each running plugin (not shovels or other direct connections)
+- `local_client_connections/0` - The client connections of those protocols still open
 - `resume_all_non_http_listeners/0` - Resume all non-HTTP listeners on current node
 - `format_iso8601_utc/0` - Format current time as ISO8601 UTC string
 
