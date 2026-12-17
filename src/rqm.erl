@@ -1512,20 +1512,23 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
 
     case Result of
         {ok, _QueueResource, QueueName} ->
-            ?LOG_DEBUG("rqm: migrated queue ~tp", [QueueName]);
+            ?LOG_DEBUG("rqm: migrated queue ~tp", [QueueName]),
+            Result;
         {error, QueueResource, timeout} ->
             ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), timeout]),
-            % The child never reported, so it has not marked the queue failed,
-            % and, killed, it did not clear the shovel it may have been running
-            % (#214). Marked first: clearing can take minutes.
-            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []),
-            ok = clear_migration_shovels(Resource);
+            % The child never reported, and, killed, it did not clear the
+            % shovel it may have been running (#214). Marked first: clearing
+            % can take minutes.
+            TimedOut = fail_timed_out_queue(Resource, MigrationId, Status),
+            ok = clear_migration_shovels(Resource),
+            TimedOut;
         {error, QueueResource, ErrorDetails} ->
-            ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]);
+            ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]),
+            Result;
         {aborted, QueueResource, Reason} ->
-            ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason])
-    end,
-    Result.
+            ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
+            Result
+    end.
 
 %% A crash that the migration steps did not handle. Status is undefined when
 %% the crash came before the queue status record was written.
@@ -1655,6 +1658,39 @@ stop_child(CPid, Ref, Timeout) ->
     receive
         {CPid, Ref, Late} -> Late
     after 0 -> Timeout
+    end.
+
+%% A child can mark its queue failed and be stopped before it reports. Its
+%% reason is then kept rather than replaced by the worker's timeout, and is
+%% what the worker reports, so that the migration's error names it too
+%% (#260). The migration is marked rollback_pending in case the child was
+%% stopped before it did so. Returns the result to report; never raises,
+%% like fail_queue/6.
+fail_timed_out_queue(Resource, MigrationId, Status) ->
+    Recorded =
+        try
+            rqm_db:get_queue_status(Resource, MigrationId)
+        catch
+            _:_ -> {error, unavailable}
+        end,
+    case Recorded of
+        {ok, #queue_migration_status{status = failed, error = Error}} ->
+            ?LOG_ERROR(
+                "rqm: ~ts was already marked failed when its time ran out; keeping its error",
+                [rabbit_misc:rs(Resource)]
+            ),
+            try
+                {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, Error)
+            catch
+                Class:Reason ->
+                    ?LOG_ERROR("rqm: could not mark migration ~s rollback_pending: ~tp:~tp", [
+                        format_migration_id(MigrationId), Class, Reason
+                    ])
+            end,
+            {error, Resource, Error};
+        _ ->
+            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []),
+            {error, Resource, timeout}
     end.
 
 %% Marks the queue failed and the migration rollback_pending. Never raises:
@@ -2600,6 +2636,9 @@ format_error_reason({message_count_mismatch, Expected, Actual, Diff}) ->
     io_lib:format("message count mismatch (expected: ~p, actual: ~p, diff: ~p)", [
         Expected, Actual, Diff
     ]);
+%% A reason already recorded as text, as a timed-out queue's is (#260).
+format_error_reason(Reason) when is_binary(Reason) ->
+    Reason;
 format_error_reason(Reason) ->
     io_lib:format("~tp", [Reason]).
 
