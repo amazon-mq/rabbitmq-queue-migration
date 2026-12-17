@@ -129,7 +129,7 @@ public class InterruptionTest {
     }
 
     // The same request an administrator sends next, from a user who may not send it.
-    valid &= checkRefusedStatusUpdate(config, migrationId, markRolledBack);
+    valid &= checkRefusedStatusUpdate(config, client, migrationId, markRolledBack);
 
     HttpResponse<String> marked = client.postMigrationRaw("status", migrationId, markRolledBack);
     valid &= expect(marked, 200, "rollback_completed for an interrupted migration");
@@ -155,11 +155,13 @@ public class InterruptionTest {
   }
 
   private static boolean checkRefusedStatusUpdate(
-      TestConfiguration config, String migrationId, String body) throws Exception {
+      TestConfiguration config, QueueMigrationClient client, String migrationId, String body)
+      throws Exception {
+    String before = storedStatus(client, migrationId);
     Client admin = config.createHttpClient();
     String password = "rqm-interrupt-" + UUID.randomUUID();
-    admin.createUser(MONITORING_USER, password.toCharArray(), List.of("monitoring"));
     try {
+      admin.createUser(MONITORING_USER, password.toCharArray(), List.of("monitoring"));
       admin.updatePermissions(
           config.getVirtualHost(), MONITORING_USER, new UserPermissions(".*", ".*", ".*"));
       QueueMigrationClient monitoring =
@@ -173,15 +175,30 @@ public class InterruptionTest {
       HttpResponse<String> refused = monitoring.postMigrationRaw("status", migrationId, body);
       boolean valid = expect(refused, 401, "rollback_completed from a monitoring user");
       valid &= expectField(refused, "reason", "Not administrator user");
-      String stored = monitoring.getMigrationDetails(migrationId).getStatus();
-      if (!"interrupted".equals(stored)) {
-        logger.error("❌ A refused rollback_completed left the status {}", stored);
+      String after = storedStatus(client, migrationId);
+      if (!before.equals(after)) {
+        logger.error(
+            "❌ A refused rollback_completed changed the status from {} to {}", before, after);
         valid = false;
       }
       return valid;
     } finally {
-      admin.deleteUser(MONITORING_USER);
+      try {
+        admin.deleteUser(MONITORING_USER);
+      } catch (Exception e) {
+        // Best effort: the user may not have been created.
+        logger.warn("Could not delete user {}: {}", MONITORING_USER, e.getMessage());
+      }
     }
+  }
+
+  private static String storedStatus(QueueMigrationClient client, String migrationId)
+      throws Exception {
+    QueueMigrationClient.MigrationDetailResponse details = client.getMigrationDetails(migrationId);
+    if (details == null) {
+      throw new IllegalStateException("migration " + migrationId + " not found");
+    }
+    return details.getStatus();
   }
 
   private static boolean expect(HttpResponse<String> response, int status, String what) {

@@ -90,8 +90,8 @@ public class AuthorizationTest {
       int migrationsBefore = migrationCount();
       String startPath = "/queue-migration/start/" + enc(vhost);
       expectRefused(MONITORING_USER, "POST", startPath, "{}", NOT_ADMIN);
-      // A start that got through would create its record asynchronously. Its listener
-      // suspension is not checked: with empty queues it is over before a check could see it.
+      // A start that got through writes its migration record before it prepares the nodes,
+      // so the record count catches every leaked start and listeners need no check of their own.
       Thread.sleep(3000);
       check(migrationCount() == migrationsBefore, "a refused start created a migration record");
 
@@ -99,8 +99,10 @@ public class AuthorizationTest {
       Response started = send(adminUser, adminPassword, "POST", startPath, "{}");
       check(started.status == 200, "administrator start returned " + started);
       String migrationId = mapper.readTree(started.body).path("migration_id").asText();
-      // Refused interrupts while the migration runs: one that got through would end it
-      // interrupted, and the wait for completed below would fail.
+      // Refused interrupts while the migration runs. One that got through while queues were
+      // still to start would end the migration interrupted, and the wait for completed below
+      // would fail. A leak is missed if the interrupt lands before the record exists (404) or
+      // after the last queue has started (completed overwrites it).
       String runningInterruptPath = "/queue-migration/interrupt/" + migrationId;
       expectRefused(MONITORING_USER, "POST", runningInterruptPath, null, NOT_ADMIN);
       expectRefused(MANAGEMENT_USER, "POST", runningInterruptPath, null, NOT_ADMIN);
@@ -284,6 +286,9 @@ public class AuthorizationTest {
 
   private static int migrationCount() throws Exception {
     Response r = send(adminUser, adminPassword, "GET", "/queue-migration/status", null);
+    if (r.status != 200) {
+      throw new RuntimeException("GET /queue-migration/status returned " + r);
+    }
     return mapper.readTree(r.body).path("migrations").size();
   }
 
