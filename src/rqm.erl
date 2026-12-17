@@ -57,7 +57,8 @@
     wait_for_migration/4,
     stop_child/3,
     run_validated_migration/4,
-    wait_for_shovel_completion/7
+    wait_for_shovel_completion/7,
+    maybe_set_default_queue_type/3
 ]).
 -endif.
 
@@ -610,10 +611,12 @@ run_created_migration(
 
         ok = post_migration_restore(Nodes, PreparationState, VHost),
 
-        %% The migration succeeded; optionally set the vhost default queue type.
-        %% This is best-effort: a failure here is logged but does not fail the
+        %% Optionally set the vhost default queue type, only once every queue
+        %% is migrated: an interrupted migration leaves classic queues that a
+        %% quorum default would make clients fail to redeclare (#253). This
+        %% is best-effort: a failure here is logged but does not fail the
         %% migration, which has already restored normal operations.
-        maybe_set_default_queue_type(VHost, SetDefaultQueueType),
+        maybe_set_default_queue_type(VHost, CompletionStatus, SetDefaultQueueType),
 
         %% A completed migration's final status is written last, just before
         %% the lock is released, so a client that sees it can start again at
@@ -629,6 +632,19 @@ run_created_migration(
     after
         global:del_lock(GlobalLockId)
     end.
+
+%% The default queue type is set only for a completed migration, not an
+%% interrupted one (#253).
+maybe_set_default_queue_type(VHost, completed, QueueType) ->
+    maybe_set_default_queue_type(VHost, QueueType);
+maybe_set_default_queue_type(VHost, CompletionStatus, QueueType) when is_binary(QueueType) ->
+    ?LOG_INFO(
+        "rqm: not setting the default queue type of vhost ~ts: the migration is ~ts",
+        [VHost, CompletionStatus]
+    ),
+    ok;
+maybe_set_default_queue_type(_VHost, _CompletionStatus, undefined) ->
+    ok.
 
 %% Optionally set the virtual host's default queue type after a successful
 %% migration. `undefined` (the default) leaves the vhost metadata untouched.
