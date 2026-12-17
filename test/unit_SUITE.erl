@@ -116,6 +116,10 @@
     message_ttl_opts_forces_tolerance_test/1,
     message_ttl_opts_without_flag_test/1,
     failed_preparation_cleans_up_snapshots_test/1,
+    preparation_missing_result_fails_test/1,
+    lost_node_fails_preparation_wait_test/1,
+    lost_node_fails_queue_count_wait_test/1,
+    node_start_failure_reported_test/1,
     failed_preparation_does_not_wait_test/1,
     preparation_cleanup_skips_none_mode_test/1,
     preparation_cleanup_honours_setting_test/1,
@@ -324,6 +328,10 @@ groups() ->
     [
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
+            preparation_missing_result_fails_test,
+            lost_node_fails_preparation_wait_test,
+            lost_node_fails_queue_count_wait_test,
+            node_start_failure_reported_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
             preparation_cleanup_honours_setting_test,
@@ -4739,6 +4747,80 @@ cleaned_up_snapshots() ->
     [Id || {_, {rqm_snapshot, cleanup_snapshot, [Id]}, _} <- meck:history(rqm_snapshot)].
 
 -define(PREPARATION_ERROR, {snapshot_failed, "vol-2", refused}).
+
+%% A node whose preparation task ends without a result fails preparation,
+%% rather than the migration running without it, and the snapshot of a node
+%% that did prepare is cleaned up (#234).
+preparation_missing_result_fails_test(_Config) ->
+    mock_snapshot_cleanup(),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    report_preparation(Gatherer, prepared({<<"snap-1">>, <<"vol-1">>, <<"i-1">>})),
+    ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_gatherer:finish(Gatherer),
+    ?assertEqual(
+        {error, {migration_preparation, {missing_results, 1}}},
+        catch rqm:collect_preparation_results(Gatherer, 2)
+    ),
+    meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
+    ?assertEqual([<<"snap-1">>], cleaned_up_snapshots()).
+
+%% A node lost while it prepares fails preparation, rather than leaving the
+%% coordinator waiting forever for its result (#234).
+lost_node_fails_preparation_wait_test(_Config) ->
+    mock_snapshot_cleanup(),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    %% The lost node's task forked and will never finish.
+    ok = rqm_gatherer:fork(Gatherer),
+    Lost = 'rqm_lost_node@nowhere',
+    Watch = rqm:start_node_watch(Gatherer, [node(), Lost]),
+    try
+        ?assertEqual(
+            {error, {migration_preparation, {node_down, Lost}}},
+            from_other_process(fun() -> catch rqm:collect_preparation_results(Gatherer, 1) end)
+        )
+    after
+        rqm:stop_node_watch(Watch)
+    end.
+
+%% A node lost before it reports its queue count fails the migration, rather
+%% than leaving the coordinator waiting forever (#234).
+lost_node_fails_queue_count_wait_test(_Config) ->
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_gatherer:in(Gatherer, {ok, {node_queue_count, 3}}),
+    ok = rqm_gatherer:finish(Gatherer),
+    ok = rqm_gatherer:fork(Gatherer),
+    Lost = 'rqm_lost_node@nowhere',
+    Watch = rqm:start_node_watch(Gatherer, [Lost]),
+    try
+        ?assertMatch(
+            {'EXIT', {{node_down, Lost}, _}},
+            from_other_process(fun() -> catch rqm:wait_for_total_queue_count(Gatherer, 2) end)
+        )
+    after
+        rqm:stop_node_watch(Watch)
+    end.
+
+%% A node that fails while selecting and starting its queues reports the
+%% failure as its count, so the coordinator does not wait for it (#234).
+node_start_failure_reported_test(_Config) ->
+    ok = meck:new(rabbit_db_queue, [no_link]),
+    ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, 3, meck:raise(error, boom)),
+    {ok, CountGatherer} = rqm_gatherer:start_link(),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(CountGatherer),
+    ok = rqm:start_migration_on_node(
+        CountGatherer,
+        Gatherer,
+        all,
+        #migration_opts{vhost = <<"/">>, migration_id = {1, node()}}
+    ),
+    Node = node(),
+    ?assertEqual(
+        {value, {error, {node_start_failed, Node, {error, boom}}}},
+        rqm_gatherer:out(CountGatherer)
+    ),
+    ?assertEqual(empty, rqm_gatherer:out(CountGatherer)).
 
 %% A node that fails before this one has reported must not leave this node's
 %% snapshot behind (#121).

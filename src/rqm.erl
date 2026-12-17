@@ -58,7 +58,10 @@
     stop_child/3,
     run_validated_migration/4,
     wait_for_shovel_completion/7,
-    maybe_set_default_queue_type/3
+    maybe_set_default_queue_type/3,
+    start_node_watch/2,
+    stop_node_watch/1,
+    wait_for_total_queue_count/2
 ]).
 -endif.
 
@@ -814,10 +817,15 @@ pre_migration_preparation(Nodes, VHost) ->
     {ok, PrepGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG("rqm: dispatching work to ~w nodes for migration preparation", [length(Nodes)]),
-    ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
-    ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
-
-    {ok, PreparationState} = collect_preparation_results(PrepGatherer, length(Nodes)),
+    Watch = start_node_watch(PrepGatherer, Nodes),
+    {ok, PreparationState} =
+        try
+            ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
+            ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
+            collect_preparation_results(PrepGatherer, length(Nodes))
+        after
+            stop_node_watch(Watch)
+        end,
     ?LOG_DEBUG("rqm: PreparationState ~tp", [PreparationState]),
 
     PrepEnd = erlang:system_time(second),
@@ -842,8 +850,12 @@ collect_preparation_results(Gatherer, 0, Acc) ->
 collect_preparation_results(Gatherer, Count, Acc) ->
     case rqm_gatherer:out(Gatherer) of
         empty ->
-            ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [migration_preparation]),
-            {ok, Acc};
+            %% Every node's task ended, but not every node sent a result, so
+            %% a node did not prepare (#234).
+            ?LOG_ERROR("rqm: ~b node(s) ended migration preparation without a result", [Count]),
+            true = unlink(Gatherer),
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, 0, Acc) end),
+            throw({error, {migration_preparation, {missing_results, Count}}});
         {value, {ok, Result}} when is_map(Result) ->
             collect_preparation_results(Gatherer, Count - 1, maps:merge(Acc, Result));
         {value, {error, Error}} ->
@@ -1128,10 +1140,19 @@ mcq_qq_migration(
     ),
 
     NodeAllocations = compute_node_allocations(Nodes, Opts),
-    {ok, PidsAndRefs} = start_migration_on_each_node(
-        NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
-    ),
-    {ok, TotalQueueCount} = wait_for_total_queue_count(QueueCountGatherer, length(Nodes)),
+    Watch = start_node_watch(QueueCountGatherer, Nodes),
+    {PidsAndRefs, TotalQueueCount} =
+        try
+            {ok, PidsAndRefs0} = start_migration_on_each_node(
+                NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
+            ),
+            {ok, TotalQueueCount0} = wait_for_total_queue_count(
+                QueueCountGatherer, length(Nodes)
+            ),
+            {PidsAndRefs0, TotalQueueCount0}
+        after
+            stop_node_watch(Watch)
+        end,
 
     ?LOG_DEBUG(
         "rqm: waiting for all workers to complete migrating ~tp queues (migration ~s)",
@@ -1191,9 +1212,37 @@ wait_for_total_queue_count(Gatherer, NodeCount, Acc0) ->
         {value, {ok, {node_queue_count, QueueCount}}} ->
             Acc1 = [QueueCount | Acc0],
             wait_for_total_queue_count(Gatherer, NodeCount - 1, Acc1);
+        {value, {error, Reason}} ->
+            %% A node was lost, or could not start its queues (#234).
+            error(Reason);
         Unexpected ->
             error({unexpected_value, Unexpected})
     end.
+
+%% Until stopped, puts an error in Gatherer for the first of Nodes to go
+%% down, so that a wait for a result that node can no longer send ends, and
+%% fails the migration through its usual path, rather than waiting forever
+%% (#234). A node that is already down is reported at once.
+start_node_watch(Gatherer, Nodes) ->
+    Self = self(),
+    Ref = make_ref(),
+    Watch = spawn_link(fun() ->
+        _ = [erlang:monitor_node(N, true) || N <- Nodes, N =/= node()],
+        Self ! {Ref, watching},
+        receive
+            {nodedown, Node} ->
+                ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
+                ok = rqm_gatherer:in(Gatherer, {error, {node_down, Node}})
+        end
+    end),
+    receive
+        {Ref, watching} -> Watch
+    end.
+
+stop_node_watch(Watch) ->
+    true = unlink(Watch),
+    true = exit(Watch, kill),
+    ok.
 
 wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) ->
     wait_for_per_queue_migration_results(Gatherer, TotalQueueCount, false, false, []).
@@ -1269,8 +1318,28 @@ start_migration_on_each_node(
         Rest, QueueCountGatherer, Gatherer, Opts, Acc1
     ).
 
-start_migration_on_node(
-    QueueCountGatherer,
+%% A node always reports its queue count, or the error that stopped it
+%% selecting and starting its queues, so the coordinator does not wait for it
+%% forever (#234).
+start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, #migration_opts{} = Opts) ->
+    GathererInData =
+        try
+            select_and_start_node_queues(Gatherer, NodeBatchSize, Opts)
+        catch
+            Class:Reason:Stack ->
+                ?LOG_ERROR("rqm: node ~tp could not start its queues: ~tp:~tp", [
+                    node(), Class, Reason
+                ]),
+                ?LOG_ERROR("~tp", [Stack]),
+                {error, {node_start_failed, node(), {Class, Reason}}}
+        end,
+    %% NB: *must* do this after calling process_queues_for_migration,
+    %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
+    %% QueueCountGatherer
+    ok = rqm_gatherer:in(QueueCountGatherer, GathererInData),
+    ok = rqm_gatherer:finish(QueueCountGatherer).
+
+select_and_start_node_queues(
     Gatherer,
     NodeBatchSize,
     #migration_opts{
@@ -1337,11 +1406,7 @@ start_migration_on_node(
             false ->
                 {ok, {node_queue_count, 0}}
         end,
-    %% NB: *must* do this after calling process_queues_for_migration,
-    %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
-    %% QueueCountGatherer
-    ok = rqm_gatherer:in(QueueCountGatherer, GathererInData),
-    ok = rqm_gatherer:finish(QueueCountGatherer).
+    GathererInData.
 
 process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;
