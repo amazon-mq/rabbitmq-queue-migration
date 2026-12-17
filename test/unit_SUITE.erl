@@ -246,6 +246,9 @@
     wait_for_migration_timeout_names_queue_test/1,
     crashed_worker_reports_once_test/1,
     timed_out_worker_reports_once_test/1,
+    queue_completed_as_budget_ends_reported_completed_test/1,
+    shovel_wait_takes_what_is_left_of_budget_test/1,
+    completed_shovel_wait_ok_after_budget_test/1,
     timed_out_child_shovels_cleared_after_failing_queue_test/1,
     killed_child_queue_failed_before_shovels_cleared_test/1,
     shovel_without_parameter_cleared_test/1,
@@ -545,6 +548,9 @@ groups() ->
             wait_for_migration_timeout_names_queue_test,
             crashed_worker_reports_once_test,
             timed_out_worker_reports_once_test,
+            queue_completed_as_budget_ends_reported_completed_test,
+            shovel_wait_takes_what_is_left_of_budget_test,
+            completed_shovel_wait_ok_after_budget_test,
             timed_out_child_shovels_cleared_after_failing_queue_test,
             killed_child_queue_failed_before_shovels_cleared_test,
             shovel_without_parameter_cleared_test,
@@ -3199,6 +3205,102 @@ timed_out_worker_reports_once_test(_Config) ->
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
 
+%% The child marks its queue completed, then the budget ends before it
+%% reports. The queue is reported completed, not failed (#181).
+queue_completed_as_budget_ends_reported_completed_test(_Config) ->
+    mock_worker_db(),
+    rqm_test_child = ets:new(rqm_test_child, [public, named_table]),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                true = ets:insert(rqm_test_child, {child, self()}),
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    %% The completed status is only seen once the child is dead, as it
+    %% would be if the child marked the queue just before it was killed.
+    ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
+        [{_, Child}] = ets:lookup(rqm_test_child, child),
+        false = is_process_alive(Child),
+        {ok, #queue_migration_status{
+            key = {R, M}, queue_resource = R, migration_id = M, status = completed
+        }}
+    end),
+    ok = meck:expect(rqm_db, update_queue_status_completed, 2, {ok, completed}),
+    ok = meck:expect(rqm_db, update_migration_completed_count, 1, {ok, 1}),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{ok, Resource, "queue 'q' in vhost '/'"}], run_worker(Resource)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_completed, 2)),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_completed_count, 1)),
+    true = ets:delete(rqm_test_child).
+
+%% A shovel wait runs until the queue's budget ends, rather than for a
+%% fixed number of timeout periods from when it started (#181).
+shovel_wait_takes_what_is_left_of_budget_test(_Config) ->
+    ok = mock_shovel_wait(5, 5),
+    Started = erlang:monotonic_time(millisecond),
+    Result = run_shovel_wait(Started + 1500),
+    Elapsed = erlang:monotonic_time(millisecond) - Started,
+    ?assertMatch({error, {shovel_timeout, unknown, #{src_count := 5}}}, Result),
+    ?assert(Elapsed >= 1500),
+    ?assert(Elapsed < 5000).
+
+%% A transfer that is complete when its wait starts completes, even with
+%% none of the budget left (#181).
+completed_shovel_wait_ok_after_budget_test(_Config) ->
+    ok = mock_shovel_wait(0, 10),
+    ?assertEqual(ok, run_shovel_wait(erlang:monotonic_time(millisecond) - 1)).
+
+mock_shovel_wait(SrcCount, DestCount) ->
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, get_message_count, fun(Q) ->
+        case amqqueue:get_name(Q) of
+            #resource{name = <<"q">>} -> {ok, SrcCount};
+            #resource{name = <<"tmp_q">>} -> {ok, DestCount}
+        end
+    end),
+    ok = meck:expect(rqm_db, update_queue_status_progress, 3, {ok, in_progress}),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, 0, 60000).
+
+run_shovel_wait(QueueDeadline) ->
+    Src = amqqueue:new(
+        rabbit_misc:r(<<"/">>, queue, <<"q">>), none, true, false, none, [], <<"/">>, #{}
+    ),
+    Dest = amqqueue:new(
+        rabbit_misc:r(<<"/">>, queue, <<"tmp_q">>), none, true, false, none, [], <<"/">>, #{}
+    ),
+    Opts = #migration_opts{
+        vhost = <<"/">>,
+        migration_id = {1, node()},
+        queue_deadline = QueueDeadline
+    },
+    from_other_process(fun() ->
+        try
+            rqm:wait_for_shovel_completion(
+                <<"s">>,
+                <<"/">>,
+                rabbit_misc:r(<<"/">>, queue, <<"q">>),
+                Src,
+                Dest,
+                #{expected_total => 10},
+                Opts
+            )
+        catch
+            error:Reason -> {error, Reason}
+        end
+    end).
+
 %% A child killed at the timeout did not clear the shovel it may have been
 %% running; the worker clears it, after marking the queue failed (#214).
 timed_out_child_shovels_cleared_after_failing_queue_test(_Config) ->
@@ -3685,6 +3787,11 @@ mock_worker_db() ->
     end),
     ok = meck:expect(rqm_db, update_queue_status_failed, fun(_, _, _, _, _, _) -> {ok, failed} end),
     ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {ok, pending} end),
+    ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
+        {ok, #queue_migration_status{
+            key = {R, M}, queue_resource = R, migration_id = M, status = in_progress
+        }}
+    end),
     ok = meck:new(rabbit_binding, [non_strict, no_link]),
     ok = meck:expect(rabbit_binding, list_for_destination, fun(_) -> [] end),
     %% No migration shovel exists unless a test says otherwise, so that a
