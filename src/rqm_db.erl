@@ -411,7 +411,7 @@ update_queue_status_failed(
 ) ->
     ErrorMsg =
         case ErrorDetails of
-            {shovel_timeout, ExpectedCount, CurrentCounts} ->
+            {_Class, {shovel_timeout, ExpectedCount, CurrentCounts}, _Stack} ->
                 SrcCount = maps:get(src_count, CurrentCounts, 0),
                 DestCount = maps:get(dest_count, CurrentCounts, 0),
                 rqm_util:unicode_format(
@@ -424,8 +424,6 @@ update_queue_status_failed(
                 rqm_util:unicode_format("Timeout: ~p", [Details]);
             {queue_not_found, Details} ->
                 rqm_util:unicode_format("Queue not found: ~p", [Details]);
-            shovel_timeout ->
-                <<"Shovel operation timed out">>;
             Other ->
                 rqm_util:unicode_format("Migration failed: ~p", [Other])
         end,

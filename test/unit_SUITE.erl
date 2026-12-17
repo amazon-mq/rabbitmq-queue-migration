@@ -271,6 +271,7 @@
     failed_queue_keeps_rollback_metadata_test/1,
     failed_queue_without_record_test/1,
     failed_queue_error_keeps_unicode_test/1,
+    shovel_timeout_error_message_test/1,
     unsynchronized_queues_message_keeps_unicode_test/1,
     rollback_pending_is_sticky_test/1,
     rollback_completed_after_pending_test/1,
@@ -575,7 +576,8 @@ groups() ->
             completed_queue_without_record_test,
             failed_queue_keeps_rollback_metadata_test,
             failed_queue_without_record_test,
-            failed_queue_error_keeps_unicode_test
+            failed_queue_error_keeps_unicode_test,
+            shovel_timeout_error_message_test
         ]},
         {migration_records, [], [
             rollback_pending_is_sticky_test,
@@ -3251,7 +3253,7 @@ shovel_wait_takes_what_is_left_of_budget_test(_Config) ->
     Started = erlang:monotonic_time(millisecond),
     Result = run_shovel_wait(Started + 1500),
     Elapsed = erlang:monotonic_time(millisecond) - Started,
-    ?assertMatch({error, {shovel_timeout, unknown, #{src_count := 5}}}, Result),
+    ?assertMatch({error, {shovel_timeout, 10, #{src_count := 5}}}, Result),
     ?assert(Elapsed >= 1500),
     ?assert(Elapsed < 5000).
 
@@ -4547,6 +4549,20 @@ failed_queue_error_keeps_unicode_test(_Config) ->
     ),
     {ok, #queue_migration_status{error = Error}} = rqm_db:get_queue_status(Resource, MigrationId),
     ?assertEqual(<<"error: {badmatch,<<\"caf\x{E9}\"/utf8>>}"/utf8>>, Error).
+
+%% A shovel timeout, recorded as the child records any failure, is stored as
+%% a readable message that names the expected count (#261).
+shovel_timeout_error_message_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"shovel-timeout">>),
+    MigrationId = rqm_util:generate_migration_id(),
+    Counts = #{src_count => 5, dest_count => 3, total_count => 8},
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource, MigrationId, undefined, 0, 0, {error, {shovel_timeout, 10, Counts}, []}
+    ),
+    {ok, #queue_migration_status{error = Error}} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertEqual(
+        <<"Shovel timeout: expected 10 messages, found 5 in source + 3 in destination">>, Error
+    ).
 
 %% /check must report unsynchronized queues whatever their names (#126).
 unsynchronized_queues_message_keeps_unicode_test(_Config) ->
