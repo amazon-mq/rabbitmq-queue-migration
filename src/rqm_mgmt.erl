@@ -149,7 +149,7 @@ to_json(ReqData, {status_list, Context}) ->
 to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} = Context) ->
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
     Json = rabbit_json:encode(#{
-        migration => migration_to_json_detail(Migration),
+        migration => (migration_to_json_detail(Migration))#{orphaned => orphaned(Migration)},
         queues => [queue_status_to_json(Q) || Q <- QueueStatuses]
     }),
     {Json, ReqData, {status_detail, Context}}.
@@ -319,6 +319,16 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 rollback_pending_migration_ids => [
                     rqm_util:format_migration_id(Id)
                  || {Id, _VHost, _HasSnapshots} <- Pending
+                ]
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {orphaned_in_progress, Orphaned}} = Error ->
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => rqm_checks:format_validation_error(Error),
+                orphaned_migration_ids => [
+                    rqm_util:format_migration_id(Id)
+                 || {Id, _VHost, _HasSnapshots} <- Orphaned
                 ]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
@@ -741,13 +751,13 @@ invalid_option(Option, Detail) ->
 %% running, a rollback_pending migration can be marked either way. One left
 %% in_progress or interrupted can also be marked rollback_completed: a cluster
 %% restored from a migration's snapshots has that migration's record as it was
-%% when the snapshot was taken.
+%% when the snapshot was taken. One left in_progress whose coordinator is
+%% gone, or interrupted, can also be marked rollback_skipped, to keep the
+%% cluster as it is (#246).
 rollback_end_from(_To, true) ->
     [];
-rollback_end_from(rollback_completed, false) ->
-    [rollback_pending, in_progress, interrupted];
-rollback_end_from(rollback_skipped, false) ->
-    [rollback_pending].
+rollback_end_from(_To, false) ->
+    [rollback_pending, in_progress, interrupted].
 
 rollback_end_conflict_reason(To, true, _Status) ->
     rqm_util:unicode_format(
@@ -755,7 +765,13 @@ rollback_end_conflict_reason(To, true, _Status) ->
         [To]
     );
 rollback_end_conflict_reason(rollback_skipped, false, Status) ->
-    conflict_reason(Status, rollback_pending, "marked rollback_skipped");
+    rabbit_data_coercion:to_binary(
+        io_lib:format(
+            "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
+            "or interrupted can be marked rollback_skipped.",
+            [Status]
+        )
+    );
 rollback_end_conflict_reason(rollback_completed, false, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
@@ -794,6 +810,13 @@ acting_user(_Context) ->
 
 migration_running() ->
     rqm:status() =:= {ok, in_progress}.
+
+%% A migration left in_progress while no migration runs lost its coordinator
+%% (#246).
+orphaned(#queue_migration{status = in_progress}) ->
+    not migration_running();
+orphaned(#queue_migration{}) ->
+    false.
 
 conflict_reason(Status, Required, Action) ->
     rabbit_data_coercion:to_binary(

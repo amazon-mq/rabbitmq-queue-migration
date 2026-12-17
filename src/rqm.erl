@@ -142,8 +142,9 @@ validate_and_start(OptsMap) when is_map(OptsMap) ->
     end.
 
 validate_and_hand_off(LockId, OptsMap) ->
-    Opts = build_migration_opts(migration, OptsMap),
-    case pre_migration_validation(shovel_plugin, Opts) of
+    Opts0 = build_migration_opts(migration, OptsMap),
+    Opts1 = Opts0#migration_opts{lock_held = true},
+    case pre_migration_validation(shovel_plugin, Opts1) of
         {ok, Nodes, ValidatedOpts} ->
             MigrationId = rqm_util:generate_migration_id(),
             StartOpts = ValidatedOpts#migration_opts{migration_id = MigrationId},
@@ -242,8 +243,8 @@ pre_migration_validation(shovel_plugin, Opts) ->
     handle_check_shovel_plugin(rqm_checks:check_shovel_plugin(), Opts);
 pre_migration_validation(khepri_disabled, Opts) ->
     handle_check_khepri_disabled(rqm_checks:check_khepri_disabled(), Opts);
-pre_migration_validation(no_rollback_pending, Opts) ->
-    handle_check_no_rollback_pending(rqm_checks:check_no_rollback_pending(), Opts);
+pre_migration_validation(no_rollback_pending, #migration_opts{lock_held = LockHeld} = Opts) ->
+    handle_check_no_rollback_pending(rqm_checks:check_no_rollback_pending(LockHeld), Opts);
 pre_migration_validation(relaxed_checks_setting, Opts) ->
     handle_check_relaxed_checks_setting(rqm_checks:check_relaxed_checks_setting(), Opts);
 pre_migration_validation(
@@ -312,7 +313,9 @@ handle_check_khepri_disabled({error, khepri_enabled}, _Opts) ->
 
 handle_check_no_rollback_pending(ok, Opts) ->
     pre_migration_validation(relaxed_checks_setting, Opts);
-handle_check_no_rollback_pending({error, {rollback_pending, _}} = Error, _Opts) ->
+handle_check_no_rollback_pending({error, {Unresolved, _}} = Error, _Opts) when
+    Unresolved =:= rollback_pending; Unresolved =:= orphaned_in_progress
+->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
     Error.
 

@@ -31,7 +31,7 @@ Reading migration state and running the compatibility check need a user with the
 `POST /api/queue-migration/status/:migration_id` ends a failed migration's pending rollback. It accepts two bodies; any other status gets `400`:
 
 - `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots.
-- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
+- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration, or one left `in_progress` after it stopped without finishing, as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
 
 While any migration is `rollback_pending`, no other migration can start (see [Rollback Pending](#error-handling)), so one of the two must be set first. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`. For `rollback_completed`:
 
@@ -49,7 +49,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 }
 ```
 
-`rollback_skipped` follows the same rules, except that only a `rollback_pending` migration can be marked: any other status, apart from a repeat, gets `409 Conflict`.
+`rollback_skipped` follows the same rules: a migration that is `rollback_pending`, `in_progress` or `interrupted` can be marked, and any other status, apart from a repeat, gets `409 Conflict`. A migration that is `in_progress` while no migration is running stopped without finishing, for example because its coordinating node was restarted, and no other migration can start until it is marked.
 
 **Example:**
 ```bash
@@ -939,6 +939,18 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 One or more earlier migrations, in any vhost, failed and are waiting for a rollback. `rollback_pending_migration_ids` lists every one, most recent first, and the reason names each by vhost, start time and node, so a record left from an earlier plugin version can be told from a fresh failure. The reason suggests a restore only for a migration that recorded snapshots (not one that ran in snapshot mode `none`), and marks the others `no snapshots`. `/check` reports the same as its `no_rollback_pending` check.
 
 **Action:** For each migration listed, either mark it `rollback_skipped` to keep the cluster as it is, or, only if no migration has completed since it failed, restore the cluster from its snapshots and mark it `rollback_completed` (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#partial-migration-recovery)), then start again.
+
+**Migration Stopped Without Finishing:**
+```json
+{
+  "error": "bad_request",
+  "reason": "1 earlier migration(s) are in_progress although no migration is running, so they stopped without finishing: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
+  "orphaned_migration_ids": ["ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"]
+}
+```
+An earlier migration's record is still `in_progress`, but no migration is running: its coordinator stopped without finishing, for example because its node was restarted. Its queues may be partly migrated, and its snapshots can still be restored, which would undo any later migration. This is reported only when no migration is `rollback_pending`. `/check` reports it as its `no_rollback_pending` check.
+
+**Action:** As for Rollback Pending: mark each migration listed `rollback_skipped` (the management UI shows a **Keep Cluster As Is (Skip Rollback)** button on its details page), or restore and mark it `rollback_completed`, then start again.
 
 **Validation Failed:**
 ```json

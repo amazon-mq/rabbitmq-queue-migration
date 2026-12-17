@@ -324,7 +324,15 @@ rabbitmq-plugins enable rabbitmq_shovel
 
 **Solution:** Check the logs for the crash reason, then interrupt and restart the migration if needed. Report the issue if it reproduces.
 
-#### 3. Network Issues
+#### 3. Coordinator Stopped
+
+**Symptom:** The migration shows `in_progress`, but `GET /api/queue-migration/status` reports `not_running`, and a new start is refused because the migration stopped without finishing.
+
+**Cause:** The node coordinating the migration was restarted or crashed while it ran. Its record was never finished, and its queues may be partly migrated.
+
+**Solution:** Check each of its queues as for [Partial Migration Recovery](#partial-migration-recovery), then mark the migration `rollback_skipped` (the **Keep Cluster As Is (Skip Rollback)** button on its details page) or, after a restore from its snapshots, `rollback_completed`.
+
+#### 4. Network Issues
 
 **Symptom:** Shovels created but no message transfer
 

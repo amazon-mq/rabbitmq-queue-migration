@@ -178,5 +178,9 @@
     set_default_queue_type = undefined :: undefined | binary(),
     %% When a queue's time budget ends (erlang:monotonic_time(millisecond)),
     %% set for the queue's migration child (#181).
-    queue_deadline = undefined :: undefined | integer()
+    queue_deadline = undefined :: undefined | integer(),
+    %% Whether the caller holds the migration lock while it validates, so
+    %% that a migration record left in_progress cannot belong to a running
+    %% migration (#246).
+    lock_held = false :: boolean()
 }).

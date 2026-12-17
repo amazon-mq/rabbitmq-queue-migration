@@ -54,7 +54,8 @@
     get_queue_migration_status/1,
     queue_migration_exists/1,
     get_rollback_pending_migration/0,
-    get_rollback_pending_migrations/0
+    get_rollback_pending_migrations/0,
+    get_in_progress_migrations/0
 ]).
 
 %% General queue operations
@@ -603,6 +604,15 @@ get_rollback_pending_migration() ->
 -spec get_rollback_pending_migrations() -> [#queue_migration{}].
 get_rollback_pending_migrations() ->
     Pattern = #queue_migration{status = rollback_pending, _ = '_'},
+    lists:sort(
+        fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
+        mnesia:dirty_match_object(queue_migration, Pattern)
+    ).
+
+%% @doc Every migration with in_progress status, most recent first
+-spec get_in_progress_migrations() -> [#queue_migration{}].
+get_in_progress_migrations() ->
+    Pattern = #queue_migration{status = in_progress, _ = '_'},
     lists:sort(
         fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
         mnesia:dirty_match_object(queue_migration, Pattern)

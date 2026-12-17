@@ -58,11 +58,17 @@ SPDX-License-Identifier: Apache-2.0
 
   <!-- updatable, so this section appears or goes when the status changes while the page is open -->
   <div class="updatable">
-  <% if (user_administrator && queue_migration_detail_status.migration.status === 'rollback_pending') { %>
+  <% var rqmOrphaned = queue_migration_detail_status.migration.orphaned === true; %>
+  <% if (user_administrator && (queue_migration_detail_status.migration.status === 'rollback_pending' || rqmOrphaned)) { %>
   <%   var rqmHasSnapshots = (queue_migration_detail_status.migration.snapshots || []).some(function(s) { return s.snapshot_id && s.snapshot_id !== 'none'; }); %>
   <div class="section">
-    <h2>Rollback Pending</h2>
+    <h2><%= rqmOrphaned ? 'Migration Stopped Without Finishing' : 'Rollback Pending' %></h2>
     <p>
+      <% if (rqmOrphaned) { %>
+      This migration is still in progress, but no migration is running: it stopped without
+      finishing, for example because a node restarted while it ran. Its queues may be partly
+      migrated.
+      <% } %>
       No other migration can start until this one's rollback is resolved.
       <% if (rqmHasSnapshots) { %>
       If no migration has completed since this one failed, you can restore the cluster from this
