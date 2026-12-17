@@ -57,10 +57,14 @@
 
 %% How long a check waits for one node or queue to answer. A healthy node or
 %% queue answers these calls in milliseconds; this only bounds a hung one.
+%% QUEUE_ASK_MARGIN_MS is how much longer than one call the disk check waits
+%% for all of its queues to report (#254).
 -ifdef(TEST).
 -define(CHECK_CALL_TIMEOUT_MS, 500).
+-define(QUEUE_ASK_MARGIN_MS, 500).
 -else.
 -define(CHECK_CALL_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-define(QUEUE_ASK_MARGIN_MS, 5000).
 -endif.
 
 %%----------------------------------------------------------------------------
@@ -442,12 +446,59 @@ estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
     end.
 
 estimate_queues_disk_usage(Queues) ->
-    Usages = [get_queue_disk_usage(Queue) || Queue <- Queues],
-    case [Name || {timeout, Name} <- Usages] of
+    Usages = queues_disk_usage(Queues),
+    case [Name || {unanswered, Name} <- Usages] of
         [] ->
             {ok, estimate_peak_usage(length(Queues), lists:sum(Usages))};
         Unanswered ->
             {error, {queue_size_unknown, Unanswered}}
+    end.
+
+%% Ask every queue for its size at once, so that queues which do not answer
+%% cost one call timeout in all rather than one each (#254). Each queue is
+%% asked from its own process. A queue whose process has not answered by the
+%% deadline, or crashed, counts as unanswered. Results keep the queues' order.
+-spec queues_disk_usage([amqqueue:amqqueue()]) ->
+    [non_neg_integer() | {unanswered, rabbit_types:r(queue)}].
+queues_disk_usage(Queues) ->
+    Ref = make_ref(),
+    Self = self(),
+    Askers = [
+        {
+            amqqueue:get_name(Queue),
+            spawn_monitor(fun() -> Self ! {Ref, self(), get_queue_disk_usage(Queue)} end)
+        }
+     || Queue <- Queues
+    ],
+    %% Each call has its own timeout, so this deadline only bounds an asker
+    %% that is stuck somewhere else.
+    Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
+    [await_disk_usage(Ref, Name, Pid, MRef, Deadline) || {Name, {Pid, MRef}} <- Askers].
+
+await_disk_usage(Ref, Name, Pid, MRef, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Ref, Pid, Usage} ->
+            erlang:demonitor(MRef, [flush]),
+            Usage;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            ?LOG_WARNING(
+                "rqm: disk: asking queue ~ts for its size failed: ~tp",
+                [rabbit_misc:rs(Name), Reason]
+            ),
+            {unanswered, Name}
+    after Timeout ->
+        exit(Pid, kill),
+        erlang:demonitor(MRef, [flush]),
+        %% The asker may have answered before it was killed.
+        receive
+            {Ref, Pid, _} -> ok
+        after 0 -> ok
+        end,
+        ?LOG_WARNING("rqm: disk: queue ~ts did not report its size in time", [
+            rabbit_misc:rs(Name)
+        ]),
+        {unanswered, Name}
     end.
 
 estimate_peak_usage(QueueCount, TotalUsage) ->
@@ -472,16 +523,16 @@ estimate_peak_usage(QueueCount, TotalUsage) ->
 
     RequiredSpace.
 
-%% @doc Get disk usage for a single queue, or `{timeout, QueueName}' if it
-%% does not report it in time.
+%% @doc Get disk usage for a single queue, or `{unanswered, QueueName}' if it
+%% does not report it in time or cannot be asked.
 -spec get_queue_disk_usage(amqqueue:amqqueue()) ->
-    non_neg_integer() | {timeout, rabbit_types:r(queue)}.
+    non_neg_integer() | {unanswered, rabbit_types:r(queue)}.
 get_queue_disk_usage(Queue) ->
     QueueName = amqqueue:get_name(Queue),
     % Get queue information including message count and message bytes usage
     case queue_info(Queue, [messages, message_bytes]) of
-        timeout ->
-            {timeout, QueueName};
+        Unanswered when Unanswered =:= timeout; Unanswered =:= unreachable ->
+            {unanswered, QueueName};
         QueueInfo ->
             Messages = proplists:get_value(messages, QueueInfo, 0),
             MessageBytes = proplists:get_value(message_bytes, QueueInfo, 0),
@@ -493,8 +544,10 @@ get_queue_disk_usage(Queue) ->
     end.
 
 %% As rabbit_amqqueue:info/2, which waits for a classic queue's answer with
-%% no timeout, but returns `timeout' if it does not answer in time (#213).
--spec queue_info(amqqueue:amqqueue(), [atom()]) -> [{atom(), term()}] | timeout.
+%% no timeout, but returns `timeout' if it does not answer in time (#213), and
+%% `unreachable' if the call exits otherwise, for example because the queue's
+%% process or node is gone (#254).
+-spec queue_info(amqqueue:amqqueue(), [atom()]) -> [{atom(), term()}] | timeout | unreachable.
 queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
     QPid = amqqueue:get_pid(Queue),
     try delegate:invoke(QPid, {gen_server2, call, [{info, Items}, ?CHECK_CALL_TIMEOUT_MS]}) of
@@ -507,7 +560,13 @@ queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
                 "rqm: disk: queue ~ts did not report its size within ~b ms",
                 [rabbit_misc:rs(amqqueue:get_name(Queue)), ?CHECK_CALL_TIMEOUT_MS]
             ),
-            timeout
+            timeout;
+        exit:Reason ->
+            ?LOG_WARNING(
+                "rqm: disk: queue ~ts could not be asked for its size: ~tp",
+                [rabbit_misc:rs(amqqueue:get_name(Queue)), Reason]
+            ),
+            unreachable
     end;
 queue_info(Queue, Items) ->
     rabbit_amqqueue:info(Queue, Items).
