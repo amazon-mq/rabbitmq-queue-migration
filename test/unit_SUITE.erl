@@ -117,6 +117,20 @@
     message_ttl_opts_without_flag_test/1,
     failed_preparation_cleans_up_snapshots_test/1,
     preparation_missing_result_fails_test/1,
+    guard_resumes_when_coordinator_lost_test/1,
+    guard_waits_for_local_work_test/1,
+    guard_keeps_newer_suspension_test/1,
+    guard_refuses_older_migration_test/1,
+    guard_refuses_ended_coordinator_test/1,
+    guard_refuses_work_only_for_lost_coordinator_test/1,
+    guard_release_coordinator_test/1,
+    guard_keeps_suspension_on_lost_connection_test/1,
+    guard_resumes_after_coordinator_unreachable_test/1,
+    guard_skips_resume_while_draining_test/1,
+    guard_resumes_each_listener_test/1,
+    restore_releases_guard_test/1,
+    dispatch_refused_after_coordinator_lost_test/1,
+    dispatch_holds_listeners_test/1,
     reported_node_down_waits_for_others_test/1,
     preparation_cleanup_counts_each_node_once_test/1,
     late_preparation_listeners_resumed_under_lock_test/1,
@@ -296,6 +310,7 @@
 %% Test groups
 all() ->
     [
+        {group, listener_guard},
         {group, base64url_encoding},
         {group, base64url_decoding},
         {group, roundtrip_tests},
@@ -328,6 +343,22 @@ all() ->
 
 groups() ->
     [
+        {listener_guard, [], [
+            guard_resumes_when_coordinator_lost_test,
+            guard_waits_for_local_work_test,
+            guard_keeps_newer_suspension_test,
+            guard_refuses_older_migration_test,
+            guard_refuses_ended_coordinator_test,
+            guard_refuses_work_only_for_lost_coordinator_test,
+            guard_release_coordinator_test,
+            guard_keeps_suspension_on_lost_connection_test,
+            guard_resumes_after_coordinator_unreachable_test,
+            guard_skips_resume_while_draining_test,
+            guard_resumes_each_listener_test,
+            restore_releases_guard_test,
+            dispatch_refused_after_coordinator_lost_test,
+            dispatch_holds_listeners_test
+        ]},
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
             preparation_missing_result_fails_test,
@@ -659,6 +690,8 @@ init_per_testcase(_TestCase, Config) ->
     Config.
 
 end_per_testcase(_TestCase, _Config) ->
+    %% A guard left by a test that timed out.
+    _ = catch gen_server:stop(rqm_listener_guard),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
@@ -2708,7 +2741,7 @@ run_node_selection(NodeBatchSize, Opts) ->
     {ok, QueueCountGatherer} = rqm_gatherer:start_link(),
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(QueueCountGatherer),
-    ok = rqm:start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts),
+    ok = rqm:start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()),
     receive
         {selected, Names} -> {ok, Names}
     after 0 -> {ok, []}
@@ -5031,3 +5064,372 @@ successful_preparation_keeps_snapshots_test(_Config) ->
         collect_preparation([prepared(Snapshot)])
     ),
     ?assertError(timeout, meck:wait(rqm_snapshot, cleanup_snapshot, '_', 500)).
+
+%% =============================================================================
+%% Listener guard (#285, #288)
+%% =============================================================================
+
+%% Starts the guard, with listeners mocked: suspending returns [l1], and each
+%% resume is sent to the test process.
+start_listener_guard() ->
+    Self = self(),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, suspend_non_http_listeners, fun() -> {ok, [l1]} end),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    {ok, Guard} = rqm_listener_guard:start_link(),
+    true = unlink(Guard),
+    Guard.
+
+stop_listener_guard(Guard) ->
+    ok = gen_server:stop(Guard).
+
+coordinator() ->
+    spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end).
+
+stop_coordinator(Coordinator) ->
+    MRef = monitor(process, Coordinator),
+    Coordinator ! stop,
+    receive
+        {'DOWN', MRef, process, Coordinator, _} -> ok
+    end.
+
+assert_resumed(Listeners) ->
+    receive
+        {resumed, Resumed} -> ?assertEqual(Listeners, Resumed)
+    after 5000 -> ct:fail(listeners_not_resumed)
+    end.
+
+assert_not_resumed() ->
+    %% A call orders this check after the guard has handled what came before.
+    _ = sys:get_state(rqm_listener_guard),
+    receive
+        {resumed, Resumed} -> ct:fail({resumed, Resumed})
+    after 200 -> ok
+    end.
+
+migration_id(N) ->
+    {N, node()}.
+
+guard_state() ->
+    sys:get_state(rqm_listener_guard).
+
+%% The monitor the guard holds on the coordinator it watches.
+guard_monitor() ->
+    %% #state{suspension = #suspension{monitor = MRef}}
+    element(4, element(2, guard_state())).
+
+%% A pid on a node this node can't reach.
+unreachable_pid() ->
+    Node = <<"rqm_unreachable@localhost">>,
+    binary_to_term(<<131, 88, 119, (byte_size(Node)), Node/binary, 1:32, 0:32, 1:32>>).
+
+%% A node whose listeners a lost coordinator suspended resumes them.
+guard_resumes_when_coordinator_lost_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ?assert(is_reference(Token)),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The listeners stay suspended until the node's own migration work ends, and
+%% no new dispatch from the lost coordinator starts.
+guard_waits_for_local_work_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:work_queued(),
+        ok = rqm_listener_guard:work_begin(Coordinator),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed(),
+        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator)),
+        ok = rqm_listener_guard:work_done(),
+        assert_not_resumed(),
+        ok = rqm_listener_guard:work_done(),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The loss of an older coordinator, or a release with its token, leaves the
+%% newer migration's suspension in place; a released suspension is not resumed.
+guard_keeps_newer_suspension_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Old = coordinator(),
+        {ok, [l1], OldToken} = rqm_listener_guard:suspend({Old, migration_id(1)}),
+        New = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({New, migration_id(2)}),
+        ok = stop_coordinator(Old),
+        ok = rqm_listener_guard:release(OldToken),
+        assert_not_resumed(),
+        ok = stop_coordinator(New),
+        assert_resumed([l1]),
+        Released = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({Released, migration_id(3)}),
+        ok = rqm_listener_guard:release(Token),
+        ok = stop_coordinator(Released),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A preparation for an older migration than one this node has already
+%% suspended its listeners for is refused, and so is that migration's
+%% dispatch; the newer suspension is kept.
+guard_refuses_older_migration_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        New = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({New, migration_id(2)}),
+        Old = coordinator(),
+        ?assertEqual(
+            {error, {superseded, migration_id(2)}},
+            rqm_listener_guard:suspend({Old, migration_id(1)})
+        ),
+        ?assertEqual(1, meck:num_calls(rqm_util, suspend_non_http_listeners, [])),
+        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Old)),
+        ok = stop_coordinator(Old),
+        assert_not_resumed(),
+        ok = stop_coordinator(New),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A preparation that runs after its coordinator ended suspends nothing.
+guard_refuses_ended_coordinator_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        ok = stop_coordinator(Coordinator),
+        ?assertEqual(
+            {error, coordinator_lost},
+            rqm_listener_guard:suspend({Coordinator, migration_id(1)})
+        ),
+        ?assertEqual(0, meck:num_calls(rqm_util, suspend_non_http_listeners, [])),
+        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A dispatch is refused only when its coordinator is known to be lost, not
+%% because this node holds no suspension for it.
+guard_refuses_work_only_for_lost_coordinator_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        ?assertEqual(ok, rqm_listener_guard:work_begin(Coordinator)),
+        ok = rqm_listener_guard:work_done(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ?assertEqual(ok, rqm_listener_guard:work_begin(Coordinator)),
+        ok = rqm_listener_guard:work_done(),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A failed migration that resumed the listeners itself releases the guard,
+%% so they are not resumed again when the coordinator ends.
+guard_release_coordinator_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        Other = coordinator(),
+        ok = rqm_listener_guard:release_coordinator(Other),
+        ok = stop_coordinator(Other),
+        ok = rqm_listener_guard:release_coordinator(Coordinator),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A lost connection to a coordinator that is still running does not resume
+%% the listeners; the guard watches the coordinator again.
+guard_keeps_suspension_on_lost_connection_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        MRef = guard_monitor(),
+        Guard ! {'DOWN', MRef, process, Coordinator, noconnection},
+        ok = wait_for_new_guard_monitor(MRef, 50),
+        assert_not_resumed(),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+wait_for_new_guard_monitor(_MRef, 0) ->
+    ct:fail(coordinator_not_monitored_again);
+wait_for_new_guard_monitor(MRef, N) ->
+    case guard_monitor() of
+        New when is_reference(New), New =/= MRef ->
+            ok;
+        _ ->
+            timer:sleep(50),
+            wait_for_new_guard_monitor(MRef, N - 1)
+    end.
+
+%% A coordinator whose node stays out of reach is taken as lost, but only
+%% after the unreachable limit (1 s under TEST).
+guard_resumes_after_coordinator_unreachable_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = unreachable_pid(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        assert_not_resumed(),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A node that is being drained keeps its listeners suspended.
+guard_skips_resume_while_draining_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        ok = meck:new(rabbit_maintenance, [no_link]),
+        ok = meck:expect(rabbit_maintenance, is_being_drained_local_read, fun(_) -> true end),
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed(),
+        ?assert(meck:called(rabbit_maintenance, is_being_drained_local_read, [node()]))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A listener that can't be resumed does not keep the others suspended.
+guard_resumes_each_listener_test(_Config) ->
+    Guard = start_listener_guard(),
+    Self = self(),
+    try
+        ok = meck:expect(rqm_util, suspend_non_http_listeners, fun() -> {ok, [l1, l2, l3]} end),
+        ok = meck:expect(rqm_util, resume_non_http_listeners, fun
+            ([l1]) ->
+                error(gone);
+            ([l2]) ->
+                {error, gone};
+            (Listeners) ->
+                Self ! {resumed, Listeners},
+                {ok, Listeners}
+        end),
+        Coordinator = coordinator(),
+        {ok, [l1, l2, l3], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l3])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% Listeners the migration restored itself are not resumed again when the
+%% coordinator later goes down.
+restore_releases_guard_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        State = #{
+            node() => #{
+                connection_preparation_state => #{
+                    node => node(),
+                    vhost => <<"/">>,
+                    suspended_listeners => [l1],
+                    guard_token => Token
+                }
+            }
+        },
+        {ok, _} = rqm:resume_preparation_listeners(State),
+        assert_resumed([l1]),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A dispatch that reaches a node after its coordinator was lost does not
+%% start that node's queues.
+dispatch_refused_after_coordinator_lost_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        Self = self(),
+        ok = meck:new(rabbit_db_queue, [no_link]),
+        ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, fun(_, _, _) ->
+            Self ! selecting,
+            []
+        end),
+        {ok, CountGatherer} = rqm_gatherer:start_link(),
+        {ok, Gatherer} = rqm_gatherer:start_link(),
+        ok = rqm_gatherer:fork(CountGatherer),
+        ok = rqm:start_migration_on_node(
+            CountGatherer,
+            Gatherer,
+            all,
+            node_opts(#migration_opts{vhost = <<"/">>}),
+            Coordinator
+        ),
+        ?assertEqual({value, {error, coordinator_lost}}, rqm_gatherer:out(CountGatherer)),
+        receive
+            selecting -> ct:fail(queues_selected)
+        after 0 -> ok
+        end
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A node's listeners stay suspended while its dispatch is still choosing and
+%% handing out queues, even if the coordinator is lost meanwhile.
+dispatch_holds_listeners_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        Self = self(),
+        ok = meck:new(rabbit_db_queue, [no_link]),
+        ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, fun(_, _, _) ->
+            Self ! {selecting, self()},
+            receive
+                go -> []
+            end
+        end),
+        {ok, CountGatherer} = rqm_gatherer:start_link(),
+        {ok, Gatherer} = rqm_gatherer:start_link(),
+        ok = rqm_gatherer:fork(CountGatherer),
+        Opts = node_opts(#migration_opts{vhost = <<"/">>}),
+        _ = spawn(fun() ->
+            ok = rqm:start_migration_on_node(CountGatherer, Gatherer, all, Opts, Coordinator)
+        end),
+        Dispatch =
+            receive
+                {selecting, Pid} -> Pid
+            after 5000 -> ct:fail(dispatch_not_started)
+            end,
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed(),
+        Dispatch ! go,
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.

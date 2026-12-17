@@ -27,6 +27,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
 | `rqm_db_queue.erl` | Queue database queries | Query queues by vhost/type, supports both Mnesia and Khepri |
 | `rqm_gatherer.erl` | Distributed result collection | Coordinates asynchronous task results across cluster nodes |
+| `rqm_listener_guard.erl` | Listener guard | Watches the coordinator of the migration that suspended this node's listeners, and resumes them if that coordinator is lost (after this node's own migration work ends) |
 | `rqm_shovel.erl` | Shovel management | Creates and manages shovels for message transfer with retry logic |
 | `rqm_queue_naming.erl` | Queue naming | Generates unique temporary queue names using migration ID timestamp |
 
@@ -270,9 +271,9 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `get_migration_status/0` - Get list of all migrations
 - `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
-- `start_migration_preparation_on_node/2` - Distributed preparation phase
+- `start_migration_preparation_on_node/3` - Distributed preparation phase
 - `start_post_migration_restore_on_node/3` - Distributed restoration phase
-- `start_migration_on_node/7` - Distributed migration execution
+- `start_migration_on_node/5` - Distributed migration execution
 
 **Key Internal Functions:**
 - `mcq_qq_migration/3` - Core two-phase migration logic
@@ -340,6 +341,17 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 **Key Functions:**
 - All configuration getters return values from application environment or defaults
 - See Configuration Parameters section for complete list
+
+### `rqm_listener_guard.erl` (Listener Guard)
+
+A locally registered gen_server under `rqm_sup`. Preparation suspends listeners through it, naming the coordinator and migration id; it monitors the coordinator and resumes the saved listeners if the coordinator is lost.
+
+**Key Functions:**
+- `suspend/1` - Suspend non-HTTP listeners for `{Coordinator, MigrationId}`; refuses an older migration than one already seen, or an ended coordinator
+- `release/1`, `release_coordinator/1` - Stop watching once the migration restored the listeners itself
+- `work_queued/0`, `work_begin/1`, `work_done/0` - Count this node's migration work; the resume waits for zero, and `work_begin/1` refuses a dispatch from a lost coordinator
+
+**Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.
 
 ### `rqm_gatherer.erl` (Distributed Result Collection)
 
