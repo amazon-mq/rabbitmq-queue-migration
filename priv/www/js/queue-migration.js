@@ -269,9 +269,13 @@ $(document).on('click', '.interrupt-migration-btn', function() {
 // from the migration's snapshots. Until then, no other migration can start.
 $(document).on('click', '.skip-rollback-btn', function() {
     var migrationId = $(this).data('migration-id');
-    var message = 'Keep the cluster as this migration left it, without restoring it from ' +
+    var hasSnapshots = String($(this).data('has-snapshots')) === 'true';
+    var message = hasSnapshots ?
+        'Keep the cluster as this migration left it, without restoring it from ' +
         'its snapshots?\n\nAfter this, restoring from this migration\'s snapshots would ' +
-        'undo any later migration.\n\nA new migration does not recover the failed queues: ' +
+        'undo any later migration.\n\n' :
+        'Keep the cluster as this migration left it?\n\n';
+    message += 'A new migration does not recover the failed queues: ' +
         'a queue that failed may have its messages in a temporary queue named ' +
         'tmp_<timestamp>_<queue name>, and its classic queue may already be deleted. ' +
         'Check each failed queue and recover its messages by hand.';

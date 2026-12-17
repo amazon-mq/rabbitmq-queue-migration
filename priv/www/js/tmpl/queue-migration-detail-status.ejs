@@ -73,7 +73,7 @@ SPDX-License-Identifier: Apache-2.0
       queues: check each one, and recover any messages left in its temporary queue
       (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>) by hand. See the plugin's troubleshooting guide.
     </p>
-    <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>">Keep Cluster As Is (Skip Rollback)</button>
+    <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>" data-has-snapshots="<%= rqmHasSnapshots %>">Keep Cluster As Is (Skip Rollback)</button>
   </div>
   <% } %>
   </div>
