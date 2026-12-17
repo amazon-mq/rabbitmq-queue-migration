@@ -752,7 +752,7 @@ curl -u guest:guest -X POST \
 
 These are the checks a start runs, in the same order. A check of `all` vhosts runs the checks that do not depend on the vhost once and reports the same result for each vhost.
 
-- `migration_not_running` - No migration is running and no other start is being checked; a start is refused with `in_progress` otherwise
+- `migration_not_running` - No migration is running and no other start is being checked; a start is refused with a 400 otherwise (see [Migration Already Running](#error-handling))
 - `shovel_plugin` - rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 - `khepri_disabled` - Khepri database disabled
 - `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`
@@ -941,7 +941,7 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 ```json
 {
   "error": "bad_request",
-  "reason": "Migration validation failed: in_progress"
+  "reason": "A migration is running, or another start is being checked. Wait for GET /api/queue-migration/status to report not_running before starting a migration."
 }
 ```
 **Action:** Wait for the current migration to complete, or for the start being checked to finish, or check its status.
