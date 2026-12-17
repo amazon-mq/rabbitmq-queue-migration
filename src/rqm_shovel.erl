@@ -111,8 +111,7 @@ maybe_clear_after_failed_start(VHost, ShovelName, _RetriesLeft) ->
 %% @doc Build shovel definition for message migration
 -spec build_definition(binary(), binary(), non_neg_integer(), binary()) -> list().
 build_definition(SourceQueueName, DestQueueName, MessageCount, VHost) ->
-    EncodedVHost = rqm_util:to_unicode(rabbit_http_util:quote_plus(VHost)),
-    SrcDestUri = <<"amqp:///", EncodedVHost/binary>>,
+    SrcDestUri = <<"amqp:///", (encode_vhost(VHost))/binary>>,
     Prefetch = calculate_prefetch(MessageCount),
     [
         {<<"src-uri">>, SrcDestUri},
@@ -123,6 +122,26 @@ build_definition(SourceQueueName, DestQueueName, MessageCount, VHost) ->
         {<<"src-delete-after">>, <<"never">>},
         {<<"prefetch-count">>, Prefetch}
     ].
+
+%% Percent-encode every byte of the vhost name except the URI unreserved
+%% characters. amqp_uri decodes only %XX sequences, so a vhost such as
+%% "my vhost" must not have its space written as "+", which quote_plus does.
+-spec encode_vhost(binary()) -> binary().
+encode_vhost(VHost) ->
+    <<<<(encode_vhost_byte(B))/binary>> || <<B>> <= VHost>>.
+
+encode_vhost_byte(B) when
+    (B >= $A andalso B =< $Z) orelse
+        (B >= $a andalso B =< $z) orelse
+        (B >= $0 andalso B =< $9) orelse
+        B =:= $- orelse B =:= $. orelse B =:= $_ orelse B =:= $~
+->
+    <<B>>;
+encode_vhost_byte(B) ->
+    <<$%, (hex_digit(B bsr 4)), (hex_digit(B band 16#0F))>>.
+
+hex_digit(N) when N < 10 -> $0 + N;
+hex_digit(N) -> $A + N - 10.
 
 -spec calculate_prefetch(non_neg_integer()) -> pos_integer().
 calculate_prefetch(MessageCount) ->
