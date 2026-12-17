@@ -38,9 +38,9 @@
     validate_and_start/1,
     status/0,
     get_rollback_pending_migration_json/0,
-    start_migration_preparation_on_node/2,
+    start_migration_preparation_on_node/3,
     start_post_migration_restore_on_node/3,
-    start_migration_on_node/4,
+    start_migration_on_node/5,
     clean_up_preparation_snapshot/1,
     resume_preparation_listeners/1
 ]).
@@ -639,7 +639,9 @@ run_created_migration(
         %% counts these queues as skipped.
         ok = create_skipped_queue_records(MigrationId, UnsuitableQueues),
 
-        {ok, PreparationState} = pre_migration_preparation(GlobalLockId, Nodes, VHost),
+        {ok, PreparationState} = pre_migration_preparation(
+            GlobalLockId, Nodes, VHost, MigrationId
+        ),
 
         {ok, MigrationDuration, CompletionStatus} = mcq_qq_migration(
             PreparationState, Nodes, Opts
@@ -732,6 +734,9 @@ handle_migration_exception_on_nodes(Nodes, Class, Reason) ->
         ?LOG_WARNING("rqm: listener restoration returned error: ~tp", [Error])
      || {error, Error} <- Results
     ],
+    %% The listeners are resumed, so each node's guard stops watching this
+    %% coordinator, and does not resume them again when it exits (#285).
+    _ = rpc:multicall(Nodes, rqm_listener_guard, release_coordinator, [self()]),
     ok.
 
 handle_migration_exception(
@@ -812,7 +817,7 @@ post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus) ->
     ?LOG_INFO("rqm:   Nodes involved: ~w", [length(Nodes)]),
     ok.
 
-pre_migration_preparation(LockId, Nodes, VHost) ->
+pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
     ?LOG_DEBUG(
         "rqm: starting pre-migration preparation for vhost ~tp on nodes ~tp",
         [VHost, Nodes]
@@ -826,7 +831,9 @@ pre_migration_preparation(LockId, Nodes, VHost) ->
     Watch = start_node_watch(PrepGatherer, Nodes),
     {ok, PreparationState} =
         try
-            ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
+            ok = start_migration_preparation_on_each_node(
+                Nodes, PrepGatherer, VHost, MigrationId
+            ),
             ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
             collect_preparation_results(PrepGatherer, length(Nodes), {LockId, Nodes})
         after
@@ -1064,31 +1071,37 @@ clean_up_preparation_snapshots(PreparationState0) ->
 clean_up_preparation_snapshot(PreparationState) ->
     cleanup_node_snapshots(maps:get(node(), PreparationState)).
 
-start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost) ->
-    {ok, PidsAndRefs} = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, []),
+start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, MigrationId) ->
+    %% This process coordinates the migration. Each node resumes its own
+    %% listeners if it is lost (#285).
+    Owner = {self(), MigrationId},
+    {ok, PidsAndRefs} = start_migration_preparation_on_each_node(
+        Nodes, PrepGatherer, VHost, Owner, []
+    ),
     ok = wait_for_monitored_processes(PidsAndRefs).
 
-start_migration_preparation_on_each_node([], _PrepGatherer, _VHost, Acc) ->
+start_migration_preparation_on_each_node([], _PrepGatherer, _VHost, _Owner, Acc) ->
     {ok, Acc};
-start_migration_preparation_on_each_node([Node | Rest], PrepGatherer, VHost, Acc0) ->
-    Args = [PrepGatherer, VHost],
+start_migration_preparation_on_each_node([Node | Rest], PrepGatherer, VHost, Owner, Acc0) ->
+    Args = [PrepGatherer, VHost, Owner],
     % elp:ignore W0014
     PidAndRef = spawn_monitor(Node, ?MODULE, start_migration_preparation_on_node, Args),
     Acc1 = [PidAndRef | Acc0],
-    start_migration_preparation_on_each_node(Rest, PrepGatherer, VHost, Acc1).
+    start_migration_preparation_on_each_node(Rest, PrepGatherer, VHost, Owner, Acc1).
 
-start_migration_preparation_on_node(PrepGatherer, VHost) ->
+start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
     %% Migration preparation -
     %% 1 - stop connections
     %% 2 - quiesce node
     %% 3 - EBS snapshot
     ?LOG_DEBUG("rqm: preparation: node ~tp starting for vhost ~tp", [node(), VHost]),
     ok = rqm_gatherer:fork(PrepGatherer),
+    ok = rqm_listener_guard:work_queued(),
     PreparationFun = fun() ->
         try
             Result =
                 try
-                    do_migration_preparation(VHost)
+                    do_migration_preparation(VHost, Owner)
                 catch
                     Class:Reason:Stack ->
                         ?LOG_ERROR("rqm: preparation: exception: ~tp:~tp", [Class, Reason]),
@@ -1098,13 +1111,14 @@ start_migration_preparation_on_node(PrepGatherer, VHost) ->
             ok = rqm_gatherer:in(PrepGatherer, Result)
         after
             ?LOG_DEBUG("rqm: node ~tp finished migration preparation for vhost ~tp", [node(), VHost]),
-            ok = rqm_gatherer:finish(PrepGatherer)
+            ok = rqm_gatherer:finish(PrepGatherer),
+            ok = rqm_listener_guard:work_done()
         end
     end,
     ok = submit_to_worker_pool(PreparationFun).
 
-do_migration_preparation(VHost) ->
-    {ok, ConnectionPreparationState} = prepare_node_connections(VHost),
+do_migration_preparation(VHost, Owner) ->
+    {ok, ConnectionPreparationState} = prepare_node_connections(VHost, Owner),
     try
         {ok, _EbsPreparationState} = quiesce_and_flush_node(VHost),
         case rqm_snapshot:create_snapshot(VHost) of
@@ -1424,8 +1438,9 @@ start_migration_on_each_node(
     Acc0
 ) ->
     ok = rqm_gatherer:fork(QueueCountGatherer),
+    %% This process coordinates the migration (#285).
     Args = [
-        QueueCountGatherer, Gatherer, NodeBatchSize, Opts
+        QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()
     ],
     % elp:ignore W0014
     PidAndRef = spawn_monitor(Node, ?MODULE, start_migration_on_node, Args),
@@ -1434,7 +1449,23 @@ start_migration_on_each_node(
         Rest, QueueCountGatherer, Gatherer, Opts, Acc1
     ).
 
-start_migration_on_node(
+%% The dispatch counts as migration work on this node, so that its listeners
+%% are not resumed while it hands queues to the worker pool. It does not start
+%% if this node already knows Coordinator is lost (#285).
+start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts, Coordinator) ->
+    case rqm_listener_guard:work_begin(Coordinator) of
+        ok ->
+            try
+                start_node_queues(QueueCountGatherer, Gatherer, NodeBatchSize, Opts)
+            after
+                rqm_listener_guard:work_done()
+            end;
+        {error, coordinator_lost} = Error ->
+            ok = rqm_gatherer:in(QueueCountGatherer, Error),
+            ok = rqm_gatherer:finish(QueueCountGatherer)
+    end.
+
+start_node_queues(
     QueueCountGatherer,
     Gatherer,
     NodeBatchSize,
@@ -1512,9 +1543,14 @@ process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;
 process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Opts) ->
     MigrationFun = fun() ->
-        do_migration(ClassicQ, Gatherer, Opts)
+        try
+            do_migration(ClassicQ, Gatherer, Opts)
+        after
+            rqm_listener_guard:work_done()
+        end
     end,
     ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_listener_guard:work_queued(),
     ok = submit_to_worker_pool(MigrationFun),
     process_queues_for_migration(Rest, Gatherer, Opts).
 
@@ -2862,19 +2898,25 @@ format_error_reason(Reason) ->
     vhost := rabbit_types:vhost(),
     closed_connections := integer(),
     preparation_timestamp := integer(),
-    suspended_listeners := list(rabbit_types:listener())
+    suspended_listeners := list(rabbit_types:listener()),
+    guard_token => reference() | undefined
 }.
 
--spec prepare_node_connections(rabbit_types:vhost()) ->
+-spec prepare_node_connections(rabbit_types:vhost(), {pid(), term()}) ->
     {ok, connection_preparation_state()}.
 
-prepare_node_connections(VHost) ->
+prepare_node_connections(VHost, Owner) ->
     ?LOG_DEBUG("rqm: connection preparation: starting for vhost ~ts", [VHost]),
 
     % Step 1: Suspend non-HTTP listeners to block new AMQP connections
     % Keep HTTP API available for monitoring and control
     ?LOG_DEBUG("rqm: connection preparation: suspending non-HTTP listeners"),
-    {ok, SuspendedListeners} = rqm_util:suspend_non_http_listeners(),
+    %% Resumed by rqm_listener_guard if the coordinator is lost first (#285).
+    {SuspendedListeners, GuardToken} =
+        case rqm_listener_guard:suspend(Owner) of
+            {ok, Listeners, Token} -> {Listeners, Token};
+            {error, SuspendError} -> error({listeners_not_suspended, SuspendError})
+        end,
 
     % Step 2: Close existing AMQP connections
     {ok, NConnections} = rqm_util:close_all_client_connections(),
@@ -2892,6 +2934,7 @@ prepare_node_connections(VHost) ->
         vhost => VHost,
         closed_connections => NConnections,
         suspended_listeners => SuspendedListeners,
+        guard_token => GuardToken,
         preparation_timestamp => erlang:system_time(millisecond)
     },
 
@@ -2911,16 +2954,19 @@ prepare_node_connections(VHost) ->
 -spec restore_connection_listeners(connection_preparation_state()) ->
     {ok, restoration_state()}.
 
-restore_connection_listeners(#{
-    node := Node,
-    vhost := VHost,
-    suspended_listeners := SuspendedListeners
-}) when Node =:= node() ->
+restore_connection_listeners(
+    #{
+        node := Node,
+        vhost := VHost,
+        suspended_listeners := SuspendedListeners
+    } = ConnectionPreparationState
+) when Node =:= node() ->
     ?LOG_DEBUG("rqm: restoring normal operations for vhost ~ts", [VHost]),
 
     % Step 1: Resume suspended listeners to allow new AMQP connections
     ?LOG_DEBUG("rqm: resuming suspended listeners"),
     {ok, _ResumedListeners} = rqm_util:resume_non_http_listeners(SuspendedListeners),
+    ok = rqm_listener_guard:release(maps:get(guard_token, ConnectionPreparationState, undefined)),
 
     RestorationState = #{
         vhost => VHost,
