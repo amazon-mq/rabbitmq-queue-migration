@@ -328,6 +328,11 @@ handle_check_queue_suitability({error, {unsuitable_queues, _}} = Error, _Opts) -
 
 handle_check_disk_space({ok, sufficient}, Opts) ->
     pre_migration_validation(active_alarms, Opts);
+handle_check_disk_space(
+    {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error, _Opts
+) ->
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error;
 handle_check_disk_space({error, {insufficient_disk_space, Details}}, _Opts) ->
     RequiredMB = maps:get(required_free_mb, Details, 0),
     AvailableMB = maps:get(available_for_migration_mb, Details, 0),
@@ -609,8 +614,10 @@ run_created_migration(
         %% migration, which has already restored normal operations.
         maybe_set_default_queue_type(VHost, SetDefaultQueueType),
 
-        %% The final status is written last, just before the lock is
-        %% released, so a client that sees it can start again at once (#213).
+        %% A completed migration's final status is written last, just before
+        %% the lock is released, so a client that sees it can start again at
+        %% once (#213). (An interrupted one was marked when the interrupt was
+        %% requested.)
         ok = post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus),
         ok
     catch
@@ -628,7 +635,7 @@ run_created_migration(
 %% was parsed. Overwrites any existing default queue type.
 %%
 %% This is strictly best-effort and MUST never fail the migration, which has
-%% already completed and restored normal operations by this point. Both the
+%% already migrated its queues and restored normal operations by this point. Both the
 %% `{error, _}` return and any raised exception (rabbit_vhost:update_metadata
 %% throws if its Mnesia transaction fails) are caught and logged; this function
 %% always returns ok.

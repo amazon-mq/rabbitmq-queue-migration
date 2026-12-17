@@ -45,6 +45,7 @@
     overlapping_status_reads_test/1,
     start_from_shell_waits_out_a_status_read_test/1,
     unanswered_queue_info_times_out_test/1,
+    unanswered_queue_fails_disk_check_test/1,
     migration_waits_out_a_status_read_test/1,
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
@@ -528,6 +529,7 @@ groups() ->
             overlapping_status_reads_test,
             start_from_shell_waits_out_a_status_read_test,
             unanswered_queue_info_times_out_test,
+            unanswered_queue_fails_disk_check_test,
             migration_waits_out_a_status_read_test,
             unmatched_names_warned_only_for_a_start_that_passes_test
         ]},
@@ -3580,7 +3582,7 @@ start_waits_out_a_status_read_test(_Config) ->
         {ok, created}
     end),
     ok = mock_stopped_preparation(),
-    Holder = hold_migration_lock(),
+    Holder = hold_status_lock(),
     try
         %% Release the lock once the start is backing off after a refused attempt.
         _ = spawn(fun() ->
@@ -3725,15 +3727,52 @@ start_from_shell_waits_out_a_status_read_test(_Config) ->
 %% A classic queue that does not answer is reported as reporting nothing,
 %% rather than blocking the disk check, and with it every start (#213).
 unanswered_queue_info_times_out_test(_Config) ->
+    Self = self(),
     QPid = spawn(fun() ->
         receive
-            _ -> timer:sleep(infinity)
-        end
+            Request -> Self ! {asked, Request}
+        end,
+        timer:sleep(infinity)
     end),
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
     Q = amqqueue:new(Resource, QPid, true, false, none, [], <<"/">>, #{}),
     try
-        ?assertEqual([], rqm_checks:queue_info(Q, [messages, message_bytes]))
+        ?assertEqual(
+            timeout,
+            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+        ),
+        receive
+            {asked, _} -> ok
+        after 0 -> ct:fail(queue_not_asked)
+        end
+    after
+        exit(QPid, kill)
+    end.
+
+%% The disk check refuses a start, naming the queue, when a queue does not
+%% report its size, rather than counting it as empty (#213).
+unanswered_queue_fails_disk_check_test(_Config) ->
+    QPid = spawn(fun() -> timer:sleep(infinity) end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Q = amqqueue:new(Resource, QPid, true, false, none, [], <<"/">>, #{}),
+    try
+        ?assertEqual(
+            {error, {queue_size_unknown, [Resource]}},
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+        ),
+        ?assertEqual(
+            <<
+                "Queue(s) did not report their size within 0 seconds, so the disk space "
+                "needed cannot be estimated: queue 'q' in vhost '/'. Check that these queues "
+                "are responsive before migration."
+            >>,
+            rqm_checks:format_validation_error(
+                {error,
+                    {insufficient_disk_space, #{
+                        reason => queue_size_unknown, queues => [Resource]
+                    }}}
+            )
+        )
     after
         exit(QPid, kill)
     end.
@@ -3770,7 +3809,7 @@ migration_waits_out_a_status_read_test(_Config) ->
     ok = mock_stopped_preparation(),
     Self = self(),
     Opts = #migration_opts{vhost = <<"/">>, migration_id = {1, node()}},
-    Holder = hold_migration_lock(),
+    Holder = hold_status_lock(),
     try
         _ = spawn(fun() ->
             ok = wait_until_backing_off(Self, 100),
