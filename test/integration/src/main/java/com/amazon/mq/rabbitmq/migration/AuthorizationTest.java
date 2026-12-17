@@ -112,7 +112,7 @@ public class AuthorizationTest {
       String defaultStartPath = "/queue-migration/start";
       String interruptPath = "/queue-migration/interrupt/" + migrationId;
       String badStatus = "{\"status\":\"foo_bar\"}";
-      // Phase 6 shows an authorized status update reaches the handler.
+      // Phase 5 shows an authorized status update reaches the handler.
       String rollbackCompleted = "{\"status\":\"rollback_completed\"}";
 
       // A monitoring user is refused only on the admin routes, with the admin reason. A
@@ -159,10 +159,7 @@ public class AuthorizationTest {
       expectAllowed(adminUser, "GET", defaultStartPath, null, 405);
       expectAllowed(MONITORING_USER, "HEAD", checkPath, null, 405);
 
-      logger.info("=== Phase 5: Refused interrupt and status update change nothing ===");
-      check("completed".equals(storedStatus(migrationId)), "refused requests changed the status");
-
-      logger.info("=== Phase 6: Status updates accept only rollback_completed or rollback_skipped ===");
+      logger.info("=== Phase 5: Status updates accept only rollback_completed or rollback_skipped ===");
       expectAllowed(adminUser, "POST", statusPath, badStatus, 400);
       expectAllowed(
           adminUser,
@@ -184,7 +181,7 @@ public class AuthorizationTest {
           "completed".equals(storedStatus(migrationId)),
           "rollback_skipped was stored for a completed migration");
 
-      logger.info("=== Phase 7: A completed migration cannot be interrupted ===");
+      logger.info("=== Phase 6: A completed migration cannot be interrupted ===");
       expectConflict(interruptPath, null, "completed");
       check(
           "completed".equals(storedStatus(migrationId)),
