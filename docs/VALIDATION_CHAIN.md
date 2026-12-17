@@ -52,7 +52,7 @@ The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the e
 The callers decide what to do with the result:
 
 - `rqm:validate_migration/1` (`validation_only` mode) returns `ok`.
-- `rqm:start/1` (`migration` mode) starts the migration with the validated options.
+- `rqm:start/1` (`migration` mode) takes the migration lock, refusing with `{error, in_progress}` while a migration or a start holds it, then runs the chain and the migration with the validated options in the calling process, holding the lock throughout (#245).
 - `rqm:validate_and_start/1` (`migration` mode), used by `POST /start`, takes the migration lock, refusing with `{error, in_progress}` while a migration or another start holds it, then runs the chain once, returns the new migration id and starts the migration in the background with the validated options. It keeps the lock until the migration holds it, so no other migration can make the checks stale. If the migration cannot take the lock after all, a failed migration is recorded under that id (#123).
 
 The mode only decides whether `check_eligible_queue_count` warns about `queue_names` that match no queue: it warns in `migration` mode only, so `/check` does not.

@@ -63,7 +63,26 @@
 
 %% Public API
 
+%% @doc Validate, then run the migration in the calling process. Like
+%% validate_and_start/1, it takes the migration lock before its checks and
+%% holds it until the migration ends, so that no other migration can run in
+%% between and make the checks stale (#245).
 start(OptsMap) when is_map(OptsMap) ->
+    case get_queue_migrate_lock([node() | nodes()]) of
+        false ->
+            ?LOG_WARNING("rqm: already in progress."),
+            {error, in_progress};
+        {true, LockId} ->
+            try
+                validate_and_run(OptsMap)
+            after
+                global:del_lock(LockId)
+            end
+    end.
+
+%% The migration takes the lock again under the same requester id, which
+%% start/1 already holds.
+validate_and_run(OptsMap) ->
     try
         Opts = build_migration_opts(migration, OptsMap),
         case pre_migration_validation(shovel_plugin, Opts) of
