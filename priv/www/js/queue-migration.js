@@ -142,9 +142,14 @@ $(document).ready(function() {
         }
     });
 
-    // Restore state after any render (use MutationObserver to detect DOM changes)
+    // Restore state when the form is rendered (use MutationObserver to detect
+    // DOM changes). Restore each rendered form only once: the management UI's
+    // periodic refresh also changes the DOM, and restoring again would
+    // overwrite a value being typed, which is saved only on change.
     var observer = new MutationObserver(function() {
-        if ($('#migration-vhost').length > 0) {
+        var vhostSelect = $('#migration-vhost');
+        if (vhostSelect.length > 0 && !vhostSelect.data('rqm-restored')) {
+            vhostSelect.data('rqm-restored', true);
             var savedMode = localStorage.getItem('rqm_batch_mode') || 'limited';
             var savedSize = localStorage.getItem('rqm_batch_size') || '10';
             var savedVhost = localStorage.getItem('rqm_vhost');
