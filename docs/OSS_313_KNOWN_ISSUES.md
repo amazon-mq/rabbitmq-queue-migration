@@ -34,7 +34,7 @@ exercised heavily during migration.
 ## Mitigations
 
 There are no effective mitigations available within the plugin or its
-configuration, with one exception. When a shovel start or stop fails because
+configuration, with two exceptions. When a shovel start or stop fails because
 of rabbitmq/rabbitmq-server#15229, the shovel plugin can leave behind a lock
 that every dynamic shovel in the cluster shares. The plugin makes these calls in a
 short-lived process, so such a lock is released at once instead of stalling
@@ -42,13 +42,14 @@ every other queue's shovel.
 
 The same issue can crash the dynamic shovel supervisor on a node. When it
 does, RabbitMQ does not restart that supervisor, and no shovel can start on
-that node again until RabbitMQ is restarted there. A migration that is
+that node again until the shovel plugin, or RabbitMQ, is restarted there. A migration that is
 running when this happens fails the queues that node leads and ends
 `rollback_pending`; the shovels it had running there are restarted on
 another node by the shovel plugin and can deliver some messages twice. The
 pre-migration check refuses a start while any node's shovel supervisor is
 stopped, so the next migration is not started only to fail; see
-[Troubleshooting](TROUBLESHOOTING.md#1-shovel-plugin-not-enabled).
+[Troubleshooting](TROUBLESHOOTING.md#8-shovel-supervisor-not-running) for how
+to restart it.
 
 ---
 

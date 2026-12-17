@@ -43,16 +43,6 @@ Verify plugins are enabled:
 rabbitmq-plugins list | grep shovel
 ```
 
-**Error:** `shovel_supervisor_not_running`
-
-The rabbitmq_shovel plugin is enabled, but its dynamic shovel supervisor has stopped on the nodes listed. On RabbitMQ 3.13, a shovel supervisor crash (see [Known Issues on Open-Source RabbitMQ 3.13.7](OSS_313_KNOWN_ISSUES.md)) can stop it on a node for good, and no shovel can start there afterwards, so every queue that node leads would fail to migrate.
-
-**Solution:** restart RabbitMQ on each node listed:
-```bash
-rabbitmqctl stop_app
-rabbitmqctl start_app
-```
-
 ---
 
 #### 2. Insufficient Disk Space
@@ -226,6 +216,23 @@ rabbitmq-plugins enable rabbitmq_queue_migration
 For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node.
 
 See [Plugin Initialization](#plugin-initialization) for the full lifecycle of `initializing` and `failed` states.
+
+---
+
+#### 8. Shovel Supervisor Not Running
+
+**Error:** `shovel_supervisor_not_running`
+
+The rabbitmq_shovel plugin's dynamic shovel supervisor has stopped on the nodes listed as `stopped`, or those listed as `no answer` did not reply in time. On RabbitMQ 3.13, a shovel supervisor crash (see [Known Issues on Open-Source RabbitMQ 3.13.7](OSS_313_KNOWN_ISSUES.md)) can stop it on a node for good. No shovel can start there afterwards, so every non-empty queue that node leads would fail to migrate.
+
+**Solution:** restart the shovel plugin on each node listed (run on that node, or pass `-n <node>`):
+```bash
+rabbitmq-plugins disable rabbitmq_shovel
+rabbitmq-plugins enable rabbitmq_shovel
+# if it was enabled before:
+rabbitmq-plugins enable rabbitmq_shovel_management
+```
+This leaves queues alone. If the plugin does not come back, restart RabbitMQ on that node (`rabbitmqctl stop_app`, then `rabbitmqctl start_app`). Restarting RabbitMQ restarts the node's queue mirrors, which may then need to synchronize before the next start.
 
 ---
 

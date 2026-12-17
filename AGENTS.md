@@ -307,7 +307,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 ### `rqm_checks.erl` (Validation)
 
 **System Checks:**
-- `check_shovel_plugin/0` - Verify shovel plugin enabled
+- `check_shovel_plugin/0` - Verify shovel plugin enabled, and (with one 5-second RPC to every running node) that its dynamic shovel supervisor runs on each (#136)
 - `check_khepri_disabled/0` - Verify Khepri not enabled
 - `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
 - `check_relaxed_checks_setting/0` - Verify `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled
@@ -414,7 +414,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `format_iso8601_utc/0` - Format current time as ISO8601 UTC string
 
 ### `rqm_checks.erl`
-- `check_shovel_plugin/0` - Validate rabbitmq_shovel plugin is enabled
+- `check_shovel_plugin/0` - Validate rabbitmq_shovel plugin is enabled, and its dynamic shovel supervisor runs on every running node
 - `check_khepri_disabled/0` - Validate Khepri database is disabled
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
