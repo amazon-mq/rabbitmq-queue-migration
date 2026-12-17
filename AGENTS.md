@@ -139,7 +139,7 @@ A queue is eligible for migration if ALL conditions are met:
 - **Shovel Configuration**: `ack-mode: on-confirm` for reliable delivery
 - **Prefetch**: Configurable (default: 128 messages)
 - **Progress Updates**: Configurable frequency (default: every 10 messages)
-- **Timeout Handling**: 2-minute timeout per queue, 15 retries (30 minutes total)
+- **Timeout Handling**: 2-minute timeout per queue, 15 retries (30 minutes total). This is the queue's one time budget: each phase's shovel wait takes what is left of it. The worker waits the budget plus enough for the child to clear a contended shovel (10 minutes) and report, and a queue that completes just as the budget ends is reported completed
 - **Error Recovery**: Failed queues don't stop overall migration
 - **Retry Logic**: Shovel creation retries up to 10 times (handles transient errors)
 

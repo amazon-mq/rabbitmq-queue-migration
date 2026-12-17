@@ -56,7 +56,8 @@
     do_migration/3,
     wait_for_migration/4,
     stop_child/3,
-    run_validated_migration/4
+    run_validated_migration/4,
+    wait_for_shovel_completion/7
 ]).
 -endif.
 
@@ -1353,7 +1354,12 @@ migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = 
             do_migration_work(ClassicQ, Resource, Opts)
     end.
 
-do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
+do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts0) ->
+    %% The queue's one time budget: the worker waits this long for the child,
+    %% and the child's shovel waits take what is left of it (#181).
+    Opts = Opts0#migration_opts{
+        queue_deadline = erlang:monotonic_time(millisecond) + queue_budget_ms()
+    },
     ?LOG_DEBUG(
         "rqm: starting work on ~ts (migration ~s, node ~tp)",
         [rabbit_misc:rs(Resource), format_migration_id(MigrationId), node()]
@@ -1494,12 +1500,13 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
         [rabbit_misc:rs(Resource), rqm_config:queue_migration_timeout_retries()]
     ),
     Result =
-        case
-            wait_for_migration(CPid, Ref, Resource, rqm_config:queue_migration_timeout_retries())
-        of
-            {error, _, timeout} = Timeout -> stop_child(CPid, Ref, Timeout);
-            {child_exited, ExitReason} -> child_exited(Resource, MigrationId, Status, ExitReason);
-            Reported -> Reported
+        case wait_for_migration(CPid, Ref, Resource, worker_wait_periods()) of
+            {error, _, timeout} = Timeout ->
+                completed_after_budget(stop_child(CPid, Ref, Timeout), Resource, MigrationId);
+            {child_exited, ExitReason} ->
+                child_exited(Resource, MigrationId, Status, ExitReason);
+            Reported ->
+                Reported
         end,
     true = erlang:demonitor(MRef, [flush]),
 
@@ -1600,6 +1607,39 @@ kill_child_with_worker(PPid, CPid) ->
         end
     end),
     ok.
+
+%% A child can complete its queue after the budget ends but before it
+%% reports. Its queue then exists as a quorum queue and is marked completed,
+%% so report it so (#181). complete_queue/2 counts the queue after marking it;
+%% mark and count again in case the child was killed in between.
+completed_after_budget({error, _, timeout} = Timeout, Resource, MigrationId) ->
+    case rqm_db:get_queue_status(Resource, MigrationId) of
+        {ok, #queue_migration_status{status = completed}} ->
+            ?LOG_WARNING(
+                "rqm: ~ts completed just as its time ran out; reporting it completed",
+                [rabbit_misc:rs(Resource)]
+            ),
+            %% Written again: the child can be killed after writing this
+            %% node's copy of the record and before the others.
+            {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+            {ok, _} = rqm_db:update_migration_completed_count(MigrationId),
+            {ok, Resource, rabbit_misc:rs(Resource)};
+        _ ->
+            Timeout
+    end;
+completed_after_budget(Reported, _Resource, _MigrationId) ->
+    Reported.
+
+queue_budget_ms() ->
+    rqm_config:queue_migration_timeout_ms() * rqm_config:queue_migration_timeout_retries().
+
+%% The worker waits the budget, then long enough on top of it for a child
+%% whose shovel wait timed out to clear its shovel, which can take
+%% CLEAR_SHOVELS_TIMEOUT_MS on a contended shovel lock, and report (#181).
+worker_wait_periods() ->
+    PeriodMs = rqm_config:queue_migration_timeout_ms(),
+    rqm_config:queue_migration_timeout_retries() +
+        (?CLEAR_SHOVELS_TIMEOUT_MS + PeriodMs - 1) div PeriodMs + 1.
 
 %% Kills a child that did not report in time. A child can report just before
 %% it is killed; that result is used, and taking it out of the mailbox matters
@@ -2025,7 +2065,6 @@ wait_for_shovel_completion(
     PreMigrationCounts,
     #migration_opts{} = Opts
 ) when ?is_amqqueue(SrcQueue), ?is_amqqueue(DestQueue) ->
-    % MaxRetries = 900, with 1-second sleep per retry = 15 minutes maximum wait
     wait_for_shovel_completion_stable(
         ShovelName,
         VHost,
@@ -2033,10 +2072,16 @@ wait_for_shovel_completion(
         SrcQueue,
         DestQueue,
         PreMigrationCounts,
-        900,
+        shovel_wait_deadline(Opts),
         [],
         Opts
     ).
+
+%% A shovel wait takes what is left of the queue's time budget (#181).
+shovel_wait_deadline(#migration_opts{queue_deadline = QueueDeadline}) when
+    is_integer(QueueDeadline)
+->
+    QueueDeadline.
 
 wait_for_shovel_completion_stable(
     ShovelName,
@@ -2045,43 +2090,44 @@ wait_for_shovel_completion_stable(
     SrcQueue,
     DestQueue,
     PreMigrationCounts,
-    MaxRetries,
+    WaitDeadline,
     DestCountHistory,
     #migration_opts{} = Opts
 ) ->
-    case MaxRetries of
-        0 ->
-            ?LOG_ERROR("rqm: timeout waiting for message transfer completion"),
-            {ok, SrcCount} = rqm_db:get_message_count(SrcQueue),
-            {ok, DestCount} = rqm_db:get_message_count(DestQueue),
-            CurrentCounts = #{
-                src_count => SrcCount, dest_count => DestCount, total_count => SrcCount + DestCount
-            },
-            error({shovel_timeout, unknown, CurrentCounts});
-        _ ->
-            {ok, SrcCount} = rqm_db:get_message_count(SrcQueue),
-            {ok, DestCount} = rqm_db:get_message_count(DestQueue),
+    {ok, SrcCount} = rqm_db:get_message_count(SrcQueue),
+    {ok, DestCount} = rqm_db:get_message_count(DestQueue),
 
-            % Keep last N destination counts for stability check
-            NewHistory = [
-                DestCount | lists:sublist(DestCountHistory, ?SHOVEL_STABILITY_ITERATIONS - 1)
-            ],
+    % Keep last N destination counts for stability check
+    NewHistory = [
+        DestCount | lists:sublist(DestCountHistory, ?SHOVEL_STABILITY_ITERATIONS - 1)
+    ],
 
-            ExpectedTotal = maps:get(expected_total, PreMigrationCounts),
+    ExpectedTotal = maps:get(expected_total, PreMigrationCounts),
 
-            case
-                check_shovel_completion_by_stability(ExpectedTotal, SrcCount, DestCount, NewHistory)
-            of
-                {completed, Reason} ->
-                    ?LOG_DEBUG(
-                        "rqm: shovel completed (~p) after ~w stability iterations - src: ~w, dest: ~w",
-                        [Reason, length(NewHistory), SrcCount, DestCount]
-                    ),
-                    {ok, _} = verify_and_update_progress(
-                        ExpectedTotal, FinalResource, SrcQueue, DestQueue, Opts
-                    ),
-                    ok;
-                in_progress ->
+    %% Every reading is checked for completion before the deadline, so a
+    %% phase whose wait starts late still completes if its transfer is done
+    %% (#181).
+    case check_shovel_completion_by_stability(ExpectedTotal, SrcCount, DestCount, NewHistory) of
+        {completed, Reason} ->
+            ?LOG_DEBUG(
+                "rqm: shovel completed (~p) after ~w stability iterations - src: ~w, dest: ~w",
+                [Reason, length(NewHistory), SrcCount, DestCount]
+            ),
+            {ok, _} = verify_and_update_progress(
+                ExpectedTotal, FinalResource, SrcQueue, DestQueue, Opts
+            ),
+            ok;
+        in_progress ->
+            case erlang:monotonic_time(millisecond) >= WaitDeadline of
+                true ->
+                    ?LOG_ERROR("rqm: timeout waiting for message transfer completion"),
+                    CurrentCounts = #{
+                        src_count => SrcCount,
+                        dest_count => DestCount,
+                        total_count => SrcCount + DestCount
+                    },
+                    error({shovel_timeout, unknown, CurrentCounts});
+                false ->
                     SrcQueueName = amqqueue:get_name(SrcQueue),
                     DestQueueName = amqqueue:get_name(DestQueue),
                     ?LOG_DEBUG(
@@ -2104,7 +2150,7 @@ wait_for_shovel_completion_stable(
                         SrcQueue,
                         DestQueue,
                         PreMigrationCounts,
-                        MaxRetries - 1,
+                        WaitDeadline,
                         NewHistory,
                         Opts
                     )

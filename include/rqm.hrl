@@ -174,5 +174,8 @@
     migration_id = undefined :: undefined | {integer(), atom()},
     tolerance = undefined :: undefined | float(),
     allow_message_ttl = false :: boolean(),
-    set_default_queue_type = undefined :: undefined | binary()
+    set_default_queue_type = undefined :: undefined | binary(),
+    %% When a queue's time budget ends (erlang:monotonic_time(millisecond)),
+    %% set for the queue's migration child (#181).
+    queue_deadline = undefined :: undefined | integer()
 }).
