@@ -245,6 +245,7 @@
     queue_count_result_excludes_skipped_queues_test/1,
     wait_for_migration_timeout_names_queue_test/1,
     crashed_worker_reports_once_test/1,
+    default_queue_type_set_only_when_completed_test/1,
     timed_out_worker_reports_once_test/1,
     queue_completed_as_budget_ends_reported_completed_test/1,
     queue_failed_as_budget_ends_keeps_its_error_test/1,
@@ -549,6 +550,7 @@ groups() ->
         {worker_outcome, [], [
             wait_for_migration_timeout_names_queue_test,
             crashed_worker_reports_once_test,
+            default_queue_type_set_only_when_completed_test,
             timed_out_worker_reports_once_test,
             queue_completed_as_budget_ends_reported_completed_test,
             queue_failed_as_budget_ends_keeps_its_error_test,
@@ -3190,6 +3192,24 @@ crashed_worker_reports_once_test(_Config) ->
     ?assertMatch([{error, Resource, {error, boom, _}}], run_worker(Resource)),
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% An interrupted migration leaves classic queues, which a quorum default
+%% would make clients fail to redeclare, so only a completed migration sets
+%% the vhost's default queue type (#253).
+default_queue_type_set_only_when_completed_test(_Config) ->
+    ok = meck:new(rabbit_vhost, [no_link]),
+    ok = meck:expect(rabbit_vhost, update_metadata, 3, ok),
+    ok = rqm:maybe_set_default_queue_type(<<"/">>, interrupted, <<"quorum">>),
+    ?assertEqual(0, meck:num_calls(rabbit_vhost, update_metadata, '_')),
+    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, undefined),
+    ?assertEqual(0, meck:num_calls(rabbit_vhost, update_metadata, '_')),
+    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
+    ?assertEqual(
+        1,
+        meck:num_calls(
+            rabbit_vhost, update_metadata, [<<"/">>, #{default_queue_type => <<"quorum">>}, '_']
+        )
+    ).
 
 %% The child process hangs in its own status check, so the worker's wait
 %% runs out.
