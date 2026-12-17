@@ -75,7 +75,7 @@ A queue with zero messages skips the two-phase process entirely: the plugin crea
 
 ## Connection Handling During Migration
 
-When a migration starts, the plugin suspends all non-HTTP listeners (AMQP, MQTT, STOMP) and closes existing client connections. This is broker-wide, not limited to the vhost being migrated: every vhost is affected. Suspending listeners keeps publishers and consumers off the migrating queues so that message counts stay accurate. The HTTP API stays available throughout so you can monitor progress.
+When a migration starts, the plugin suspends all non-HTTP listeners (AMQP, MQTT, STOMP) and closes existing client connections of every protocol: AMQP 0-9-1, AMQP 1.0, MQTT and Web MQTT, STOMP and Web STOMP, and RabbitMQ Stream. It waits up to ten seconds for them to close, and logs an error if some are still open. This is broker-wide, not limited to the vhost being migrated: every vhost is affected. Suspending listeners keeps publishers and consumers off the migrating queues so that message counts stay accurate. The HTTP API stays available throughout so you can monitor progress.
 
 When the migration ends, all listeners are restored automatically and clients can reconnect. Messages and bindings are preserved; the only change is that the migrated queues are now quorum queues.
 

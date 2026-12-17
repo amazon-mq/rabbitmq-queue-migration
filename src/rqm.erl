@@ -15,6 +15,13 @@
 %% briefly before deciding that a migration holds it; global backs off for up
 %% to a quarter, half and one second.
 -define(START_LOCK_RETRIES, 3).
+%% How long preparation waits for client connections of every protocol to
+%% close before it logs that some are still open (#300).
+-ifdef(TEST).
+-define(CONNECTIONS_CLOSED_TIMEOUT_MS, 300).
+-else.
+-define(CONNECTIONS_CLOSED_TIMEOUT_MS, 10000).
+-endif.
 %% The migration lock's requester id for status reads.
 -define(STATUS_LOCK_ID, {?MODULE, status}).
 %% Shovel completion stability check iterations
@@ -63,7 +70,8 @@
     get_queue_migrate_lock/1,
     start_node_watch/2,
     stop_node_watch/1,
-    collect_remaining_preparation/5
+    collect_remaining_preparation/5,
+    ensure_no_local_connections/0
 ]).
 -endif.
 
@@ -2622,13 +2630,27 @@ get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
             false
     end.
 
+%% Whether every client connection on this node, of every protocol, has
+%% closed. Most protocols close asynchronously, so this waits up to
+%% CONNECTIONS_CLOSED_TIMEOUT_MS for them (#300).
 -spec ensure_no_local_connections() -> boolean().
 ensure_no_local_connections() ->
-    case rabbit_networking:local_connections() of
+    ensure_no_local_connections(
+        erlang:monotonic_time(millisecond) + ?CONNECTIONS_CLOSED_TIMEOUT_MS
+    ).
+
+ensure_no_local_connections(Deadline) ->
+    case rqm_util:local_client_connections() of
         [] ->
             true;
         [_ | _] ->
-            false
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    false;
+                false ->
+                    timer:sleep(100),
+                    ensure_no_local_connections(Deadline)
+            end
     end.
 
 %% @doc Get rollback pending migration as JSON string for HOTW workflow
@@ -2909,7 +2931,7 @@ prepare_node_connections(VHost, Owner) ->
             {error, SuspendError} -> error({listeners_not_suspended, SuspendError})
         end,
 
-    % Step 2: Close existing AMQP connections
+    % Step 2: Close existing client connections, of every protocol (#300)
     {ok, NConnections} = rqm_util:close_all_client_connections(),
 
     % Step 3: Ensure no connections
