@@ -306,6 +306,7 @@
     status_converts_latin1_vhost_name_test/1,
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
+    check_reads_queue_set_once_test/1,
     check_reports_migration_in_progress_test/1,
     check_and_status_read_overlap_test/1,
     unmatched_queue_names_counts_each_name_once_test/1,
@@ -697,6 +698,7 @@ groups() ->
             status_converts_latin1_vhost_name_test,
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
+            check_reads_queue_set_once_test,
             check_reports_migration_in_progress_test,
             check_and_status_read_overlap_test,
             unmatched_queue_names_counts_each_name_once_test,
@@ -3318,6 +3320,33 @@ check_reads_queue_checks_once_test(_Config) ->
     ?assertEqual([{<<"m.a">>, [unsynchronized]}], compat_issue_types(Results)),
     ?assertEqual(1, meck:num_calls(rqm_checks, queue_check_results, '_')),
     ?assertEqual(0, meck:num_calls(rqm_checks, unsynchronized_queues, '_')).
+
+%% /check reads the vhost's queues once, for its per-queue rows and its
+%% system checks alike, so a queue declared meanwhile appears in neither
+%% (#278). The read is not kept after the check.
+check_reads_queue_set_once_test(_Config) ->
+    A = scope_queue(<<"m.a">>, #{}),
+    B = scope_queue(<<"m.b">>, #{}),
+    ok = meck:new(rqm_db_queue, [no_link]),
+    ok = meck:expect(rqm_db_queue, get_all_by_vhost_and_type, 2, meck:seq([[A], [A, B]])),
+    ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:expect(rqm_checks, queue_check_results, 2, {ok, ok}),
+    Self = self(),
+    ok = meck:expect(rqm_checks, check_system_migration_readiness, fun(<<"/">>, _, _, _) ->
+        Self ! {system_checks_saw, queue_names(rqm_checks:migration_queues(<<"/">>, undefined))},
+        []
+    end),
+    #{queue_checks := #{summary := Summary}} =
+        rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
+    ?assertMatch(#{total_queues := 1}, Summary),
+    receive
+        {system_checks_saw, Seen} -> ?assertEqual([<<"m.a">>], Seen)
+    after 0 -> ct:fail(system_checks_not_run)
+    end,
+    ?assertEqual(1, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')),
+    ?assertEqual(
+        [<<"m.a">>, <<"m.b">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))
+    ).
 
 %% /check reports a running migration, or a start being checked, which a
 %% start would be refused for (#216).

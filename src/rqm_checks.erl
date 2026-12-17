@@ -35,6 +35,7 @@
     check_active_alarms/0,
     check_memory_usage/0,
     migration_queues/2,
+    with_queue_snapshot/2,
     select_migration_queues/3,
     exclude_skipped/2,
     batch_limit/2,
@@ -310,11 +311,38 @@ unsynchronized_queues(Queues) ->
 %% never block it or get skipped records.
 -spec migration_queues(rabbit_types:vhost(), undefined | [binary()]) -> [amqqueue:amqqueue()].
 migration_queues(VHost, QueueNames) ->
-    select_migration_queues(
-        rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue),
-        QueueNames,
-        fun(_Q, _Reason) -> ok end
-    ).
+    select_migration_queues(classic_queues(VHost), QueueNames, fun(_Q, _Reason) -> ok end).
+
+%% @doc Run Fun with VHost's classic queues read once. Every
+%% migration_queues/2 call for VHost that Fun makes in this process uses that
+%% read, so the per-queue rows and the system checks of one /check response
+%% agree on the queue set, however queues change meanwhile (#278). The checks
+%% are shared with a start's validation chain, which reads the queues itself,
+%% so the read is kept in the process dictionary for the duration of Fun
+%% rather than passed through every check.
+-spec with_queue_snapshot(rabbit_types:vhost(), fun(() -> T)) -> T.
+with_queue_snapshot(VHost, Fun) ->
+    Key = queue_snapshot_key(VHost),
+    case get(Key) of
+        undefined ->
+            _ = put(Key, rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue)),
+            try
+                Fun()
+            after
+                erase(Key)
+            end;
+        _Snapshot ->
+            Fun()
+    end.
+
+classic_queues(VHost) ->
+    case get(queue_snapshot_key(VHost)) of
+        undefined -> rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue);
+        Queues -> Queues
+    end.
+
+queue_snapshot_key(VHost) ->
+    {?MODULE, queue_snapshot, VHost}.
 
 %% @doc The queues in Queues that a migration would move, limited to
 %% QueueNames when given. OnIneligible is called with each queue that cannot

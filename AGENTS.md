@@ -424,6 +424,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
 - `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
+- `with_queue_snapshot/2` - Run a fun with the vhost's classic queues read once, so every `migration_queues/2` call it makes in this process sees the same set; `/check` wraps each vhost's results in it (#278)
 - `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
 - `exclude_skipped/2` - Remove the queues a run skips, given its `unsuitable_queue` records
 - `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
