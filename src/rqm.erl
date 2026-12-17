@@ -61,7 +61,7 @@
     maybe_set_default_queue_type/3,
     start_node_watch/2,
     stop_node_watch/1,
-    wait_for_total_queue_count/2
+    collect_remaining_preparation/5
 ]).
 -endif.
 
@@ -854,35 +854,80 @@ collect_preparation_results(Gatherer, Count, Acc) ->
             %% a node did not prepare (#234).
             ?LOG_ERROR("rqm: ~b node(s) ended migration preparation without a result", [Count]),
             true = unlink(Gatherer),
-            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, 0, Acc) end),
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, 0, Acc, []) end),
             throw({error, {migration_preparation, {missing_results, Count}}});
         {value, {ok, Result}} when is_map(Result) ->
             collect_preparation_results(Gatherer, Count - 1, maps:merge(Acc, Result));
         {value, {error, Error}} ->
             %% The gatherer is linked to this process, which may not exit normally.
             true = unlink(Gatherer),
-            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Count - 1, Acc) end),
+            %% A node that went down after it reported still fails the
+            %% migration, but the cleanup must go on waiting for every node
+            %% that has not reported yet.
+            {Remaining, Down} =
+                case Error of
+                    {node_down, Node} when is_map_key(Node, Acc) -> {Count, []};
+                    {node_down, Node} -> {Count - 1, [Node]};
+                    _ -> {Count - 1, []}
+                end,
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Remaining, Acc, Down) end),
             throw({error, {migration_preparation, Error}})
     end.
 
-clean_up_failed_preparation(Gatherer, Count, Prepared) ->
+%% Down lists the nodes counted as finished because they went down. One of
+%% them may only have been disconnected, and may still prepare; its snapshot is
+%% cleaned up if its result arrives while the cleanup still waits.
+clean_up_failed_preparation(Gatherer, Count, Prepared, Down) ->
     Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
     ok = clean_up_preparation_snapshots(Prepared),
-    PreparedLater = collect_remaining_preparation(Gatherer, Count, #{}, Deadline),
+    PreparedLater = collect_remaining_preparation(
+        Gatherer, Count, {Prepared, Down}, #{}, Deadline
+    ),
     _ = catch rqm_gatherer:stop(Gatherer),
     clean_up_preparation_snapshots(PreparedLater).
 
-collect_remaining_preparation(_Gatherer, 0, Acc, _Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
     Acc;
-collect_remaining_preparation(Gatherer, Count, Acc, Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) ->
+    case [N || N <- Down, not is_map_key(N, Acc)] of
+        [] ->
+            ok;
+        Lost ->
+            ?LOG_WARNING(
+                "rqm: node(s) ~tp went down during migration preparation, any snapshot "
+                "they take is not cleaned up",
+                [Lost]
+            )
+    end,
+    Acc;
+collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline) ->
     Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     try rqm_gatherer:out(Gatherer, Timeout) of
         empty ->
             Acc;
         {value, {ok, Result}} when is_map(Result) ->
-            collect_remaining_preparation(Gatherer, Count - 1, maps:merge(Acc, Result), Deadline);
+            %% A node already counted as down takes no further slot.
+            Late = [N || N <- maps:keys(Result), lists:member(N, Down)],
+            Next = Count - 1 + length(Late),
+            collect_remaining_preparation(
+                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline
+            );
+        {value, {error, {node_down, Node}}} ->
+            %% A node that already reported, or was already counted as down,
+            %% is not another node's result.
+            case
+                is_map_key(Node, Prepared) orelse is_map_key(Node, Acc) orelse
+                    lists:member(Node, Down)
+            of
+                true ->
+                    collect_remaining_preparation(Gatherer, Count, Seen, Acc, Deadline);
+                false ->
+                    collect_remaining_preparation(
+                        Gatherer, Count - 1, {Prepared, [Node | Down]}, Acc, Deadline
+                    )
+            end;
         {value, _Failed} ->
-            collect_remaining_preparation(Gatherer, Count - 1, Acc, Deadline)
+            collect_remaining_preparation(Gatherer, Count - 1, Seen, Acc, Deadline)
     catch
         exit:Reason ->
             ?LOG_WARNING(
@@ -1140,19 +1185,10 @@ mcq_qq_migration(
     ),
 
     NodeAllocations = compute_node_allocations(Nodes, Opts),
-    Watch = start_node_watch(QueueCountGatherer, Nodes),
-    {PidsAndRefs, TotalQueueCount} =
-        try
-            {ok, PidsAndRefs0} = start_migration_on_each_node(
-                NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
-            ),
-            {ok, TotalQueueCount0} = wait_for_total_queue_count(
-                QueueCountGatherer, length(Nodes)
-            ),
-            {PidsAndRefs0, TotalQueueCount0}
-        after
-            stop_node_watch(Watch)
-        end,
+    {ok, PidsAndRefs} = start_migration_on_each_node(
+        NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
+    ),
+    {ok, TotalQueueCount} = wait_for_total_queue_count(QueueCountGatherer, length(Nodes)),
 
     ?LOG_DEBUG(
         "rqm: waiting for all workers to complete migrating ~tp queues (migration ~s)",
@@ -1212,9 +1248,6 @@ wait_for_total_queue_count(Gatherer, NodeCount, Acc0) ->
         {value, {ok, {node_queue_count, QueueCount}}} ->
             Acc1 = [QueueCount | Acc0],
             wait_for_total_queue_count(Gatherer, NodeCount - 1, Acc1);
-        {value, {error, Reason}} ->
-            %% A node was lost, or could not start its queues (#234).
-            error(Reason);
         Unexpected ->
             error({unexpected_value, Unexpected})
     end.
@@ -1318,28 +1351,8 @@ start_migration_on_each_node(
         Rest, QueueCountGatherer, Gatherer, Opts, Acc1
     ).
 
-%% A node always reports its queue count, or the error that stopped it
-%% selecting and starting its queues, so the coordinator does not wait for it
-%% forever (#234).
-start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, #migration_opts{} = Opts) ->
-    GathererInData =
-        try
-            select_and_start_node_queues(Gatherer, NodeBatchSize, Opts)
-        catch
-            Class:Reason:Stack ->
-                ?LOG_ERROR("rqm: node ~tp could not start its queues: ~tp:~tp", [
-                    node(), Class, Reason
-                ]),
-                ?LOG_ERROR("~tp", [Stack]),
-                {error, {node_start_failed, node(), {Class, Reason}}}
-        end,
-    %% NB: *must* do this after calling process_queues_for_migration,
-    %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
-    %% QueueCountGatherer
-    ok = rqm_gatherer:in(QueueCountGatherer, GathererInData),
-    ok = rqm_gatherer:finish(QueueCountGatherer).
-
-select_and_start_node_queues(
+start_migration_on_node(
+    QueueCountGatherer,
     Gatherer,
     NodeBatchSize,
     #migration_opts{
@@ -1406,7 +1419,11 @@ select_and_start_node_queues(
             false ->
                 {ok, {node_queue_count, 0}}
         end,
-    GathererInData.
+    %% NB: *must* do this after calling process_queues_for_migration,
+    %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
+    %% QueueCountGatherer
+    ok = rqm_gatherer:in(QueueCountGatherer, GathererInData),
+    ok = rqm_gatherer:finish(QueueCountGatherer).
 
 process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;

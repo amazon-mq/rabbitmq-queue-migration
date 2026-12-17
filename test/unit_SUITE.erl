@@ -117,9 +117,9 @@
     message_ttl_opts_without_flag_test/1,
     failed_preparation_cleans_up_snapshots_test/1,
     preparation_missing_result_fails_test/1,
+    reported_node_down_waits_for_others_test/1,
+    preparation_cleanup_counts_each_node_once_test/1,
     lost_node_fails_preparation_wait_test/1,
-    lost_node_fails_queue_count_wait_test/1,
-    node_start_failure_reported_test/1,
     failed_preparation_does_not_wait_test/1,
     preparation_cleanup_skips_none_mode_test/1,
     preparation_cleanup_honours_setting_test/1,
@@ -329,9 +329,9 @@ groups() ->
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
             preparation_missing_result_fails_test,
+            reported_node_down_waits_for_others_test,
+            preparation_cleanup_counts_each_node_once_test,
             lost_node_fails_preparation_wait_test,
-            lost_node_fails_queue_count_wait_test,
-            node_start_failure_reported_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
             preparation_cleanup_honours_setting_test,
@@ -4782,45 +4782,49 @@ lost_node_fails_preparation_wait_test(_Config) ->
         rqm:stop_node_watch(Watch)
     end.
 
-%% A node lost before it reports its queue count fails the migration, rather
-%% than leaving the coordinator waiting forever (#234).
-lost_node_fails_queue_count_wait_test(_Config) ->
+%% A node that goes down after it reported still fails preparation, but the
+%% cleanup goes on waiting for the node still preparing, and cleans up its
+%% snapshot once it reports (#234).
+reported_node_down_waits_for_others_test(_Config) ->
+    mock_snapshot_cleanup(),
     {ok, Gatherer} = rqm_gatherer:start_link(),
+    Reported = 'rqm_reported_node@nowhere',
+    report_preparation(Gatherer, {ok, #{Reported => #{ebs_snapshot_state => <<"none">>}}}),
+    %% The slow node's task forked and has not reported yet.
     ok = rqm_gatherer:fork(Gatherer),
-    ok = rqm_gatherer:in(Gatherer, {ok, {node_queue_count, 3}}),
-    ok = rqm_gatherer:finish(Gatherer),
-    ok = rqm_gatherer:fork(Gatherer),
-    Lost = 'rqm_lost_node@nowhere',
-    Watch = rqm:start_node_watch(Gatherer, [Lost]),
-    try
-        ?assertMatch(
-            {'EXIT', {{node_down, Lost}, _}},
-            from_other_process(fun() -> catch rqm:wait_for_total_queue_count(Gatherer, 2) end)
-        )
-    after
-        rqm:stop_node_watch(Watch)
-    end.
-
-%% A node that fails while selecting and starting its queues reports the
-%% failure as its count, so the coordinator does not wait for it (#234).
-node_start_failure_reported_test(_Config) ->
-    ok = meck:new(rabbit_db_queue, [no_link]),
-    ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, 3, meck:raise(error, boom)),
-    {ok, CountGatherer} = rqm_gatherer:start_link(),
-    {ok, Gatherer} = rqm_gatherer:start_link(),
-    ok = rqm_gatherer:fork(CountGatherer),
-    ok = rqm:start_migration_on_node(
-        CountGatherer,
-        Gatherer,
-        all,
-        #migration_opts{vhost = <<"/">>, migration_id = {1, node()}}
-    ),
-    Node = node(),
+    ok = rqm_gatherer:in(Gatherer, {error, {node_down, Reported}}),
     ?assertEqual(
-        {value, {error, {node_start_failed, Node, {error, boom}}}},
-        rqm_gatherer:out(CountGatherer)
+        {error, {migration_preparation, {node_down, Reported}}},
+        from_other_process(fun() -> catch rqm:collect_preparation_results(Gatherer, 2) end)
     ),
-    ?assertEqual(empty, rqm_gatherer:out(CountGatherer)).
+    ok = rqm_gatherer:in(Gatherer, prepared({<<"snap-slow">>, <<"vol-1">>, <<"i-1">>})),
+    ok = rqm_gatherer:finish(Gatherer),
+    meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
+    ?assertEqual([<<"snap-slow">>], cleaned_up_snapshots()).
+
+%% While the cleanup waits, a node down for a node that already reported, or
+%% that was already counted as down, is not another node's result, and the late
+%% result of a node counted as down takes no further slot (#234).
+preparation_cleanup_counts_each_node_once_test(_Config) ->
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    Reported = 'rqm_reported_node@nowhere',
+    Down = 'rqm_down_node@nowhere',
+    Slow = 'rqm_slow_node@nowhere',
+    State = #{ebs_snapshot_state => <<"none">>},
+    Values = [
+        {error, {node_down, Reported}},
+        {error, {node_down, Down}},
+        {ok, #{Down => State}},
+        {ok, #{Slow => State}}
+    ],
+    lists:foreach(fun(V) -> report_preparation(Gatherer, V) end, Values),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        #{Down => State, Slow => State},
+        rqm:collect_remaining_preparation(
+            Gatherer, 1, {#{Reported => State}, [Down]}, #{}, Deadline
+        )
+    ).
 
 %% A node that fails before this one has reported must not leave this node's
 %% snapshot behind (#121).
