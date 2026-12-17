@@ -932,11 +932,11 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 ```json
 {
   "error": "bad_request",
-  "reason": "1 earlier migration(s) are rollback_pending: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
+  "reason": "1 earlier migration(s) are rollback_pending: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
   "rollback_pending_migration_ids": ["ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"]
 }
 ```
-One or more earlier migrations, in any vhost, failed and are waiting for a rollback. `rollback_pending_migration_ids` lists every one, most recent first, and the reason names each by vhost, start time and node, so a record left from an earlier plugin version can be told from a fresh failure. With snapshot mode `none` the reason does not suggest a restore. `/check` reports the same as its `no_rollback_pending` check.
+One or more earlier migrations, in any vhost, failed and are waiting for a rollback. `rollback_pending_migration_ids` lists every one, most recent first, and the reason names each by vhost, start time and node, so a record left from an earlier plugin version can be told from a fresh failure. The reason suggests a restore only for a migration that recorded snapshots (not one that ran in snapshot mode `none`), and marks the others `no snapshots`. `/check` reports the same as its `no_rollback_pending` check.
 
 **Action:** For each migration listed, either mark it `rollback_skipped` to keep the cluster as it is, or, only if no migration has completed since it failed, restore the cluster from its snapshots and mark it `rollback_completed` (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#partial-migration-recovery)), then start again.
 

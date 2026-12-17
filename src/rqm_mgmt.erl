@@ -318,7 +318,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 reason => rqm_checks:format_validation_error(Error),
                 rollback_pending_migration_ids => [
                     rqm_util:format_migration_id(Id)
-                 || {Id, _VHost} <- Pending
+                 || {Id, _VHost, _HasSnapshots} <- Pending
                 ]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
@@ -353,8 +353,8 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                             MigrationId, rollback_end_from(To, Running), To
                         )
                     of
-                        {ok, Change, _Migration} ->
-                            log_rollback_skipped(To, Change, MigrationIdUrlEncoded, Context),
+                        {ok, Change, Migration} ->
+                            log_rollback_skipped(To, Change, Migration, Context),
                             Json = rabbit_json:encode(#{
                                 updated => Change =:= changed,
                                 migration_id => MigrationIdUrlEncoded,
@@ -768,14 +768,24 @@ rollback_end_conflict_reason(rollback_completed, false, Status) ->
 
 %% Skipping a rollback cannot be undone safely once another migration has
 %% run, so record who did it.
-log_rollback_skipped(rollback_skipped, changed, MigrationIdUrlEncoded, Context) ->
+log_rollback_skipped(
+    rollback_skipped, changed, #queue_migration{id = Id, snapshots = Snapshots}, Context
+) ->
     ?LOG_INFO(
-        "rqm: migration ~ts marked rollback_skipped by user '~ts'; restoring from its snapshots "
-        "would now undo any later migration",
-        [MigrationIdUrlEncoded, acting_user(Context)]
+        "rqm: migration ~ts marked rollback_skipped by user '~ts'~ts",
+        [
+            rqm_util:format_migration_id(Id),
+            acting_user(Context),
+            skipped_snapshots_warning(rqm_util:has_restorable_snapshots(Snapshots))
+        ]
     );
-log_rollback_skipped(_To, _Change, _MigrationIdUrlEncoded, _Context) ->
+log_rollback_skipped(_To, _Change, _Migration, _Context) ->
     ok.
+
+skipped_snapshots_warning(true) ->
+    "; restoring from its snapshots would now undo any later migration";
+skipped_snapshots_warning(false) ->
+    "".
 
 acting_user(#context{user = #user{username = Username}}) ->
     Username;

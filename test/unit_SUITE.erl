@@ -321,6 +321,7 @@
     rollback_pending_error_names_migration_test/1,
     start_refused_while_rollback_pending_test/1,
     status_endpoint_marks_rollback_test/1,
+    rollback_pending_advice_follows_recorded_snapshots_test/1,
     rollback_completed_after_pending_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
@@ -680,6 +681,7 @@ groups() ->
             rollback_skipped_ends_rollback_pending_test,
             rollback_pending_blocks_start_test,
             status_endpoint_marks_rollback_test,
+            rollback_pending_advice_follows_recorded_snapshots_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
@@ -4689,6 +4691,12 @@ new_migration(Name) ->
     {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
     Id.
 
+%% A migration whose id has the production shape, so it can be formatted.
+real_id_migration(Node) ->
+    Id = {erlang:system_time(millisecond), Node},
+    {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
+    Id.
+
 migration_status(Id) ->
     {ok, #queue_migration{status = Status}} = rqm_db:get_migration(Id),
     Status.
@@ -4856,7 +4864,8 @@ rollback_pending_blocks_start_test(_Config) ->
     Restored = new_migration(blocks_restored),
     {ok, _} = rqm_db:update_migration_rollback_pending(Restored, <<"q1 failed">>),
     ?assertEqual(
-        {error, {rollback_pending, [{Restored, <<"/">>}]}}, rqm_checks:check_no_rollback_pending()
+        {error, {rollback_pending, [{Restored, <<"/">>, false}]}},
+        rqm_checks:check_no_rollback_pending()
     ),
     {ok, changed, _} =
         rqm_db:transition_migration_status(Restored, [rollback_pending], rollback_completed),
@@ -4869,7 +4878,7 @@ rollback_pending_blocks_start_test(_Config) ->
     Kept = new_migration(blocks_kept),
     {ok, _} = rqm_db:update_migration_rollback_pending(Kept, <<"q3 failed">>),
     ?assertEqual(
-        {error, {rollback_pending, [{Kept, <<"/">>}, {Older, <<"/">>}]}},
+        {error, {rollback_pending, [{Kept, <<"/">>, false}, {Older, <<"/">>, false}]}},
         rqm_checks:check_no_rollback_pending()
     ),
     [
@@ -4935,22 +4944,51 @@ status_endpoint_marks_rollback_test(_Config) ->
 
 %% The start's 400 and /check name the migration whose rollback is pending.
 %% Each is named by vhost and start time as well as id, and a restore is
-%% suggested only when snapshots are taken.
+%% suggested only for a migration that recorded snapshots.
 rollback_pending_error_names_migration_test(_Config) ->
     Id = {1700000000000, 'rabbit@node1'},
-    Error = {error, {rollback_pending, [{Id, <<"orders">>}]}},
-    Message = rqm_checks:format_validation_error(Error),
+    Message = rqm_checks:format_validation_error(
+        {error, {rollback_pending, [{Id, <<"orders">>, true}]}}
+    ),
     Has = fun(M, Part) -> binary:match(M, Part) =/= nomatch end,
     ?assert(Has(Message, rqm_util:format_migration_id(Id))),
     ?assert(Has(Message, <<"orders (2023-11-14 22:13:20) on rabbit@node1">>)),
     ?assert(Has(Message, <<"1 earlier migration(s)">>)),
     ?assert(Has(Message, <<"rollback_skipped">>)),
     ?assert(Has(Message, <<"rollback_completed">>)),
-    application:set_env(rabbitmq_queue_migration, snapshot_mode, none),
+    NoSnapshots = rqm_checks:format_validation_error(
+        {error, {rollback_pending, [{Id, <<"orders">>, false}]}}
+    ),
+    ?assert(Has(NoSnapshots, <<"rollback_skipped">>)),
+    ?assert(Has(NoSnapshots, <<"no snapshots">>)),
+    ?assertNot(Has(NoSnapshots, <<"restore">>)).
+
+%% The advice follows each migration's recorded snapshots, not the current
+%% snapshot mode: a migration that ran in mode none gets no restore advice in
+%% mode ebs, and one with an EBS snapshot does.
+rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    application:set_env(rabbitmq_queue_migration, snapshot_mode, ebs),
+    Has = fun(M, Part) -> binary:match(M, Part) =/= nomatch end,
     try
-        NoSnapshots = rqm_checks:format_validation_error(Error),
-        ?assert(Has(NoSnapshots, <<"rollback_skipped">>)),
-        ?assertNot(Has(NoSnapshots, <<"restore">>))
+        None = real_id_migration('ran_in_none@host'),
+        {ok, _} = rqm_db:update_migration_snapshots(None, [
+            {node(), <<"none">>, "none", <<>>}
+        ]),
+        {ok, _} = rqm_db:update_migration_rollback_pending(None, <<"q1 failed">>),
+        NoSnapshots = rqm_checks:check_no_rollback_pending(),
+        ?assertEqual({error, {rollback_pending, [{None, <<"/">>, false}]}}, NoSnapshots),
+        ?assertNot(Has(rqm_checks:format_validation_error(NoSnapshots), <<"restore">>)),
+        {ok, changed, _} =
+            rqm_db:transition_migration_status(None, [rollback_pending], rollback_skipped),
+        Ebs = real_id_migration('ran_in_ebs@host'),
+        {ok, _} = rqm_db:update_migration_snapshots(Ebs, [
+            {node(), <<"snap-1">>, <<"vol-1">>, <<"i-1">>}
+        ]),
+        {ok, _} = rqm_db:update_migration_rollback_pending(Ebs, <<"q1 failed">>),
+        WithSnapshots = rqm_checks:check_no_rollback_pending(),
+        ?assertEqual({error, {rollback_pending, [{Ebs, <<"/">>, true}]}}, WithSnapshots),
+        ?assert(Has(rqm_checks:format_validation_error(WithSnapshots), <<"restore">>))
     after
         application:unset_env(rabbitmq_queue_migration, snapshot_mode)
     end.
@@ -4959,7 +4997,7 @@ rollback_pending_error_names_migration_test(_Config) ->
 %% the check after khepri_disabled and stops there.
 start_refused_while_rollback_pending_test(_Config) ->
     mock_validation_chain(),
-    Pending = {rollback_pending, [{{1, node()}, <<"/">>}]},
+    Pending = {rollback_pending, [{{1, node()}, <<"/">>, true}]},
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 0, {error, Pending}),
     ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
     ?assertEqual(1, meck:num_calls(rqm_checks, check_khepri_disabled, 0)),

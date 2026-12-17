@@ -69,7 +69,7 @@ SPDX-License-Identifier: Apache-2.0
       migration's snapshots and then mark it <code>rollback_completed</code> through the HTTP API.
       Restoring from a migration's snapshots undoes every later migration.
       <% } %>
-      Otherwise keep the cluster as it is. A new migration does not recover this migration's failed
+      <%= rqmHasSnapshots ? 'Otherwise keep' : 'Keep' %> the cluster as it is. A new migration does not recover this migration's failed
       queues: check each one, and recover any messages left in its temporary queue
       (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>) by hand. See the plugin's troubleshooting guide.
     </p>
