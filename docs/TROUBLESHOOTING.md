@@ -483,7 +483,7 @@ vm_memory_high_watermark.relative = 0.6
 **What Happens:**
 - Migration status set to `rollback_pending`
 - Failed queue marked with error details
-- Shovels cleaned up automatically
+- Shovels cleaned up automatically; the cleanup can finish shortly after the status changes, and the migration keeps its lock until it has (wait for `not_running`)
 - Destination quorum queues remain (not automatically deleted)
 - Classic queues remain with original data
 

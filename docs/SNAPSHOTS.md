@@ -49,7 +49,9 @@ Snapshots are stored in:
 
 Controlled by `cleanup_snapshots_on_success` setting (default: `true`).
 
-When enabled, tar archives are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: the archives of the nodes that have already prepared are deleted at once, and those of the nodes still preparing once they have all finished, or after 10 minutes. When disabled, archives remain for manual cleanup or audit purposes.
+When enabled, tar archives are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: the archives of the nodes that have already prepared are deleted at once, and those of the nodes still preparing once they have all finished, or after 10 minutes. An archive from a node that finishes later than that is kept, and a warning is logged. When disabled, archives remain for manual cleanup or audit purposes.
+
+Whatever this setting says, a partial archive left by a failed `tar` command is deleted, since it is no usable snapshot.
 
 ---
 
@@ -108,7 +110,7 @@ Description: "RabbitMQ migration snapshot 2025-12-21T17:30:00Z on rabbit@node1"
 
 Controlled by `cleanup_snapshots_on_success` setting (default: `true`).
 
-When enabled, EBS snapshots are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: deletion of the snapshots of the nodes that have already prepared is requested at once, and of those of the nodes still preparing once they have all finished, or after 10 minutes. EC2 removes a snapshot that is still being created once it completes. When disabled, snapshots remain in your AWS account for manual management.
+When enabled, EBS snapshots are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: deletion of the snapshots of the nodes that have already prepared is requested at once, and of those of the nodes still preparing once they have all finished, or after 10 minutes. A snapshot from a node that finishes later than that is kept, and a warning is logged. EC2 removes a snapshot that is still being created once it completes. When disabled, snapshots remain in your AWS account for manual management.
 
 **Cost Consideration:** EBS snapshots incur storage costs. If cleanup is disabled, implement a lifecycle policy or cleanup script to manage retention and costs.
 

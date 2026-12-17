@@ -11,11 +11,19 @@
 -include_lib("rabbit/include/amqqueue.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
+%% How long to wait for the dynamic shovel supervisor's children.
+-ifdef(TEST).
+-define(CHILDREN_TIMEOUT_MS, 500).
+-else.
+-define(CHILDREN_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-endif.
+
 -export([
     create_and_verify/3,
     verify_started/2,
     build_definition/4,
-    cleanup/2
+    cleanup/2,
+    stop_if_running/2
 ]).
 
 %% @doc Create shovel and verify it starts, with retry logic
@@ -182,7 +190,7 @@ verify_started(VHost, ShovelName, Attempts, Delay) ->
             end
     end.
 
-%% @doc Clean up a migration shovel
+%% @doc Clean up a migration shovel. Never raises.
 -spec cleanup(binary(), binary()) -> ok.
 cleanup(ShovelName, VHost) ->
     case rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
@@ -191,7 +199,7 @@ cleanup(ShovelName, VHost) ->
                 "rqm: shovel ~ts not found during cleanup - this indicates a problem",
                 [ShovelName]
             ),
-            ok;
+            stop_if_running(VHost, ShovelName);
         _Value ->
             case
                 in_own_process(fun() ->
@@ -205,18 +213,101 @@ cleanup(ShovelName, VHost) ->
                     ok;
                 {'EXIT', {noproc, _}} ->
                     ?LOG_DEBUG("rqm: shovel ~ts already cleaned up (noproc)", [ShovelName]),
-                    ok;
+                    stop_if_cleared_but_running(VHost, ShovelName);
                 {'EXIT', Reason} ->
                     ?LOG_WARNING("rqm: exception cleaning up shovel ~ts: ~tp", [
                         ShovelName, Reason
                     ]),
-                    ok;
+                    stop_if_cleared_but_running(VHost, ShovelName);
                 Other ->
                     ?LOG_WARNING("rqm: unexpected result cleaning up shovel ~ts: ~tp", [
                         ShovelName, Other
                     ]),
-                    ok
+                    stop_if_cleared_but_running(VHost, ShovelName)
             end
+    end.
+
+%% clear/4 deletes the parameter before it stops the shovel, so a clear that
+%% raised can leave the shovel running with no parameter (#214).
+stop_if_cleared_but_running(VHost, ShovelName) ->
+    case catch rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+        not_found -> stop_if_running(VHost, ShovelName);
+        _ -> ok
+    end.
+
+%% @doc Stop a migration shovel that has no parameter, if one is running.
+%% A shovel whose parameter was deleted first can still be running, and
+%% clearing a missing parameter stops nothing (#214). Whether it runs is
+%% decided by the dynamic shovel supervisor's children, which its status
+%% table, holding stale entries and emptied by a restart, cannot tell. A
+%% shovel restarted elsewhere after a supervisor failover is #249. Never
+%% raises; takes the shovel lock and logs only when a child exists.
+-spec stop_if_running(binary(), binary()) -> ok.
+stop_if_running(VHost, ShovelName) ->
+    Name = {VHost, ShovelName},
+    case
+        with_timeout(
+            fun() -> mirrored_supervisor:which_children(rabbit_shovel_dyn_worker_sup_sup) end,
+            ?CHILDREN_TIMEOUT_MS
+        )
+    of
+        {ok, Children} when is_list(Children) ->
+            case [Pid || {Id, Pid, _, _} <- Children, is_pid(Pid), child_of(Id, Name)] of
+                [] ->
+                    ok;
+                [_ | _] ->
+                    stop_running_child(Name)
+            end;
+        Failed ->
+            ?LOG_WARNING(
+                "rqm: could not tell whether shovel ~ts, which has no parameter, is running: ~tp",
+                [ShovelName, Failed]
+            ),
+            ok
+    end.
+
+%% A dynamic shovel's child id; 3.13 also uses a temporary form.
+child_of(Name, Name) -> true;
+child_of({_, Name}, Name) -> true;
+child_of(_, _) -> false.
+
+stop_running_child(Name = {_, ShovelName}) ->
+    case in_own_process(fun() -> rabbit_shovel_dyn_worker_sup_sup:stop_child(Name) end) of
+        ok ->
+            ?LOG_WARNING("rqm: stopped shovel ~ts, which had no parameter", [ShovelName]);
+        Other ->
+            ?LOG_WARNING(
+                "rqm: could not stop shovel ~ts, which has no parameter: ~tp",
+                [ShovelName, Other]
+            )
+    end,
+    ok.
+
+%% Run Fun in a process of its own, killed if it takes longer than Timeout.
+with_timeout(Fun, Timeout) ->
+    Caller = self(),
+    Ref = make_ref(),
+    {Pid, MRef} = spawn_monitor(fun() -> Caller ! {Ref, catch Fun()} end),
+    receive
+        {Ref, Result} ->
+            erlang:demonitor(MRef, [flush]),
+            case Result of
+                {'EXIT', _} -> Result;
+                _ -> {ok, Result}
+            end;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            {'EXIT', Reason}
+    after Timeout ->
+        exit(Pid, kill),
+        receive
+            {'DOWN', MRef, process, Pid, _} -> ok
+        end,
+        %% Its result can have arrived just before it was killed.
+        receive
+            {Ref, _} -> ok
+        after 0 -> ok
+        end,
+        timeout
     end.
 
 %% The shovel plugin takes a cluster-wide lock, shared by every dynamic shovel,
