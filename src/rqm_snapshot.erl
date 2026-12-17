@@ -216,8 +216,10 @@ check_no_snapshots_in_progress(none) ->
 check_no_snapshots_in_progress(ebs) ->
     check_ebs_snapshots_in_progress().
 
+%% Finds the volume as the dry run does, so that a refused DescribeVolumes
+%% is not retried on every node; the dry run then refuses the start.
 check_ebs_snapshots_in_progress() ->
-    case discover_data_volume() of
+    case discover_data_volume(fun rqm_ebs:checked_instance_volumes/0) of
         {ok, _InstanceId, Volume} ->
             check_volume_snapshots_in_progress(proplists:get_value(volume_id, Volume));
         {error, {volume_discovery_failed, _}} = Error ->

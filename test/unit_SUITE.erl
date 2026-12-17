@@ -85,6 +85,8 @@
     start_refused_while_migration_runs_test/1,
     start_refused_while_shovel_supervisor_stopped_test/1,
     snapshot_dry_run_is_last_validation_step_test/1,
+    snapshot_in_progress_check_runs_after_cheap_steps_test/1,
+    snapshot_in_progress_checked_on_every_node_test/1,
     node_lost_during_dry_run_refuses_start_test/1,
     start_holds_lock_until_migration_has_it_test/1,
     start_waits_out_a_status_read_test/1,
@@ -265,6 +267,7 @@
     recurring_volume_discovery_failures_fail_dry_run_test/1,
     transient_volume_discovery_failure_passes_dry_run_test/1,
     describe_volumes_refused_fails_dry_run_test/1,
+    describe_volumes_refused_not_retried_by_in_progress_check_test/1,
     describe_volumes_refused_before_credentials_loaded_test/1,
     describe_volumes_after_credentials_loaded_test/1,
     throttled_describe_volumes_is_retried_test/1,
@@ -347,6 +350,7 @@
     relaxed_checks_error_names_setting_test/1,
     memory_error_lists_nodes_test/1,
     snapshot_in_progress_error_names_volume_test/1,
+    snapshot_in_progress_error_names_node_test/1,
     other_errors_keep_fallback_text_test/1,
     migration_queues_excludes_unmigratable_queues_test/1,
     migration_queues_filters_by_queue_names_test/1,
@@ -676,6 +680,7 @@ groups() ->
             recurring_volume_discovery_failures_fail_dry_run_test,
             transient_volume_discovery_failure_passes_dry_run_test,
             describe_volumes_refused_fails_dry_run_test,
+            describe_volumes_refused_not_retried_by_in_progress_check_test,
             describe_volumes_refused_before_credentials_loaded_test,
             describe_volumes_after_credentials_loaded_test,
             throttled_describe_volumes_is_retried_test,
@@ -775,6 +780,7 @@ groups() ->
             relaxed_checks_error_names_setting_test,
             memory_error_lists_nodes_test,
             snapshot_in_progress_error_names_volume_test,
+            snapshot_in_progress_error_names_node_test,
             other_errors_keep_fallback_text_test
         ]},
         {queue_selection, [], [
@@ -801,6 +807,8 @@ groups() ->
             start_refused_while_migration_runs_test,
             start_refused_while_shovel_supervisor_stopped_test,
             snapshot_dry_run_is_last_validation_step_test,
+            snapshot_in_progress_check_runs_after_cheap_steps_test,
+            snapshot_in_progress_checked_on_every_node_test,
             node_lost_during_dry_run_refuses_start_test,
             start_holds_lock_until_migration_has_it_test,
             start_waits_out_a_status_read_test,
@@ -2247,6 +2255,17 @@ describe_volumes_refused_fails_dry_run_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
 
+%% Every node checks for a snapshot in progress, so a refused DescribeVolumes
+%% must not be retried there either: the check passes at once, and the dry run
+%% then refuses the start.
+describe_volumes_refused_not_retried_by_in_progress_check_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    Refused = ec2_error_response("UnauthorizedOperation", "You are not authorized"),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", "/?Action=DescribeVolumes" ++ _) -> Refused end),
+    ?assertEqual(ok, rqm_snapshot:check_no_snapshots_in_progress()),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+
 %% On a node where nothing has loaded credentials yet, get/2 cannot sign the
 %% request. The lookup loads them with api_get_request/2, in this process,
 %% whose retries end in "AWS service is unavailable" for a refusal, then asks
@@ -2446,7 +2465,10 @@ snapshots_in_progress_skipped_without_data_volume_test(_Config) ->
         {error, unexpected}
     ),
     ?assertEqual(ok, rqm_snapshot:check_no_snapshots_in_progress()),
-    ?assertEqual(1, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+    %% The volume is looked up as the dry run looks it up, and no
+    %% DescribeSnapshots is sent.
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
 
 describe_volumes_response(VolumeItems) ->
     rabbitmq_aws_xml:parse(
@@ -4533,6 +4555,24 @@ snapshot_in_progress_error_names_volume_test(_Config) ->
         )
     ).
 
+%% The check on every node names the node with the snapshot (#227).
+snapshot_in_progress_error_names_node_test(_Config) ->
+    ?assertEqual(
+        <<
+            "EBS snapshot snap-1 is in progress for volume vol-1 on node rabbit@b "
+            "(state: pending). Wait for it to complete before starting a migration."
+        >>,
+        rqm_checks:format_validation_error(
+            {error,
+                {snapshot_in_progress, #{
+                    snapshot_id => "snap-1",
+                    volume_id => "vol-1",
+                    state => "pending",
+                    node => 'rabbit@b'
+                }}}
+        )
+    ).
+
 other_errors_keep_fallback_text_test(_Config) ->
     ?assertEqual(
         <<"Migration validation failed: some_future_error">>,
@@ -5934,6 +5974,102 @@ snapshot_dry_run_is_last_validation_step_test(_Config) ->
     ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, ok),
     ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
     ?assertEqual(2, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)).
+
+%% The snapshot-in-progress check also sends EC2 requests, so it runs with the
+%% dry run, after every cheaper step (#235). A snapshot in progress refuses
+%% the start before the dry run.
+snapshot_in_progress_check_runs_after_cheap_steps_test(_Config) ->
+    mock_validation_chain(),
+    NoQueues = {error, {no_eligible_queues, #{total => 0, unsuitable => 0}}},
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
+    ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {error, partitions_detected}),
+    ?assertEqual({error, partitions_detected}, rqm:validate_migration(#{vhost => <<"/">>})),
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), starting}]}},
+    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, NotReady),
+    ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_not_in_progress, 0)),
+    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
+    InProgress = {error, {snapshot_in_progress, #{snapshot_id => "snap-1"}}},
+    ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, InProgress),
+    ?assertEqual(InProgress, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, ok),
+    ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)).
+
+%% A snapshot in progress on another node's data volume refuses the start,
+%% naming that node, and a node that cannot be asked passes (#227). The other
+%% node is a peer with a stand-in rqm_snapshot that reports a snapshot.
+snapshot_in_progress_checked_on_every_node_test(_Config) ->
+    {ok, Peer, Other} = peer:start_link(#{name => peer:random_name(rqm_snapshot_peer)}),
+    try
+        {ok, rqm_snapshot, Bin} = compile:forms(
+            [
+                {attribute, 1, module, rqm_snapshot},
+                {attribute, 1, export, [{check_no_snapshots_in_progress, 0}]},
+                {function, 1, check_no_snapshots_in_progress, 0, [
+                    {clause, 1, [], [], [
+                        erl_parse:abstract(
+                            {error,
+                                {snapshot_in_progress, #{
+                                    volume_id => "vol-2",
+                                    snapshot_id => "snap-2",
+                                    state => "pending"
+                                }}}
+                        )
+                    ]}
+                ]}
+            ],
+            []
+        ),
+        {module, rqm_snapshot} = erpc:call(Other, code, load_binary, [
+            rqm_snapshot, "rqm_snapshot.erl", Bin
+        ]),
+        ok = meck:new(rabbit_nodes, [no_link]),
+        ok = meck:new(rqm_snapshot, [passthrough, no_link]),
+        Self = self(),
+        ok = meck:expect(rqm_snapshot, check_no_snapshots_in_progress, fun() ->
+            Self ! {checked_locally, self()},
+            ok
+        end),
+        [_, Host] = string:split(atom_to_list(node()), "@"),
+        Absent = list_to_atom("rqm-absent@" ++ Host),
+        ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), Absent, Other] end),
+        ?assertEqual(
+            {error,
+                {snapshot_in_progress, #{
+                    volume_id => "vol-2",
+                    snapshot_id => "snap-2",
+                    state => "pending",
+                    node => Other
+                }}},
+            rqm_checks:check_snapshot_not_in_progress()
+        ),
+        %% This node is checked in the calling process, with no deadline.
+        ?assertEqual({checked_locally, Self}, receive_checked_locally()),
+        ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), Absent] end),
+        ?assertEqual(ok, rqm_checks:check_snapshot_not_in_progress()),
+        ?assertEqual({checked_locally, Self}, receive_checked_locally()),
+        %% A snapshot in progress on this node's own volume refuses the start.
+        ok = meck:expect(rqm_snapshot, check_no_snapshots_in_progress, 0, {
+            error, {snapshot_in_progress, #{volume_id => "vol-1"}}
+        }),
+        ?assertEqual(
+            {error, {snapshot_in_progress, #{volume_id => "vol-1", node => node()}}},
+            rqm_checks:check_snapshot_not_in_progress()
+        )
+    after
+        catch peer:stop(Peer)
+    end.
+
+receive_checked_locally() ->
+    receive
+        {checked_locally, Pid} -> {checked_locally, Pid}
+    after 1000 -> not_checked_locally
+    end.
 
 %% The dry run can take up to 30 seconds and passes a node it cannot reach,
 %% so the cluster is checked again after it: a node lost meanwhile refuses the

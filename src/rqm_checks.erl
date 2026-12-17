@@ -815,11 +815,43 @@ check_disk_space_sufficiency(
             {error, {insufficient_disk_space, Details#{reason => Reason}}}
     end.
 
-%% @doc Check if there are any in-progress EBS snapshots for RabbitMQ volumes
-%% Returns ok if no snapshots in progress, {error, snapshot_in_progress} otherwise
--spec check_snapshot_not_in_progress() -> ok | {error, {snapshot_in_progress, term()}}.
+%% @doc Check, on every running node, that no EBS snapshot of the node's data
+%% volume is in progress, since preparation snapshots every node's volume
+%% (#227). Reports the first node found with one, adding `node' to its
+%% details. A remote node that cannot be checked within 30 seconds is logged
+%% and passes, as a node passes when EC2 does not answer it. This node is
+%% checked in the calling process with no deadline, as before, so a slow
+%% answer for its own volume is still waited for.
+-spec check_snapshot_not_in_progress() -> ok | {error, {snapshot_in_progress, map()}}.
 check_snapshot_not_in_progress() ->
-    rqm_snapshot:check_no_snapshots_in_progress().
+    Deadline = erlang:monotonic_time(millisecond) + ?THIRTY_SECONDS_MS,
+    Remote = rabbit_nodes:list_running() -- [node()],
+    Requests = [
+        {Node, erpc:send_request(Node, rqm_snapshot, check_no_snapshots_in_progress, [])}
+     || Node <- Remote
+    ],
+    Local = rqm_snapshot:check_no_snapshots_in_progress(),
+    first_snapshot_in_progress([
+        {node(), {ok, Local}}
+        | [{Node, remote_result(Request, Deadline)} || {Node, Request} <- Requests]
+    ]).
+
+remote_result(Request, Deadline) ->
+    try
+        {ok, erpc:receive_response(Request, {abs, Deadline})}
+    catch
+        Class:Reason -> {Class, Reason}
+    end.
+
+first_snapshot_in_progress([]) ->
+    ok;
+first_snapshot_in_progress([{_Node, {ok, ok}} | Rest]) ->
+    first_snapshot_in_progress(Rest);
+first_snapshot_in_progress([{Node, {ok, {error, {snapshot_in_progress, Details}}}} | _]) ->
+    {error, {snapshot_in_progress, Details#{node => Node}}};
+first_snapshot_in_progress([{Node, Result} | Rest]) ->
+    ?LOG_WARNING("rqm: snapshots in progress not checked on node ~tp: ~tp", [Node, Result]),
+    first_snapshot_in_progress(Rest).
 
 %% @doc Check if cluster has any partitions and all nodes are up.
 %% Returns ok if no partitions detected, {error, nodes_down| or {error, partitions_detected} otherwise
@@ -1105,7 +1137,7 @@ check_eligible_queue_count(
                     %% queue set, so a specified name that matches nothing here
                     %% is not found anywhere in the cluster and is worth a single
                     %% warning. Warn only for a start that passed every check
-                    %% before the snapshot dry run, not for /check or a start
+                    %% before the EBS snapshot checks, not for /check or a start
                     %% refused earlier.
                     warn_unmatched_queue_names(Mode, FilteredQueues, QueueNames),
                     {ok, Opts};
@@ -1445,10 +1477,10 @@ check_system_migration_readiness(
         check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues),
         ActiveAlarms,
         MemoryUsage,
-        SnapshotNotInProgress,
         PluginReady,
         ClusterPartitions,
         check_queue_count_result(VHost, Opts, Skipped, VHostQueues),
+        SnapshotNotInProgress,
         SnapshotPermitted
     ].
 
@@ -1564,11 +1596,15 @@ format_validation_error({error, {memory_usage_too_high, Details}}) ->
     );
 format_validation_error({error, {snapshot_in_progress, Details}}) ->
     rqm_util:unicode_format(
-        "EBS snapshot ~ts is in progress for volume ~ts (state: ~ts). "
+        "EBS snapshot ~ts is in progress for volume ~ts~ts (state: ~ts). "
         "Wait for it to complete before starting a migration.",
         [
             maps:get(snapshot_id, Details, "unknown"),
             maps:get(volume_id, Details, "unknown"),
+            case Details of
+                #{node := Node} -> [" on node ", atom_to_list(Node)];
+                #{} -> ""
+            end,
             maps:get(state, Details, "unknown")
         ]
     );
@@ -1717,8 +1753,8 @@ check_queue_suitability_result(Suitability) ->
     validation_result(queue_suitability, Suitability, <<"All queues are suitable for migration">>).
 
 %% The outcome of check_eligible_queue_count/2 over VHostQueues; a start runs
-%% this check, through check_eligible_queue_count/1, last before the snapshot
-%% dry run: at least one queue to migrate, and no more than
+%% this check, through check_eligible_queue_count/1, last before the EBS
+%% snapshot checks: at least one queue to migrate, and no more than
 %% max_queues_for_migration.
 check_queue_count_result(VHost, Opts, Skipped, VHostQueues) ->
     MigrationOpts = #migration_opts{

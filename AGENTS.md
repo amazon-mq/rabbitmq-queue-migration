@@ -320,7 +320,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
 - `check_active_alarms/0` - Check for memory/disk alarms
 - `check_memory_usage/0` - Verify memory usage acceptable
-- `check_snapshot_not_in_progress/0` - Verify no concurrent snapshots
+- `check_snapshot_not_in_progress/0` - Verify no snapshot of any running node's data volume is in progress
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
 - `check_cluster_partitions/0` - Verify no network partitions
 - `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a running node's `DescribeVolumes`, or a `CreateSnapshot` DryRun of its tagged snapshot request, with `UnauthorizedOperation`, if a node has no AWS credentials (`no_aws_credentials_on_nodes`), or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); reported in that order, the others logged
@@ -441,7 +441,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
 - `check_memory_usage/0` - Validate memory usage is within limits
-- `check_snapshot_not_in_progress/0` - Verify no concurrent EBS snapshots (delegates to `rqm_snapshot`)
+- `check_snapshot_not_in_progress/0` - Run `rqm_snapshot:check_no_snapshots_in_progress/0` on every running node; the first node with a snapshot in progress is reported, with `node` added to its details
 - `check_snapshot_permitted_on_all_nodes/0` - Run `rqm_snapshot:check_snapshot_permitted/0` on every running node
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_cluster_partitions/0` - Verify no cluster partitions and all nodes up
