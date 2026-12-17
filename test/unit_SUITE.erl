@@ -46,6 +46,7 @@
     migration_with_taken_id_refused_test/1,
     overlapping_status_reads_test/1,
     start_from_shell_waits_out_a_status_read_test/1,
+    start_from_shell_holds_lock_through_checks_test/1,
     unanswered_queue_info_times_out_test/1,
     unanswered_queue_fails_disk_check_test/1,
     migration_waits_out_a_status_read_test/1,
@@ -544,6 +545,7 @@ groups() ->
             migration_with_taken_id_refused_test,
             overlapping_status_reads_test,
             start_from_shell_waits_out_a_status_read_test,
+            start_from_shell_holds_lock_through_checks_test,
             unanswered_queue_info_times_out_test,
             unanswered_queue_fails_disk_check_test,
             migration_waits_out_a_status_read_test,
@@ -4130,6 +4132,40 @@ start_from_shell_waits_out_a_status_read_test(_Config) ->
             rqm:start(#{vhost => <<"/">>})
         ),
         ?assertEqual(1, meck:num_calls(rqm_db, create_migration, 6))
+    after
+        exit(Holder, kill)
+    end.
+
+%% rqm:start/1 takes the migration lock before its checks, as a validated
+%% start does, so no other migration can run while it is checked and make
+%% its checks stale. While a migration holds the lock, it is refused without
+%% being checked (#245).
+start_from_shell_holds_lock_through_checks_test(_Config) ->
+    mock_validation_chain(),
+    Self = self(),
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
+        Self !
+            {during_checks, from_other_process(fun rqm:status/0),
+                from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
+        {ok, Opts}
+    end),
+    ok = mock_created_migration(),
+    ok = mock_stopped_preparation(),
+    ?assertMatch(
+        {error, {migration_failed, {error, stop_test_migration}}},
+        rqm:start(#{vhost => <<"/">>})
+    ),
+    receive
+        {during_checks, Status, Start} ->
+            ?assertEqual({ok, in_progress}, Status),
+            ?assertEqual({error, in_progress}, Start)
+    after 0 -> ct:fail(checks_not_run)
+    end,
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+    Holder = hold_migration_lock(),
+    try
+        ?assertEqual({error, in_progress}, rqm:start(#{vhost => <<"/">>})),
+        ?assertEqual(1, meck:num_calls(rqm_checks, check_shovel_plugin, 0))
     after
         exit(Holder, kill)
     end.
