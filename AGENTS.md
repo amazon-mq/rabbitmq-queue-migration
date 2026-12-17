@@ -349,7 +349,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 **Key Functions:**
 - `suspend/1` - Suspend non-HTTP listeners for `{Coordinator, MigrationId}`; refuses an older migration than one already seen, or an ended coordinator
 - `release/1`, `release_coordinator/1` - Stop watching once the migration restored the listeners itself
-- `work_queued/0`, `work_begin/1`, `work_done/0` - Count this node's migration work; the resume waits for zero, and `work_begin/1` refuses a dispatch from a lost coordinator
+- `submit/2` - Hand a preparation or per-queue task to the worker pool, counted as this node's migration work until it ends, its process exits, or the pool exits before running it
+- `work_begin/1`, `work_done/1` - Count a dispatch; `work_begin/1` refuses a dispatch from a lost coordinator. The resume waits until no work is counted
 
 **Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.
 
