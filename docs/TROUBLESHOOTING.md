@@ -332,7 +332,7 @@ The first line is also logged for handled queue failures; the reason after it id
 
 **Symptom:** Shovels created but no message transfer
 
-**Solution:** Check network connectivity between the cluster nodes, including the inter-node (distribution) ports, and review firewall rules. Migration shovels use direct connections inside the broker (`amqp:///<vhost>`), not the AMQP port, and the plugin suspends every non-HTTP listener for the whole migration, so a closed AMQP port 5672 is expected while a migration runs.
+**Solution:** Check network connectivity between the cluster nodes, including the inter-node (distribution) ports, and review firewall rules. Migration shovels use direct connections inside the broker (`amqp:///<URL-encoded vhost>`, for example `amqp:///%2F`), not the AMQP port. The plugin suspends every listener except the HTTP(S) and clustering listeners for the whole migration, so a closed AMQP port 5672 is expected while a migration runs.
 
 ---
 
@@ -390,14 +390,14 @@ curl -u guest:guest \
 
 **Recovery:**
 ```bash
-# Wait until the overall status reports "not_running". An interrupted
+# Repeat until the overall status reports "not_running". An interrupted
 # migration holds the migration lock until it has fully finished, and a start
 # before then is refused with 400.
 curl -u guest:guest \
   http://localhost:15672/api/queue-migration/status
 
-# Continue only if the migration ended "interrupted": a queue that was in
-# flight can still fail, which leaves the migration "rollback_pending".
+# Do not continue if the migration ended "rollback_pending": a queue that was
+# in flight can still fail after an interrupt. See Rollback and Recovery below.
 curl -u guest:guest \
   http://localhost:15672/api/queue-migration/status/<migration_id>
 

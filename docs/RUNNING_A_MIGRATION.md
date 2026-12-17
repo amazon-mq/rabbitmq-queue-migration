@@ -152,7 +152,7 @@ curl -u guest:guest -X POST \
 
 Queues actively migrating finish; queues not yet started are marked `skipped` with reason `interrupted`, and the migration ends with status `interrupted`.
 
-Before starting another migration, wait for `GET /api/queue-migration/status` to report `not_running`: an interrupted migration holds the migration lock until it has fully finished, and a start before then is refused with `400`. Then check that the migration ended `interrupted`: a queue that was in flight can still fail, which leaves the migration `rollback_pending` (see [Rollback and Recovery](TROUBLESHOOTING.md#rollback-and-recovery)).
+Before starting another migration, wait for `GET /api/queue-migration/status` to report `not_running`: an interrupted migration holds the migration lock until it has fully finished, and a start before then is refused with `400`. Then check how the migration ended. It is usually `interrupted`, but a queue that was in flight can still fail, which leaves the migration `rollback_pending` (see [Rollback and Recovery](TROUBLESHOOTING.md#rollback-and-recovery)), and if every remaining queue was already in flight the migration can end `completed`.
 
 ---
 
