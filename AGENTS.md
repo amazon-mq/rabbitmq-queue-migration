@@ -349,7 +349,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 **Key Functions:**
 - `suspend/1` - Suspend non-HTTP listeners for `{Coordinator, MigrationId}`; refuses an older migration than one already seen, or an ended coordinator
 - `release/1`, `release_coordinator/1` - Stop watching once the migration restored the listeners itself
-- `submit/2` - Hand a preparation or per-queue task to the worker pool, counted as this node's migration work until it ends, its process exits, or the pool exits before running it
+- `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches, counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget (the pool's workers outlive it and may still run it), unless it starts
 - `work_begin/1`, `work_done/1` - Count a dispatch; `work_begin/1` refuses a dispatch from a lost coordinator. The resume waits until no work is counted
 
 **Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.
@@ -404,6 +404,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `to_unicode/1` - Convert string to Unicode binary
 - `unicode_format/2` - Format string using io_lib:format and convert to Unicode binary
 - `suspend_non_http_listeners/0` - Suspend AMQP listeners for snapshot preparation
+- `suspend_each_non_http_listener/0` - The same, but a failure also returns the listeners it suspended, so the listener guard can resume just those
 - `resume_non_http_listeners/1` - Resume previously suspended listeners
 - `close_all_client_connections/0` - Close all client connections
 - `resume_all_non_http_listeners/0` - Resume all non-HTTP listeners on current node

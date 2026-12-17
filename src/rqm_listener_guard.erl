@@ -50,6 +50,7 @@
 -behaviour(gen_server).
 
 -include_lib("kernel/include/logger.hrl").
+-include("rqm.hrl").
 
 -export([
     start_link/0,
@@ -75,7 +76,14 @@
 -ifdef(TEST).
 -define(RECHECK_INTERVAL_MS, 100).
 -define(UNREACHABLE_LIMIT_MS, 1000).
+-define(POOL_EXIT_GRACE_MS, 500).
 -else.
+%% How long a task stays counted after its pool exits without it starting.
+%% The pool's workers outlive it, so a task it already handed to one can
+%% still run: allow for a queue's full time budget ahead of it.
+-define(POOL_EXIT_GRACE_MS,
+    (?QUEUE_MIGRATION_TIMEOUT_MS * ?QUEUE_MIGRATION_TIMEOUT_RETRIES + 600000)
+).
 -define(RECHECK_INTERVAL_MS, 5000).
 %% A coordinator whose node stays out of reach this long is taken as lost.
 -define(UNREACHABLE_LIMIT_MS, 300000).
@@ -98,7 +106,10 @@
 
 %% A task submitted to a pool and not started yet is watched through the
 %% pool's monitor; a running task through a monitor on its process.
--type work() :: {queued, PoolMonitor :: reference()} | {running, reference()}.
+-type work() ::
+    {queued, PoolMonitor :: reference()}
+    | {stranded, Until :: integer()}
+    | {running, reference()}.
 
 -record(state, {
     suspension :: #suspension{} | undefined,
@@ -146,8 +157,16 @@ release_coordinator(Coordinator) when is_pid(Coordinator) ->
 %% from now until it ends.
 -spec submit(atom(), fun(() -> term())) -> ok.
 submit(Pool, Fun) when is_function(Fun, 0) ->
-    Queued = call({work_queued, Pool}, undefined),
-    worker_pool:submit_async(Pool, fun() ->
+    %% Handed to the pool process that the count watches, not to whichever
+    %% process has its name by the time the task gets there.
+    {Queued, Target} =
+        case call({work_queued, Pool}, undefined) of
+            {Ticket0, PoolPid} -> {Ticket0, PoolPid};
+            undefined -> {undefined, Pool}
+        end,
+    worker_pool:submit_async(Target, fun() ->
+        %% The task runs whatever the guard does: a task that does not run
+        %% never reports, and its migration would wait for it.
         Ticket = call({work_started, Queued}, undefined),
         try
             Fun()
@@ -174,11 +193,17 @@ work_count() ->
     map_size((sys:get_state(?MODULE))#state.work).
 -endif.
 
+%% Migration work goes on without the guard if it is not running, or exits
+%% during the call; only the resume it would do is lost.
 call(Request, Default) ->
     try
         gen_server:call(?MODULE, Request, infinity)
     catch
-        exit:{noproc, _} -> Default
+        exit:{noproc, _} ->
+            Default;
+        exit:Reason ->
+            ?LOG_WARNING("rqm: listener guard call ~tp failed: ~tp", [Request, Reason]),
+            Default
     end.
 
 init([]) ->
@@ -215,9 +240,9 @@ handle_call({suspend, {Coordinator, MigrationId}}, _From, #state{suspension = Ol
                     },
                     State = State0#state{suspension = Suspension, newest = MigrationId},
                     {reply, {ok, Listeners, Token}, State};
-                {error, _} = Error ->
-                    ok = undo_partial_suspend(Old),
-                    {reply, Error, State0}
+                {error, Error, Suspended} ->
+                    ok = undo_partial_suspend(Old, Suspended),
+                    {reply, {error, Error}, State0}
             end
     end;
 handle_call({release, Token}, _From, #state{suspension = #suspension{token = Token} = S} = State) ->
@@ -246,7 +271,7 @@ handle_call({work_queued, Pool}, _From, #state{work = Work, pools = Pools} = Sta
                     #{} -> erlang:monitor(process, PoolPid)
                 end,
             Ticket = make_ref(),
-            {reply, Ticket, State#state{
+            {reply, {Ticket, PoolPid}, State#state{
                 work = Work#{Ticket => {queued, PoolMRef}},
                 pools = Pools#{PoolPid => PoolMRef}
             }}
@@ -306,6 +331,8 @@ handle_info({'DOWN', MRef, process, Pid, Reason}, #state{work = Work, pools = Po
     is_map_key(MRef, Work) orelse is_map_key(Pid, Pools)
 ->
     {noreply, maybe_resume(work_ended(MRef, Pid, Reason, State))};
+handle_info(drop_stranded, State) ->
+    {noreply, maybe_resume(drop_stranded(State))};
 handle_info({recheck, MRef}, #state{suspension = #suspension{monitor = MRef} = S} = State) ->
     Self = self(),
     Coordinator = S#suspension.coordinator,
@@ -345,12 +372,18 @@ handle_info(_Info, State) ->
 work_ended(MRef, Pid, Reason, #state{work = Work, pools = Pools} = State) ->
     case Pools of
         #{Pid := MRef} ->
-            Dropped = maps:filter(fun(_, W) -> W =:= {queued, MRef} end, Work),
-            ok = log_dropped(map_size(Dropped), Pid, Reason),
-            State#state{
-                work = maps:without(maps:keys(Dropped), Work),
-                pools = maps:remove(Pid, Pools)
-            };
+            Until = erlang:monotonic_time(millisecond) + ?POOL_EXIT_GRACE_MS,
+            Stranded = maps:map(
+                fun
+                    (_, {queued, M}) when M =:= MRef -> {stranded, Until};
+                    (_, W) -> W
+                end,
+                Work
+            ),
+            N = map_size(maps:filter(fun(_, W) -> W =:= {stranded, Until} end, Stranded)),
+            ok = log_stranded(N, Pid, Reason),
+            _ = N > 0 andalso erlang:send_after(?POOL_EXIT_GRACE_MS, self(), drop_stranded),
+            State#state{work = Stranded, pools = maps:remove(Pid, Pools)};
         #{} ->
             ?LOG_WARNING(
                 "rqm: a migration task on this node exited before reporting its end: ~tp",
@@ -359,14 +392,35 @@ work_ended(MRef, Pid, Reason, #state{work = Work, pools = Pools} = State) ->
             State#state{work = maps:remove(MRef, Work)}
     end.
 
-log_dropped(0, _Pid, _Reason) ->
+log_stranded(0, _Pid, _Reason) ->
     ok;
-log_dropped(N, Pid, Reason) ->
+log_stranded(N, Pid, Reason) ->
     ?LOG_WARNING(
         "rqm: the worker pool ~tp exited (~tp) with ~b migration task(s) not started; "
-        "they no longer hold this node's listeners suspended",
-        [Pid, Reason, N]
+        "they hold this node's listeners suspended for ~b ms more unless they start",
+        [Pid, Reason, N, ?POOL_EXIT_GRACE_MS]
     ).
+
+%% Stops counting the tasks of an exited pool that have not started within
+%% the grace period.
+drop_stranded(#state{work = Work} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Expired = maps:keys(
+        maps:filter(
+            fun
+                (_, {stranded, Until}) -> Until =< Now;
+                (_, _) -> false
+            end,
+            Work
+        )
+    ),
+    Expired =/= [] andalso
+        ?LOG_WARNING(
+            "rqm: ~b migration task(s) of an exited worker pool never started; "
+            "they no longer hold this node's listeners suspended",
+            [length(Expired)]
+        ),
+    State#state{work = maps:without(Expired, Work)}.
 
 lose(#state{suspension = S, work = Work} = State0, Coordinator, Reason) ->
     ?LOG_WARNING(
@@ -405,12 +459,12 @@ resume_listener(Listener) ->
         {ok, _} ->
             ok;
         Error ->
-            ?LOG_ERROR("rqm: could not resume listener ~tp for a lost migration: ~tp", [
+            ?LOG_ERROR("rqm: could not resume listener ~tp: ~tp", [
                 Listener, Error
             ])
     catch
         Class:Reason ->
-            ?LOG_ERROR("rqm: could not resume listener ~tp for a lost migration: ~tp:~tp", [
+            ?LOG_ERROR("rqm: could not resume listener ~tp: ~tp:~tp", [
                 Listener, Class, Reason
             ])
     end.
@@ -454,29 +508,35 @@ schedule_recheck(MRef) ->
 
 suspend_listeners() ->
     try
-        rqm_util:suspend_non_http_listeners()
+        rqm_util:suspend_each_non_http_listener()
     catch
         Class:Reason:Stack ->
+            %% Which listeners it suspended before the raise is not known.
             ?LOG_ERROR("rqm: could not suspend listeners: ~tp:~tp~n~tp", [Class, Reason, Stack]),
-            {error, {Class, Reason}}
+            {error, {Class, Reason}, []}
     end.
 
-%% suspend_non_http_listeners/0 can fail after suspending some listeners.
-%% With no earlier suspension watched, nothing would resume those, so they are
-%% resumed now. An earlier suspension still watched covers them.
-undo_partial_suspend(undefined) ->
-    try rqm_util:resume_all_non_http_listeners() of
-        {ok, _} ->
-            ok;
-        Error ->
-            ?LOG_ERROR("rqm: could not resume listeners after a failed suspension: ~tp", [Error])
-    catch
-        Class:Reason ->
-            ?LOG_ERROR("rqm: could not resume listeners after a failed suspension: ~tp:~tp", [
-                Class, Reason
-            ])
+%% A suspension can fail after suspending some listeners. With no earlier
+%% suspension watched, nothing would resume those, so they are resumed now,
+%% unless this node is being drained. An earlier suspension still watched
+%% covers them.
+undo_partial_suspend(undefined, []) ->
+    ok;
+undo_partial_suspend(undefined, Suspended) ->
+    case is_being_drained() of
+        true ->
+            ?LOG_WARNING(
+                "rqm: not resuming ~b listener(s) after a failed suspension: "
+                "this node is being drained",
+                [length(Suspended)]
+            );
+        false ->
+            ?LOG_WARNING("rqm: resuming ~b listener(s) after a failed suspension", [
+                length(Suspended)
+            ]),
+            lists:foreach(fun resume_listener/1, Suspended)
     end;
-undo_partial_suspend(#suspension{}) ->
+undo_partial_suspend(#suspension{}, _Suspended) ->
     ok.
 
 forget(undefined) ->
