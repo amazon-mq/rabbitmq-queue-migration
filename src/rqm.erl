@@ -58,7 +58,10 @@
     stop_child/3,
     run_validated_migration/4,
     wait_for_shovel_completion/7,
-    maybe_set_default_queue_type/3
+    maybe_set_default_queue_type/3,
+    start_node_watch/2,
+    stop_node_watch/1,
+    collect_remaining_preparation/5
 ]).
 -endif.
 
@@ -814,10 +817,15 @@ pre_migration_preparation(Nodes, VHost) ->
     {ok, PrepGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG("rqm: dispatching work to ~w nodes for migration preparation", [length(Nodes)]),
-    ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
-    ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
-
-    {ok, PreparationState} = collect_preparation_results(PrepGatherer, length(Nodes)),
+    Watch = start_node_watch(PrepGatherer, Nodes),
+    {ok, PreparationState} =
+        try
+            ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
+            ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
+            collect_preparation_results(PrepGatherer, length(Nodes))
+        after
+            stop_node_watch(Watch)
+        end,
     ?LOG_DEBUG("rqm: PreparationState ~tp", [PreparationState]),
 
     PrepEnd = erlang:system_time(second),
@@ -842,35 +850,84 @@ collect_preparation_results(Gatherer, 0, Acc) ->
 collect_preparation_results(Gatherer, Count, Acc) ->
     case rqm_gatherer:out(Gatherer) of
         empty ->
-            ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [migration_preparation]),
-            {ok, Acc};
+            %% Every node's task ended, but not every node sent a result, so
+            %% a node did not prepare (#234).
+            ?LOG_ERROR("rqm: ~b node(s) ended migration preparation without a result", [Count]),
+            true = unlink(Gatherer),
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, 0, Acc, []) end),
+            throw({error, {migration_preparation, {missing_results, Count}}});
         {value, {ok, Result}} when is_map(Result) ->
             collect_preparation_results(Gatherer, Count - 1, maps:merge(Acc, Result));
         {value, {error, Error}} ->
             %% The gatherer is linked to this process, which may not exit normally.
             true = unlink(Gatherer),
-            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Count - 1, Acc) end),
+            %% A node that went down after it reported still fails the
+            %% migration, but the cleanup must go on waiting for every node
+            %% that has not reported yet.
+            {Remaining, Down} =
+                case Error of
+                    {node_down, Node} when is_map_key(Node, Acc) -> {Count, []};
+                    {node_down, Node} -> {Count - 1, [Node]};
+                    _ -> {Count - 1, []}
+                end,
+            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Remaining, Acc, Down) end),
             throw({error, {migration_preparation, Error}})
     end.
 
-clean_up_failed_preparation(Gatherer, Count, Prepared) ->
+%% Down lists the nodes counted as finished because they went down. One of
+%% them may only have been disconnected, and may still prepare; its snapshot is
+%% cleaned up if its result arrives while the cleanup still waits.
+clean_up_failed_preparation(Gatherer, Count, Prepared, Down) ->
     Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
     ok = clean_up_preparation_snapshots(Prepared),
-    PreparedLater = collect_remaining_preparation(Gatherer, Count, #{}, Deadline),
+    PreparedLater = collect_remaining_preparation(
+        Gatherer, Count, {Prepared, Down}, #{}, Deadline
+    ),
     _ = catch rqm_gatherer:stop(Gatherer),
     clean_up_preparation_snapshots(PreparedLater).
 
-collect_remaining_preparation(_Gatherer, 0, Acc, _Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
     Acc;
-collect_remaining_preparation(Gatherer, Count, Acc, Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) ->
+    case [N || N <- Down, not is_map_key(N, Acc)] of
+        [] ->
+            ok;
+        Lost ->
+            ?LOG_WARNING(
+                "rqm: node(s) ~tp went down during migration preparation, any snapshot "
+                "they take is not cleaned up",
+                [Lost]
+            )
+    end,
+    Acc;
+collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline) ->
     Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     try rqm_gatherer:out(Gatherer, Timeout) of
         empty ->
             Acc;
         {value, {ok, Result}} when is_map(Result) ->
-            collect_remaining_preparation(Gatherer, Count - 1, maps:merge(Acc, Result), Deadline);
+            %% A node already counted as down takes no further slot.
+            Late = [N || N <- maps:keys(Result), lists:member(N, Down)],
+            Next = Count - 1 + length(Late),
+            collect_remaining_preparation(
+                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline
+            );
+        {value, {error, {node_down, Node}}} ->
+            %% A node that already reported, or was already counted as down,
+            %% is not another node's result.
+            case
+                is_map_key(Node, Prepared) orelse is_map_key(Node, Acc) orelse
+                    lists:member(Node, Down)
+            of
+                true ->
+                    collect_remaining_preparation(Gatherer, Count, Seen, Acc, Deadline);
+                false ->
+                    collect_remaining_preparation(
+                        Gatherer, Count - 1, {Prepared, [Node | Down]}, Acc, Deadline
+                    )
+            end;
         {value, _Failed} ->
-            collect_remaining_preparation(Gatherer, Count - 1, Acc, Deadline)
+            collect_remaining_preparation(Gatherer, Count - 1, Seen, Acc, Deadline)
     catch
         exit:Reason ->
             ?LOG_WARNING(
@@ -1194,6 +1251,31 @@ wait_for_total_queue_count(Gatherer, NodeCount, Acc0) ->
         Unexpected ->
             error({unexpected_value, Unexpected})
     end.
+
+%% Until stopped, puts an error in Gatherer for the first of Nodes to go
+%% down, so that a wait for a result that node can no longer send ends, and
+%% fails the migration through its usual path, rather than waiting forever
+%% (#234). A node that is already down is reported at once.
+start_node_watch(Gatherer, Nodes) ->
+    Self = self(),
+    Ref = make_ref(),
+    Watch = spawn_link(fun() ->
+        _ = [erlang:monitor_node(N, true) || N <- Nodes, N =/= node()],
+        Self ! {Ref, watching},
+        receive
+            {nodedown, Node} ->
+                ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
+                ok = rqm_gatherer:in(Gatherer, {error, {node_down, Node}})
+        end
+    end),
+    receive
+        {Ref, watching} -> Watch
+    end.
+
+stop_node_watch(Watch) ->
+    true = unlink(Watch),
+    true = exit(Watch, kill),
+    ok.
 
 wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) ->
     wait_for_per_queue_migration_results(Gatherer, TotalQueueCount, false, false, []).
