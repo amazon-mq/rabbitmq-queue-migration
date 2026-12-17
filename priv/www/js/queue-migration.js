@@ -147,7 +147,7 @@ $(document).ready(function() {
         if ($('#migration-vhost').length > 0) {
             var savedMode = localStorage.getItem('rqm_batch_mode') || 'limited';
             var savedSize = localStorage.getItem('rqm_batch_size') || '10';
-            var savedVhost = localStorage.getItem('rqm_vhost') || '/';
+            var savedVhost = localStorage.getItem('rqm_vhost');
             var savedSkip = localStorage.getItem('rqm_skip_unsuitable') === 'true';
             var savedOrder = localStorage.getItem('rqm_batch_order') || 'smallest_first';
             var savedTolerance = localStorage.getItem('rqm_tolerance') || '';
@@ -160,13 +160,19 @@ $(document).ready(function() {
                 $('#batch_limited').prop('checked', true);
             }
             $('#batch_size').val(savedSize);
-            // A saved vhost may have been deleted since. Selecting it would
-            // leave no vhost selected, so keep the default selection instead.
+            // With no saved vhost, select / if it is listed. A saved vhost may
+            // have been deleted since: select no vhost then, so that checking
+            // or starting asks the user to pick one rather than using a vhost
+            // they did not choose.
+            var wantedVhost = savedVhost === null ? '/' : savedVhost;
             var vhostOption = $('#migration-vhost').find('option').filter(function() {
-                return this.value === savedVhost;
+                return this.value === wantedVhost;
             });
             if (vhostOption.length > 0) {
-                $('#migration-vhost').val(savedVhost);
+                $('#migration-vhost').val(wantedVhost).removeData('rqm-missing-vhost');
+            } else if (savedVhost !== null) {
+                $('#migration-vhost').prop('selectedIndex', -1)
+                    .data('rqm-missing-vhost', savedVhost);
             }
             $('#skip_unsuitable_queues').prop('checked', savedSkip);
             $('#batch_order').val(savedOrder);
@@ -201,9 +207,18 @@ $(document).on('change', '#allow_message_ttl', function() {
 // to select one. Checking or starting must never fall back to a vhost the user
 // did not choose.
 function rqm_selected_vhost() {
-    var vhost = $('#migration-vhost').val();
+    var select = $('#migration-vhost');
+    var vhost = select.val();
     if (!vhost) {
-        show_popup('warn', 'Select a virtual host.');
+        var missing = select.data('rqm-missing-vhost');
+        if (select.find('option').length === 0) {
+            show_popup('warn', 'No virtual host is available to check or migrate.');
+        } else if (typeof missing === 'string') {
+            show_popup('warn', 'The virtual host ' + fmt_escape_html(missing) +
+                       ' selected earlier no longer exists. Select a virtual host.');
+        } else {
+            show_popup('warn', 'Select a virtual host.');
+        }
         return null;
     }
     return vhost;
