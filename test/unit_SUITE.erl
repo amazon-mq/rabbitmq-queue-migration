@@ -40,6 +40,7 @@
     start_refused_while_migration_runs_test/1,
     start_holds_lock_until_migration_has_it_test/1,
     start_waits_out_a_status_read_test/1,
+    start_refused_when_migration_fails_before_record_test/1,
     migration_without_lock_recorded_not_started_test/1,
     migration_lets_start_go_holding_lock_test/1,
     migration_with_taken_id_refused_test/1,
@@ -537,6 +538,7 @@ groups() ->
             start_refused_while_migration_runs_test,
             start_holds_lock_until_migration_has_it_test,
             start_waits_out_a_status_read_test,
+            start_refused_when_migration_fails_before_record_test,
             migration_without_lock_recorded_not_started_test,
             migration_lets_start_go_holding_lock_test,
             migration_with_taken_id_refused_test,
@@ -3959,6 +3961,25 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
     ?assertEqual(1, meck:num_calls(rqm_checks, check_shovel_plugin, 0)),
     ?assertEqual(1, meck:num_calls(rqm_checks, check_eligible_queue_count, 1)),
     ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_')).
+
+%% A migration that fails before it has a record never lets its start go.
+%% The start is refused, rather than answered with an id that never gets a
+%% status (#242).
+start_refused_when_migration_fails_before_record_test(_Config) ->
+    mock_validation_chain(),
+    ok = mock_created_migration(),
+    ok = meck:expect(rqm_db, create_migration, 6, meck:raise(exit, {aborted, test})),
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    Result = rqm:validate_and_start(#{vhost => <<"/">>}),
+    ?assertMatch({error, {not_started, _}}, Result),
+    ?assertEqual(1, meck:num_calls(rqm_db, create_migration, '_')),
+    ?assertEqual(0, meck:num_calls(rqm_gatherer, start_link, 0)),
+    ?assertEqual(
+        <<"The migration failed before it started. See the broker logs, then start the migration again.">>,
+        rqm_checks:format_validation_error(Result)
+    ),
+    %% The lock was released.
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)).
 
 %% A status read holds the migration lock for a moment. A start whose first
 %% attempt meets one still starts, rather than being refused.

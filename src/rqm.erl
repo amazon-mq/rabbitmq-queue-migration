@@ -124,12 +124,20 @@ validate_and_hand_off(LockId, OptsMap) ->
                 end)
             end),
             %% Keep this start's hold on the lock until the migration has its
-            %% own, so that the lock is never free in between.
+            %% own, so that the lock is never free in between. A migration
+            %% that ends without letting the start go failed before it had a
+            %% record, so its id would never have a status (#242).
             Result =
                 receive
-                    {Ref, ok} -> {ok, MigrationId};
-                    {Ref, {error, _} = Error} -> Error;
-                    {'DOWN', MRef, process, Pid, _} -> {ok, MigrationId}
+                    {Ref, ok} ->
+                        {ok, MigrationId};
+                    {Ref, {error, _} = Error} ->
+                        Error;
+                    {'DOWN', MRef, process, Pid, _} ->
+                        ?LOG_ERROR("rqm: migration ~s did not start", [
+                            format_migration_id(MigrationId)
+                        ]),
+                        {error, {not_started, MigrationId}}
                 end,
             erlang:demonitor(MRef, [flush]),
             Result;
