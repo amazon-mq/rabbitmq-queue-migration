@@ -159,7 +159,8 @@ public class AuthorizationTest {
       expectAllowed(adminUser, "GET", defaultStartPath, null, 405);
       expectAllowed(MONITORING_USER, "HEAD", checkPath, null, 405);
 
-      logger.info("=== Phase 5: Status updates accept only rollback_completed or rollback_skipped ===");
+      logger.info(
+          "=== Phase 5: Status updates accept only rollback_completed or rollback_skipped ===");
       expectAllowed(adminUser, "POST", statusPath, badStatus, 400);
       expectAllowed(
           adminUser,
