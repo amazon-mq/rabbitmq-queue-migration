@@ -49,7 +49,9 @@ Snapshots are stored in:
 
 Controlled by `cleanup_snapshots_on_success` setting (default: `true`).
 
-When enabled, tar archives are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: the archives of the nodes that have already prepared are deleted at once, and those of the nodes still preparing once they have all finished, or after 10 minutes. An archive from a node that finishes later than that is kept, and a warning is logged. A partial archive left by a failed `tar` command is deleted. When disabled, archives remain for manual cleanup or audit purposes.
+When enabled, tar archives are automatically deleted after successful migration. They are also deleted when a node reports that its migration preparation failed, since the migration never starts: the archives of the nodes that have already prepared are deleted at once, and those of the nodes still preparing once they have all finished, or after 10 minutes. An archive from a node that finishes later than that is kept, and a warning is logged. When disabled, archives remain for manual cleanup or audit purposes.
+
+Whatever this setting says, a partial archive left by a failed `tar` command is deleted, since it is no usable snapshot.
 
 ---
 

@@ -1573,14 +1573,9 @@ clear_migration_shovel(Resource, Phase) ->
 clear_migration_shovel_now(#resource{virtual_host = VHost} = Resource, Phase) ->
     ShovelName = create_migration_shovel_name(Resource, Phase),
     try
-        %% A shovel can run on after its parameter is gone (#214).
-        case
-            {
-                rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName),
-                rabbit_shovel_status:lookup({VHost, ShovelName})
-            }
-        of
-            {not_found, not_found} -> ok;
+        case rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+            %% A shovel can run on after its parameter is gone (#214).
+            not_found -> rqm_shovel:stop_if_running(VHost, ShovelName);
             _ -> rqm_shovel:cleanup(ShovelName, VHost)
         end
     catch
