@@ -306,6 +306,7 @@
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
     check_reports_migration_in_progress_test/1,
+    check_and_status_read_overlap_test/1,
     unmatched_queue_names_counts_each_name_once_test/1,
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
@@ -695,6 +696,7 @@ groups() ->
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
             check_reports_migration_in_progress_test,
+            check_and_status_read_overlap_test,
             unmatched_queue_names_counts_each_name_once_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
@@ -3351,6 +3353,44 @@ check_reports_migration_in_progress_test(_Config) ->
         #{check_type := migration_not_running, status := passed},
         rqm_checks:check_migration_not_running_result()
     ).
+
+%% A status read and /check's lock probe that overlap see no migration in
+%% each other, so neither a check hides the UI's start controls nor a status
+%% poll fails a check. A start's hold still counts for both.
+check_and_status_read_overlap_test(_Config) ->
+    Self = self(),
+    %% Holds the lock as either probe does, mid-probe.
+    Probe = spawn(fun() ->
+        true = global:set_lock({rqm, status}, [node()], 0),
+        Self ! locked,
+        timer:sleep(infinity)
+    end),
+    receive
+        locked -> ok
+    after 5000 -> ct:fail(lock_not_taken)
+    end,
+    try
+        ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+        ?assertEqual(false, from_other_process(fun rqm:migration_running/0))
+    after
+        exit(Probe, kill)
+    end,
+    %% As a running migration holds it; retried while the probe's hold goes.
+    Start = spawn(fun() ->
+        true = global:set_lock({rqm, self()}, [node()], 10),
+        Self ! locked,
+        timer:sleep(infinity)
+    end),
+    receive
+        locked -> ok
+    after 5000 -> ct:fail(lock_not_taken)
+    end,
+    try
+        ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+        ?assertEqual(true, from_other_process(fun rqm:migration_running/0))
+    after
+        exit(Start, kill)
+    end.
 
 %% A name listed twice is reported once if no queue matches it, and not at
 %% all if one does (#216).

@@ -1082,7 +1082,7 @@ warn_unmatched_queue_names(migration, FilteredQueues, QueueNames) ->
 %% Each name in QueueNames that is not in FoundNames, once, however often it
 %% is listed.
 unmatched_queue_names(FoundNames, QueueNames) ->
-    [QName || QName <- lists:usort(QueueNames), not lists:member(QName, FoundNames)].
+    lists:usort(QueueNames) -- FoundNames.
 
 -spec check_queue_suitability(rabbit_types:vhost(), map()) ->
     ok | {error, {unsuitable_queues, map()}}.

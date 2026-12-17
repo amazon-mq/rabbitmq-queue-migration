@@ -368,9 +368,11 @@ public class QueueMigrationClient {
           // for a moment or, after an interrupt or a failure, until its
           // other queues finish, and /check and a start see it as in
           // progress until it lets go.
-          waitForNotRunning(
-              migrationId, details.getStatus(), System.nanoTime() + timeout.toNanos());
-          return details;
+          waitForNotRunning(migrationId, details.getStatus(), deadline);
+          // Queues still running after an interrupt or a failure can finish
+          // while the lock is held, so report the details as they end.
+          MigrationDetailResponse finalDetails = getMigrationDetails(migrationId);
+          return finalDetails != null ? finalDetails : details;
         }
       }
       Thread.sleep(2000);

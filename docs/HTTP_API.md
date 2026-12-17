@@ -586,7 +586,7 @@ POST /api/queue-migration/check-all-vhosts
 To check every vhost, use `POST /api/queue-migration/check-all-vhosts`, a separate route with no `:vhost`.
 
 > [!IMPORTANT]
-> Unlike the start endpoint, there is no default vhost for the check endpoint. You must always specify the vhost in the URL path.
+> Unlike the start endpoint, `/check/:vhost` has no default vhost. Name the vhost in the URL path, or use `/check-all-vhosts`.
 
 **Request Body (optional):**
 ```json
