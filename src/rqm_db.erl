@@ -19,6 +19,7 @@
     create_migration/6,
     create_not_started_migration/5,
     update_migration_status/2,
+    transition_migration_status/3,
     update_migration_failed/2,
     update_migration_error/2,
     update_migration_rollback_pending/2,
@@ -171,16 +172,49 @@ create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
 %% @doc Update migration status
 -spec update_migration_status(term(), migration_status()) ->
     {ok, #queue_migration{}} | {error, not_found}.
-update_migration_status(MigrationId, rollback_completed) ->
-    F = fun(M) ->
-        M#queue_migration{status = rollback_completed, rollback_completed_at = os:timestamp()}
-    end,
-    update_migration(MigrationId, F);
 update_migration_status(MigrationId, Status) ->
-    F = fun(M) ->
-        M#queue_migration{status = Status}
+    update_migration(MigrationId, fun(M) -> set_status(M, Status) end).
+
+%% @doc Move a migration to status To, but only from one of the statuses in
+%% From. Returns `{ok, unchanged, Migration}' when the migration is already in
+%% status To, so a repeated request does not fail, and
+%% `{error, {conflict, Status}}' when its current status is neither To nor in
+%% From. The check and the write happen in one transaction, so a migration
+%% that finishes in between cannot be overwritten. This does not go through
+%% update_migration/2, so keep_rollback_pending/2 does not apply: From may
+%% include rollback_pending only when To ends the rollback.
+-spec transition_migration_status(term(), [migration_status()], migration_status()) ->
+    {ok, changed | unchanged, #queue_migration{}}
+    | {error, not_found}
+    | {error, {conflict, migration_status()}}.
+transition_migration_status(MigrationId, From, To) ->
+    true = To =:= rollback_completed orelse not lists:member(rollback_pending, From),
+    F = fun() ->
+        case mnesia:read(queue_migration, MigrationId, write) of
+            [] ->
+                {error, not_found};
+            [#queue_migration{status = To} = Migration] ->
+                {ok, unchanged, Migration};
+            [#queue_migration{status = Status} = Migration0] ->
+                case lists:member(Status, From) of
+                    true ->
+                        Migration1 = set_status(Migration0, To),
+                        ok = mnesia:write(Migration1),
+                        {ok, changed, Migration1};
+                    false ->
+                        {error, {conflict, Status}}
+                end
+        end
     end,
-    update_migration(MigrationId, F).
+    case mnesia:transaction(F) of
+        {atomic, Result} -> Result;
+        {aborted, Reason} -> error({migration_update_aborted, MigrationId, Reason})
+    end.
+
+set_status(M, rollback_completed) ->
+    M#queue_migration{status = rollback_completed, rollback_completed_at = os:timestamp()};
+set_status(M, Status) ->
+    M#queue_migration{status = Status}.
 
 %% @doc Update migration as failed with error reason
 -spec update_migration_failed(term(), term()) -> {ok, #queue_migration{}} | {error, not_found}.

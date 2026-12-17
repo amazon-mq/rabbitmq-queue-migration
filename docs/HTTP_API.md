@@ -28,7 +28,21 @@ Reading migration state and running the compatibility check need a user with the
 | `/api/queue-migration/interrupt/:migration_id` | POST | `administrator` |
 | `/api/queue-migration/status/:migration_id` | POST | `administrator` |
 
-`POST /api/queue-migration/status/:migration_id` with the body `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots. `rollback_completed` is the only status it accepts; any other value gets `400`.
+`POST /api/queue-migration/status/:migration_id` with the body `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots. `rollback_completed` is the only status it accepts; any other value gets `400`. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`:
+
+- A migration that is `rollback_pending` becomes `rollback_completed`, and the response is `200` with `"updated": true`. So does one that is `in_progress` or `interrupted`: the snapshots are taken after the migration's record is written, so a cluster restored from them has that record as it was then, usually `in_progress`.
+- A migration that is already `rollback_completed` is left unchanged, and the response is `200` with `"updated": false`, so automation can safely repeat the request.
+- A migration that is `completed` or `failed` is left unchanged, and the response is `409 Conflict`.
+- While a migration is running, the migration is left unchanged and the response is `409 Conflict`. A failed migration shows `rollback_pending` before it has finished, and it would overwrite the mark when it does, so wait for `not_running` and repeat the request.
+
+```json
+{
+  "error": "conflict",
+  "reason": "The migration is completed. Only a migration that is rollback_pending, or one left in_progress or interrupted by a snapshot restore, can be marked rollback_completed.",
+  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "status": "completed"
+}
+```
 
 **Example:**
 ```bash
@@ -509,7 +523,7 @@ curl -u guest:guest -X POST \
 ```
 
 **Behavior:**
-- Sets migration status to `interrupted`
+- Sets migration status to `interrupted`. Only an `in_progress` migration can be interrupted; interrupting one that is already `interrupted` changes nothing and returns `200`
 - Workers check status before processing each queue
 - Queues already being migrated complete normally
 - Remaining queues are skipped and marked with status `skipped`
@@ -523,6 +537,19 @@ Returned when the migration ID is invalid or the migration does not exist.
 ```json
 {
   "error": "Migration not found"
+}
+```
+
+**Error Response (409 Conflict):**
+
+Returned when the migration is neither `in_progress` nor `interrupted`, for example because it completed or became `rollback_pending` before the request arrived. The migration is left unchanged.
+
+```json
+{
+  "error": "conflict",
+  "reason": "The migration is completed. Only a migration that is in_progress can be interrupted.",
+  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "status": "completed"
 }
 ```
 
@@ -816,6 +843,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 | 401 | Unauthorized | Authentication failed, or the user lacks the tag the endpoint needs (see [Authentication](#authentication)) |
 | 404 | Not Found | Resource not found (migration ID or vhost) |
 | 405 | Method Not Allowed | The endpoint does not accept that method, for example `GET` on a `start` endpoint |
+| 409 | Conflict | The migration's current status does not allow the requested change (an interrupt, or marking it `rollback_completed`), or a migration is running |
 | 500 | Internal Server Error | Server error during processing |
 | 503 | Service Unavailable | Plugin is still initialising or in `failed` state. See [Plugin Initialization States](#plugin-initialization-states). |
 

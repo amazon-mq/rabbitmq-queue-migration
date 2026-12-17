@@ -80,11 +80,36 @@ function rqm_with_req(method, path, body, ok_fun) {
         if (req.status === 503 && rqm_render_init_status_if_applicable(req)) {
             return;
         }
+        if (req.status === 409 && rqm_show_conflict(req)) {
+            return;
+        }
         if (check_bad_response(req, true)) {
             ok_fun(req);
         }
     };
     req.send(body);
+}
+
+// A 409 means the migration's status changed before the request reached the
+// server, for example an interrupt sent just after the migration finished.
+// The management plugin's check_bad_response does not handle 409 and would
+// stop the page's refresh timer, so show the reason and refresh instead.
+// Returns false if the body is not the plugin's conflict JSON.
+function rqm_show_conflict(req) {
+    try {
+        var data = JSON.parse(req.responseText);
+        if (data && data.error === 'conflict' && typeof data.reason === 'string') {
+            show_popup('warn', fmt_escape_html(data.reason));
+            update();
+            // update() stops the refresh timer and skips the refresh while
+            // another request is in flight, so restart the timer here.
+            reset_timer();
+            return true;
+        }
+    } catch (e) {
+        // Not the plugin's conflict JSON; fall through to check_bad_response.
+    }
+    return false;
 }
 
 // Returns true if the response was a 503 from the queue migration plugin's

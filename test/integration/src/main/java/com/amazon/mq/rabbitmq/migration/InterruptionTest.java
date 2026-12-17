@@ -2,7 +2,9 @@ package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -17,6 +19,7 @@ import org.slf4j.LoggerFactory;
 public class InterruptionTest {
 
   private static final Logger logger = LoggerFactory.getLogger(InterruptionTest.class);
+  private static final ObjectMapper MAPPER = new ObjectMapper();
 
   private static final int QUEUE_COUNT = 50;
   private static final int TOTAL_MESSAGES = 10000;
@@ -82,6 +85,10 @@ public class InterruptionTest {
       logger.info("=== Phase 5: Validate interruption results ===");
       boolean valid = validateInterruption(client, config, migrationId, preMigrationCounts);
 
+      // Phase 6: Status changes allowed only from the expected state
+      logger.info("=== Phase 6: Repeat interrupt, then mark the migration rolled back ===");
+      valid &= checkStatusTransitions(client, migrationId);
+
       if (valid) {
         logger.info("✅ Interruption test passed!");
       } else {
@@ -93,6 +100,67 @@ public class InterruptionTest {
       logger.error("Interruption test failed with exception", e);
       System.exit(1);
     }
+  }
+
+  /**
+   * An interrupt of an interrupted migration changes nothing and succeeds. Once no migration is
+   * running, the interrupted migration can be marked rollback_completed, as after a restore from its
+   * snapshots; a repeat reports nothing updated, and it can no longer be interrupted.
+   */
+  private static boolean checkStatusTransitions(QueueMigrationClient client, String migrationId)
+      throws Exception {
+    boolean valid = true;
+    String markRolledBack = "{\"status\":\"rollback_completed\"}";
+
+    HttpResponse<String> repeat = client.postMigrationRaw("interrupt", migrationId, null);
+    valid &= expect(repeat, 200, "repeated interrupt");
+
+    long deadline = System.currentTimeMillis() + 120_000;
+    while (!"not_running".equals(client.getMigrationStatus().getOverallStatus())) {
+      if (System.currentTimeMillis() > deadline) {
+        logger.error("❌ Migration lock still held two minutes after the migration finished");
+        return false;
+      }
+      Thread.sleep(1000);
+    }
+
+    HttpResponse<String> marked = client.postMigrationRaw("status", migrationId, markRolledBack);
+    valid &= expect(marked, 200, "rollback_completed for an interrupted migration");
+    valid &= expectField(marked, "updated", "true");
+    HttpResponse<String> markedAgain =
+        client.postMigrationRaw("status", migrationId, markRolledBack);
+    valid &= expect(markedAgain, 200, "repeated rollback_completed");
+    valid &= expectField(markedAgain, "updated", "false");
+    String stored = client.getMigrationDetails(migrationId).getStatus();
+    if (!"rollback_completed".equals(stored)) {
+      logger.error("❌ Expected stored status rollback_completed, got {}", stored);
+      valid = false;
+    }
+
+    HttpResponse<String> refused = client.postMigrationRaw("interrupt", migrationId, null);
+    valid &= expect(refused, 409, "interrupt of a rolled-back migration");
+    valid &= expectField(refused, "status", "rollback_completed");
+    return valid;
+  }
+
+  private static boolean expect(HttpResponse<String> response, int status, String what) {
+    if (response.statusCode() != status) {
+      logger.error(
+          "❌ {}: expected {}, got {} {}", what, status, response.statusCode(), response.body());
+      return false;
+    }
+    logger.info("✅ {}: {}", what, status);
+    return true;
+  }
+
+  private static boolean expectField(HttpResponse<String> response, String field, String value)
+      throws Exception {
+    String actual = MAPPER.readTree(response.body()).path(field).asText();
+    if (!value.equals(actual)) {
+      logger.error("❌ Expected {} = {} in {}", field, value, response.body());
+      return false;
+    }
+    return true;
   }
 
   private static Map<String, Long> collectMessageCounts(TestConfiguration config) throws Exception {

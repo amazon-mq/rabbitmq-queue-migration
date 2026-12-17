@@ -328,17 +328,31 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
             {ok, Body, ReqData2} = cowboy_req:read_body(ReqData),
             case rabbit_json:try_decode(Body) of
                 {ok, #{<<"status">> := <<"rollback_completed">> = StatusBin}} ->
-                    case rqm_db:update_migration_status(MigrationId, rollback_completed) of
-                        {ok, _Migration} ->
+                    Running = migration_running(),
+                    case
+                        rqm_db:transition_migration_status(
+                            MigrationId, rollback_completed_from(Running), rollback_completed
+                        )
+                    of
+                        {ok, Change, _Migration} ->
                             Json = rabbit_json:encode(#{
-                                updated => true,
+                                updated => Change =:= changed,
                                 migration_id => MigrationIdUrlEncoded,
                                 status => StatusBin
                             }),
                             ReqData3 = cowboy_req:set_resp_body(Json, ReqData2),
                             {true, ReqData3, {EndpointType, Context}};
                         {error, not_found} ->
-                            not_found_reply(ReqData2, {EndpointType, Context})
+                            not_found_reply(ReqData2, {EndpointType, Context});
+                        {error, {conflict, Status}} ->
+                            Reason = rollback_completed_conflict_reason(Running, Status),
+                            conflict_reply(
+                                Reason,
+                                MigrationIdUrlEncoded,
+                                Status,
+                                ReqData2,
+                                {EndpointType, Context}
+                            )
                     end;
                 {error, _} ->
                     ErrorJson = rabbit_json:encode(#{error => <<"Invalid JSON">>}),
@@ -359,8 +373,8 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
 accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
-            case rqm_db:update_migration_status(MigrationId, interrupted) of
-                {ok, _Migration} ->
+            case rqm_db:transition_migration_status(MigrationId, [in_progress], interrupted) of
+                {ok, _Change, _Migration} ->
                     Json = rabbit_json:encode(#{
                         interrupted => true,
                         migration_id => MigrationIdUrlEncoded
@@ -368,7 +382,12 @@ accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
                     {true, ReqData2, {EndpointType, Context}};
                 {error, not_found} ->
-                    not_found_reply(ReqData, {EndpointType, Context})
+                    not_found_reply(ReqData, {EndpointType, Context});
+                {error, {conflict, Status}} ->
+                    Reason = conflict_reason(Status, in_progress, "interrupted"),
+                    conflict_reply(
+                        Reason, MigrationIdUrlEncoded, Status, ReqData, {EndpointType, Context}
+                    )
             end;
         error ->
             not_found_reply(ReqData, {EndpointType, Context})
@@ -702,6 +721,54 @@ parse_set_default_queue_type(Json, Opts) ->
 
 invalid_option(Option, Detail) ->
     {error, <<"Invalid value for option '", Option/binary, "': ", Detail/binary>>}.
+
+%% A migration is marked rollback_completed only while no migration is
+%% running. While one runs, a rollback_pending migration's coordinator is still
+%% finishing and would overwrite the mark. With none running, a migration that
+%% is rollback_pending can be marked, and so can one left in_progress or
+%% interrupted: a cluster restored from a migration's snapshots has that
+%% migration's record as it was when the snapshot was taken.
+rollback_completed_from(true) ->
+    [];
+rollback_completed_from(false) ->
+    [rollback_pending, in_progress, interrupted].
+
+rollback_completed_conflict_reason(true, _Status) ->
+    <<
+        "A migration is running. A migration can be marked rollback_completed "
+        "only when no migration is running."
+    >>;
+rollback_completed_conflict_reason(false, Status) ->
+    rabbit_data_coercion:to_binary(
+        io_lib:format(
+            "The migration is ~ts. Only a migration that is rollback_pending, or one "
+            "left in_progress or interrupted by a snapshot restore, can be marked "
+            "rollback_completed.",
+            [Status]
+        )
+    ).
+
+migration_running() ->
+    rqm:status() =:= {ok, in_progress}.
+
+conflict_reason(Status, Required, Action) ->
+    rabbit_data_coercion:to_binary(
+        io_lib:format(
+            "The migration is ~ts. Only a migration that is ~ts can be ~ts.",
+            [Status, Required, Action]
+        )
+    ).
+
+conflict_reply(Reason, MigrationIdUrlEncoded, Status, ReqData, State) ->
+    ErrorJson = rabbit_json:encode(#{
+        error => conflict,
+        reason => Reason,
+        migration_id => MigrationIdUrlEncoded,
+        status => Status
+    }),
+    ReqData2 = cowboy_req:set_resp_body(ErrorJson, ReqData),
+    ReqData3 = cowboy_req:reply(409, #{<<"content-type">> => <<"application/json">>}, ReqData2),
+    {stop, ReqData3, State}.
 
 not_found_reply(ReqData, State) ->
     ErrorJson = rabbit_json:encode(#{error => <<"Migration not found">>}),
