@@ -2605,8 +2605,11 @@ ensure_no_local_connections() ->
     end.
 
 %% @doc Get rollback pending migration as JSON string for HOTW workflow
-%% Returns {ok, JsonBinary} if rollback_pending migration exists, {error, not_found} otherwise
--spec get_rollback_pending_migration_json() -> {ok, binary()} | {error, not_found}.
+%% Returns the most recent rollback_pending migration, which may still be
+%% running, as the JSON binary itself, not wrapped in {ok, _}, and
+%% {error, not_found} if there is none. External callers depend on the bare
+%% binary (#251).
+-spec get_rollback_pending_migration_json() -> binary() | {error, not_found}.
 get_rollback_pending_migration_json() ->
     case rqm_db:get_rollback_pending_migration() of
         {ok, Migration} ->
