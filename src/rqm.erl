@@ -2162,7 +2162,7 @@ wait_for_shovel_completion_stable(
                         dest_count => DestCount,
                         total_count => SrcCount + DestCount
                     },
-                    error({shovel_timeout, unknown, CurrentCounts});
+                    error({shovel_timeout, ExpectedTotal, CurrentCounts});
                 false ->
                     SrcQueueName = amqqueue:get_name(SrcQueue),
                     DestQueueName = amqqueue:get_name(DestQueue),
