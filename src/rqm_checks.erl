@@ -1205,6 +1205,8 @@ format_validation_error(
     );
 format_validation_error({error, {migration_exists, _}}) ->
     <<"Another migration already has this start's migration ID. Start the migration again.">>;
+format_validation_error({error, {not_started, _}}) ->
+    <<"The migration failed before it started. See the broker logs, then start the migration again.">>;
 format_validation_error({error, Other}) ->
     rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
 
