@@ -22,7 +22,7 @@ Two things bite operators most often. Read these before your first run:
 
 ## Step 1: Check readiness
 
-The compatibility check runs the pre-migration validations without changing anything, and reports which queues are eligible and which are unsuitable. In `ebs` snapshot mode this includes the EBS snapshot dry run, so each check sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node, besides the serving node's snapshot-in-progress check:
+The compatibility check runs the pre-migration validations without changing anything, and reports how many queues are eligible and lists the unsuitable ones with their reasons. In `ebs` snapshot mode this includes the EBS snapshot dry run, so each check sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node, besides the serving node's snapshot-in-progress check:
 
 ```bash
 curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/check/%2F
@@ -40,7 +40,7 @@ curl -u guest:guest -X POST \
 Resolve any system-level blockers (disk space, alarms, partitions, unbalanced leaders, plugin not `ready` on all nodes) before starting; these always block and cannot be skipped. See [TROUBLESHOOTING](TROUBLESHOOTING.md#pre-migration-issues).
 
 > [!WARNING]
-> If the check reports a queue as unsuitable with the `message_ttl` reason, **do not simply delete the TTL policy and re-run the check.** A queue-level TTL stamps an absolute expiry onto each message when it is enqueued, and that stamp survives removal of the policy. The re-run check will pass because the queue-level TTL is gone, but the already-stamped messages still expire mid-migration and the queue fails with `message_count_mismatch` and rolls back. Instead, migrate with `allow_message_ttl` (see the option in [Step 2](#step-2-start-the-migration)), set a `tolerance` sized to the expected loss, or drain the queue (or let its backlog expire) before migrating. See [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
+> If the check reports a queue as unsuitable with the `message_ttl` reason, **do not simply delete the TTL policy and re-run the check.** A queue-level TTL stamps an absolute expiry onto each message when it is enqueued, and that stamp survives removal of the policy. The re-run check will pass because the queue-level TTL is gone, but the already-stamped messages still expire mid-migration and the queue fails with `message_count_mismatch`. The plugin does not roll back: the migration ends `rollback_pending` and needs manual recovery (see [Rollback and Recovery](TROUBLESHOOTING.md#rollback-and-recovery)). Instead, migrate with `allow_message_ttl` (see the option in [Step 2](#step-2-start-the-migration)), set a `tolerance` sized to the expected loss, or drain the queue (or let its backlog expire) before migrating. See [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
 
 ---
 
@@ -151,6 +151,8 @@ curl -u guest:guest -X POST \
 ```
 
 Queues actively migrating finish; queues not yet started are marked `skipped` with reason `interrupted`, and the migration ends with status `interrupted`.
+
+Before starting another migration, wait for `GET /api/queue-migration/status` to report `not_running`: an interrupted migration holds the migration lock until it has fully finished, and a start before then is refused with `400`. Then check that the migration ended `interrupted`: a queue that was in flight can still fail, which leaves the migration `rollback_pending` (see [Rollback and Recovery](TROUBLESHOOTING.md#rollback-and-recovery)).
 
 ---
 

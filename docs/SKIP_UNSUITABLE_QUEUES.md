@@ -181,6 +181,18 @@ curl -u guest:guest -X POST \
 
 **Resolution:**
 ```bash
+# Wait until the overall status reports "not_running". An interrupted
+# migration holds the migration lock until it has fully finished, and a start
+# before then is refused with 400.
+curl -u guest:guest \
+  http://localhost:15672/api/queue-migration/status
+
+# Continue only if the migration ended "interrupted": a queue that was in
+# flight can still fail, which leaves the migration "rollback_pending" (see
+# TROUBLESHOOTING.md, Rollback and Recovery).
+curl -u guest:guest \
+  http://localhost:15672/api/queue-migration/status/<migration_id>
+
 # Start new migration
 # Already-completed queues will be skipped automatically
 curl -u guest:guest -X POST \
