@@ -25,6 +25,9 @@ dispatcher_add(function(sammy) {
             return false;
         }
         var requestBody = rqm_migration_options();
+        if (requestBody === null) {
+            return false;
+        }
 
         rqm_with_req('POST', '/queue-migration/check/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
             var data = JSON.parse(resp.responseText);
@@ -232,7 +235,9 @@ function rqm_selected_vhost() {
 }
 
 // The options a migration start sends. The compatibility check sends the
-// same ones, so it passes or fails as the start would.
+// same ones, so it passes or fails as the start would. Returns null after
+// telling the user when a limited batch has no valid size: sending no
+// batch_size would migrate every queue.
 function rqm_migration_options() {
     var requestBody = {};
     if ($('#skip_unsuitable_queues').is(':checked')) {
@@ -242,10 +247,13 @@ function rqm_migration_options() {
         requestBody.allow_message_ttl = true;
     }
     if ($('#batch_limited').is(':checked')) {
-        var batchSize = parseInt($('#batch_size').val(), 10);
-        if (!isNaN(batchSize) && batchSize > 0) {
-            requestBody.batch_size = batchSize;
+        var batchSizeText = String($('#batch_size').val() || '').trim();
+        var batchSize = parseInt(batchSizeText, 10);
+        if (!/^[0-9]+$/.test(batchSizeText) || batchSize < 1) {
+            show_popup('warn', 'Enter a batch size of at least 1, or select All.');
+            return null;
         }
+        requestBody.batch_size = batchSize;
     }
     var batchOrder = $('#batch_order').val();
     if (batchOrder) {
@@ -268,6 +276,9 @@ $(document).on('click', '#start-migration-btn', function() {
         return;
     }
     var requestBody = rqm_migration_options();
+    if (requestBody === null) {
+        return;
+    }
 
     rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
         if (resp && resp.migration_id) {
