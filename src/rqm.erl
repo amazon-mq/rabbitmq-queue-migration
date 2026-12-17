@@ -1508,8 +1508,11 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             ?LOG_DEBUG("rqm: migrated queue ~tp", [QueueName]);
         {error, QueueResource, timeout} ->
             ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), timeout]),
-            % The child never reported, so it has not marked the queue failed.
-            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []);
+            % The child never reported, so it has not marked the queue failed,
+            % and, killed, it did not clear the shovel it may have been running
+            % (#214). Marked first: clearing can take minutes.
+            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []),
+            ok = clear_migration_shovels(Resource);
         {error, QueueResource, ErrorDetails} ->
             ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]);
         {aborted, QueueResource, Reason} ->
@@ -1531,14 +1534,15 @@ worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
 %% The child ended without reporting, killed by an exit signal: it has not
 %% marked the queue failed, and it did not clear the shovel it may have been
 %% running, which would otherwise go on moving messages once listeners are
-%% resumed.
+%% resumed. The queue is marked failed first, because clearing a shovel can
+%% take minutes on a contended lock (#214).
 child_exited(Resource, MigrationId, Status, Reason) ->
     ?LOG_ERROR(
         "rqm: worker for ~ts (migration ~s) exited without reporting: ~tp",
         [rabbit_misc:rs(Resource), format_migration_id(MigrationId), Reason]
     ),
-    ok = clear_migration_shovels(Resource),
     ok = fail_queue(Resource, MigrationId, Status, exit, Reason, []),
+    ok = clear_migration_shovels(Resource),
     {error, Resource, {exit, Reason, []}}.
 
 %% Never raises: the caller must still report to the gatherer. Each shovel is
@@ -1569,8 +1573,14 @@ clear_migration_shovel(Resource, Phase) ->
 clear_migration_shovel_now(#resource{virtual_host = VHost} = Resource, Phase) ->
     ShovelName = create_migration_shovel_name(Resource, Phase),
     try
-        case rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
-            not_found -> ok;
+        %% A shovel can run on after its parameter is gone (#214).
+        case
+            {
+                rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName),
+                rabbit_shovel_status:lookup({VHost, ShovelName})
+            }
+        of
+            {not_found, not_found} -> ok;
             _ -> rqm_shovel:cleanup(ShovelName, VHost)
         end
     catch

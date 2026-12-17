@@ -18,7 +18,7 @@
 ]).
 
 -ifdef(TEST).
--export([snapshot_tags/1]).
+-export([snapshot_tags/1, create_snapshot/2]).
 -endif.
 
 -define(PURPOSE_TAG_KEY, "rabbitmq-queue-migration:purpose").
@@ -76,6 +76,10 @@ create_snapshot(tar, VHost) ->
             end;
         ErrorOutput ->
             ?LOG_ERROR("rqm: tar command failed: ~s", [ErrorOutput]),
+            %% Nothing records a failed snapshot, so remove what tar left
+            %% behind (#214).
+            _ = file:delete(ArchiveFile),
+            _ = file:del_dir(SnapshotDir),
             {error, {tar_command_failed, ErrorOutput}}
     end;
 %% @doc Create a real EBS snapshot

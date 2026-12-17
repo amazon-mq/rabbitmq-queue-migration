@@ -191,7 +191,7 @@ cleanup(ShovelName, VHost) ->
                 "rqm: shovel ~ts not found during cleanup - this indicates a problem",
                 [ShovelName]
             ),
-            ok;
+            stop_shovel_without_parameter(VHost, ShovelName);
         _Value ->
             case
                 in_own_process(fun() ->
@@ -217,6 +217,28 @@ cleanup(ShovelName, VHost) ->
                     ]),
                     ok
             end
+    end.
+
+%% A shovel whose parameter was deleted first can still be running, and
+%% clearing a missing parameter stops nothing (#214). Stop the shovel's
+%% process instead. Only a shovel running on this node is seen, which is where
+%% a migration starts its shovels.
+stop_shovel_without_parameter(VHost, ShovelName) ->
+    Name = {VHost, ShovelName},
+    case rabbit_shovel_status:lookup(Name) of
+        not_found ->
+            ok;
+        _ ->
+            case in_own_process(fun() -> rabbit_shovel_dyn_worker_sup_sup:stop_child(Name) end) of
+                ok ->
+                    ?LOG_WARNING("rqm: stopped shovel ~ts, which had no parameter", [ShovelName]);
+                Other ->
+                    ?LOG_WARNING(
+                        "rqm: could not stop shovel ~ts, which has no parameter: ~tp",
+                        [ShovelName, Other]
+                    )
+            end,
+            ok
     end.
 
 %% The shovel plugin takes a cluster-wide lock, shared by every dynamic shovel,

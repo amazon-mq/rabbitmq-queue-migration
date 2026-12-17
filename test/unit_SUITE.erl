@@ -245,6 +245,11 @@
     wait_for_migration_timeout_names_queue_test/1,
     crashed_worker_reports_once_test/1,
     timed_out_worker_reports_once_test/1,
+    timed_out_child_shovels_cleared_after_failing_queue_test/1,
+    killed_child_queue_failed_before_shovels_cleared_test/1,
+    shovel_without_parameter_cleared_test/1,
+    stopped_shovel_without_parameter_test/1,
+    failed_tar_removes_partial_archive_test/1,
     crashed_child_reports_once_test/1,
     late_child_result_is_kept_test/1,
     other_messages_do_not_extend_wait_test/1,
@@ -537,6 +542,11 @@ groups() ->
             wait_for_migration_timeout_names_queue_test,
             crashed_worker_reports_once_test,
             timed_out_worker_reports_once_test,
+            timed_out_child_shovels_cleared_after_failing_queue_test,
+            killed_child_queue_failed_before_shovels_cleared_test,
+            shovel_without_parameter_cleared_test,
+            stopped_shovel_without_parameter_test,
+            failed_tar_removes_partial_archive_test,
             crashed_child_reports_once_test,
             late_child_result_is_kept_test,
             other_messages_do_not_extend_wait_test,
@@ -3184,6 +3194,135 @@ timed_out_worker_reports_once_test(_Config) ->
     ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
 
+%% A child killed at the timeout did not clear the shovel it may have been
+%% running; the worker clears it, after marking the queue failed (#214).
+timed_out_child_shovels_cleared_after_failing_queue_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([true, meck:exec(fun(_, _) -> timer:sleep(infinity) end)])
+    ),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    ok = mock_one_running_shovel(),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p1">>, <<"/">>]}, {failed_before, 1}}],
+        meck:history(rqm_shovel)
+    ).
+
+%% A killed child's queue is marked failed before its shovels are cleared,
+%% which can take minutes (#214).
+killed_child_queue_failed_before_shovels_cleared_test(_Config) ->
+    mock_worker_db(),
+    Killer = spawn(fun() ->
+        receive
+            {child, CPid} -> exit(CPid, killed_by_test)
+        after 5000 -> ok
+        end
+    end),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Killer ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = mock_one_running_shovel(),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, {exit, killed_by_test, []}}], run_worker(Resource)),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p1">>, <<"/">>]}, {failed_before, 1}}],
+        meck:history(rqm_shovel)
+    ).
+
+%% The worker clears a shovel that runs on after its parameter is gone (#214).
+shovel_without_parameter_cleared_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([true, meck:exec(fun(_, _) -> timer:sleep(infinity) end)])
+    ),
+    ok = meck:new(rqm_config, [passthrough, no_link]),
+    ok = meck:expect(rqm_config, queue_migration_timeout_ms, fun() -> 100 end),
+    ok = meck:expect(rqm_config, queue_migration_timeout_retries, fun() -> 1 end),
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, not_found),
+    ok = meck:expect(rabbit_shovel_status, lookup, fun
+        ({<<"/">>, <<"migration_q_p2">>}) -> [{info, {running, []}}];
+        (_) -> not_found
+    end),
+    ok = meck:new(rqm_shovel, [no_link]),
+    ok = meck:expect(rqm_shovel, cleanup, 2, ok),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, timeout}], run_worker(Resource)),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p2">>, <<"/">>]}, ok}],
+        meck:history(rqm_shovel)
+    ).
+
+%% Cleaning up a shovel whose parameter is gone stops its process, in a
+%% process of its own as other shovel stops are (#214).
+stopped_shovel_without_parameter_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, not_found),
+    ok = meck:new(rabbit_shovel_status, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_status, lookup, fun
+        ({<<"/">>, <<"running">>}) -> [{info, {running, []}}];
+        (_) -> not_found
+    end),
+    ok = meck:new(rabbit_shovel_dyn_worker_sup_sup, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, fun(Name) ->
+        Self ! {stopped, Name, self()},
+        ok
+    end),
+    ?assertEqual(ok, rqm_shovel:cleanup(<<"gone">>, <<"/">>)),
+    ?assertEqual(ok, rqm_shovel:cleanup(<<"running">>, <<"/">>)),
+    receive
+        {stopped, Name, Pid} ->
+            ?assertEqual({<<"/">>, <<"running">>}, Name),
+            ?assertNotEqual(self(), Pid)
+    after 0 -> ct:fail(shovel_not_stopped)
+    end,
+    ?assertEqual(1, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1)).
+
+%% A failed tar command leaves nothing behind, since nothing records a failed
+%% snapshot (#214).
+failed_tar_removes_partial_archive_test(Config) ->
+    Stamp = "rqm-214-" ++ integer_to_list(erlang:unique_integer([positive])),
+    Dir = filename:join("/tmp/rabbitmq_migration_snapshots", Stamp),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, format_iso8601_utc, 0, Stamp),
+    ok = meck:new(rabbit, [non_strict, no_link]),
+    ok = meck:expect(rabbit, data_dir, 0, filename:join(?config(priv_dir, Config), "missing")),
+    ?assertMatch({error, {tar_command_failed, _}}, rqm_snapshot:create_snapshot(tar, <<"/">>)),
+    ?assertNot(filelib:is_file(Dir)).
+
+%% The queue's phase-one shovel exists; its cleanup reports how many times
+%% the queue had been marked failed by then.
+mock_one_running_shovel() ->
+    ok = meck:new(rabbit_runtime_parameters, [non_strict, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun
+        (<<"/">>, <<"shovel">>, <<"migration_q_p1">>) -> [{value, running}];
+        (<<"/">>, <<"shovel">>, _) -> not_found
+    end),
+    ok = meck:new(rqm_shovel, [no_link]),
+    ok = meck:expect(rqm_shovel, cleanup, fun(_, _) ->
+        {failed_before, meck:num_calls(rqm_db, update_queue_status_failed, '_')}
+    end).
+
 %% The child process crashes in its status check, outside the try around its
 %% migration steps. Its outer catch still reports the error, with its class
 %% and stack.
@@ -3483,7 +3622,9 @@ mock_worker_db() ->
     ok = meck:expect(rqm_db, update_queue_status_failed, fun(_, _, _, _, _, _) -> {ok, failed} end),
     ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {ok, pending} end),
     ok = meck:new(rabbit_binding, [non_strict, no_link]),
-    ok = meck:expect(rabbit_binding, list_for_destination, fun(_) -> [] end).
+    ok = meck:expect(rabbit_binding, list_for_destination, fun(_) -> [] end),
+    ok = meck:new(rabbit_shovel_status, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_status, lookup, 1, not_found).
 
 %% Runs one queue's migration as a worker pool task would, and returns every
 %% value the gatherer received, or fails if the gatherer never hears back.
