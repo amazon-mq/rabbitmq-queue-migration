@@ -80,6 +80,8 @@ When a migration starts, the plugin suspends all non-HTTP listeners (AMQP, MQTT,
 
 When the migration ends, all listeners are restored automatically and clients can reconnect. Messages and bindings are preserved; the only change is that the migrated queues are now quorum queues.
 
+If the migration fails, each node resumes its own listeners once its own migration work has ended, so a node still preparing or still migrating queues stays closed to clients until it is done. If a node is lost during the migration, see [Node Lost During a Migration](TROUBLESHOOTING.md#node-lost-during-a-migration).
+
 If the node coordinating the migration stops before the migration ends, each other node resumes its own listeners once the queues already given to it have finished migrating. A node that loses its connection to the coordinator keeps its listeners suspended while the coordinator may still be running; it resumes them only if the coordinator turns out to have stopped, or stays out of reach for five minutes. A node that is being drained keeps its listeners suspended. The migration itself is left unfinished; see [Troubleshooting](TROUBLESHOOTING.md).
 
 Because the entire broker goes offline to non-HTTP clients, plan a maintenance window. Clients with automatic reconnection will recover on their own once listeners are restored, but test that behavior before running a production migration.

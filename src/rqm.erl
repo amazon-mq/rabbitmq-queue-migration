@@ -38,6 +38,14 @@
 %% How long, after a node fails preparation, to wait for the others to finish
 %% theirs so that their snapshots can be cleaned up. A tar snapshot is slow.
 -define(PREPARATION_CLEANUP_WAIT_MS, 600000).
+%% After a run, how long to wait for every node to restore its listeners
+%% (#234). A node that does not restore them in time has them
+%% resumed by its listener guard.
+-ifdef(TEST).
+-define(RESTORE_WAIT_MS, 1000).
+-else.
+-define(RESTORE_WAIT_MS, 300000).
+-endif.
 
 -export([
     start/1,
@@ -69,9 +77,17 @@
     maybe_set_default_queue_type/3,
     get_queue_migrate_lock/1,
     start_node_watch/2,
+    spawn_dispatch/3,
     stop_node_watch/1,
     collect_remaining_preparation/5,
-    ensure_no_local_connections/0
+    ensure_no_local_connections/0,
+    restore_connection_listeners/1,
+    wait_for_total_queue_count/2,
+    wait_for_per_queue_migration_results/2,
+    mark_lost_node_queues/3,
+    fail_lost_node/5,
+    collect_restore_results/4,
+    end_migration_on_nodes/2
 ]).
 -endif.
 
@@ -669,7 +685,7 @@ run_created_migration(
             PreparationState, Nodes, Opts
         ),
 
-        ok = post_migration_restore(Nodes, PreparationState, VHost),
+        ok = post_migration_restore(Nodes, PreparationState, VHost, MigrationId),
 
         %% Optionally set the vhost default queue type, only once every queue
         %% is migrated: an interrupted migration leaves classic queues that a
@@ -686,7 +702,7 @@ run_created_migration(
         ok
     catch
         Class:Reason:Stack ->
-            ok = handle_migration_exception_on_nodes(Nodes, Class, Reason),
+            ok = handle_migration_exception_on_nodes(Nodes, Class, Reason, MigrationId),
             ok = handle_migration_exception(Class, Reason, Stack, MigrationId),
             {error, {Class, Reason}}
     after
@@ -744,21 +760,27 @@ maybe_set_default_queue_type(VHost, QueueType) when is_binary(QueueType) ->
             ok
     end.
 
--spec handle_migration_exception_on_nodes([node()], atom(), term()) -> ok.
-handle_migration_exception_on_nodes(Nodes, Class, Reason) ->
+%% Each node resumes the listeners it suspended for this migration once its
+%% own work for it has ended, so that a node still preparing, or still
+%% migrating queues, is not reopened to clients early, and refuses any later
+%% suspension or dispatch for it (#234, #287).
+-spec handle_migration_exception_on_nodes([node()], atom(), term(), term()) -> ok.
+handle_migration_exception_on_nodes(Nodes, Class, Reason, MigrationId) ->
     ?LOG_DEBUG("rqm: restoring listeners on ~w nodes after exception ~tp:~tp", [
         length(Nodes), Class, Reason
     ]),
-    {Results, BadNodes} = rpc:multicall(Nodes, rqm_util, resume_all_non_http_listeners, []),
+    ok = end_migration_on_nodes(Nodes, MigrationId).
+
+end_migration_on_nodes(Nodes, MigrationId) ->
+    {Results, BadNodes} = rpc:multicall(
+        Nodes, rqm_listener_guard, coordinator_done, [{self(), MigrationId}]
+    ),
     BadNodes =/= [] andalso
         ?LOG_WARNING("rqm: failed to restore listeners on nodes: ~tp", [BadNodes]),
     _ = [
         ?LOG_WARNING("rqm: listener restoration returned error: ~tp", [Error])
      || {error, Error} <- Results
     ],
-    %% The listeners are resumed, so each node's guard stops watching this
-    %% coordinator, and does not resume them again when it exits (#285).
-    _ = rpc:multicall(Nodes, rqm_listener_guard, release_coordinator, [self()]),
     ok.
 
 handle_migration_exception(
@@ -869,7 +891,7 @@ pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
 
     {ok, PreparationState}.
 
-%% As collect_rqm_gatherer_results/3, except that when a node fails, the
+%% Collects each node's preparation result. When a node fails, the
 %% snapshots the other nodes took are cleaned up. No migration work has started,
 %% so nothing can be rolled back to them, and nothing else records them. The
 %% failure is raised at once, as before, and the cleanup runs in the background:
@@ -993,10 +1015,17 @@ resume_late_preparation_listeners(PreparedLater) ->
 
 %% Called on each node that prepared late, by resume_late_preparation_listeners/1.
 -spec resume_preparation_listeners(map()) -> {ok, map()}.
+%% If the listener guard resumes, or has resumed, this suspension, since the
+%% failed migration told it so, it is left to the guard: a second resume here
+%% would reopen the node a second time (#234). Otherwise, as when the guard
+%% does not know the suspension, the listeners are resumed here.
 resume_preparation_listeners(PreparationState) ->
     #{connection_preparation_state := ConnectionPreparationState} =
         maps:get(node(), PreparationState),
-    restore_connection_listeners(ConnectionPreparationState).
+    case rqm_listener_guard:owns(maps:get(guard_token, ConnectionPreparationState, undefined)) of
+        false -> restore_connection_listeners(ConnectionPreparationState);
+        true -> {ok, #{resumed_by => rqm_listener_guard}}
+    end.
 
 collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
     Acc;
@@ -1135,7 +1164,16 @@ start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
             ok = rqm_gatherer:finish(PrepGatherer)
         end
     end,
-    ok = submit_migration_work(PreparationFun).
+    case submit_migration_work(PreparationFun) of
+        ok ->
+            ok;
+        {error, no_pool} ->
+            ?LOG_ERROR("rqm: preparation: the worker pool is not running on node ~tp", [node()]),
+            ok = rqm_gatherer:in(
+                PrepGatherer, {error, {migration_preparation, {error, worker_pool_not_running}}}
+            ),
+            ok = rqm_gatherer:finish(PrepGatherer)
+    end.
 
 do_migration_preparation(VHost, Owner) ->
     {ok, ConnectionPreparationState} = prepare_node_connections(VHost, Owner),
@@ -1167,7 +1205,9 @@ do_migration_preparation(VHost, Owner) ->
             erlang:raise(Class, Reason, Stack)
     end.
 
-post_migration_restore(Nodes, PreparationState, VHost) when is_map(PreparationState) ->
+post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
+    is_map(PreparationState)
+->
     ?LOG_DEBUG(
         "rqm: starting post-migration restore for vhost ~tp on nodes ~tp",
         [VHost, Nodes]
@@ -1178,18 +1218,78 @@ post_migration_restore(Nodes, PreparationState, VHost) when is_map(PreparationSt
     {ok, RestoreGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG("rqm: dispatching work to ~w nodes for post-migration restore", [length(Nodes)]),
-    ok = start_post_migration_restore_on_each_node(Nodes, RestoreGatherer, PreparationState, VHost),
-    ?LOG_DEBUG("rqm: waiting for all workers to complete for post-migration restore"),
-
-    {ok, RestoreStates} = collect_rqm_gatherer_results(
-        RestoreGatherer, post_migration_restore, length(Nodes)
-    ),
-    ?LOG_DEBUG("rqm: RestoreStates ~tp", [RestoreStates]),
+    Watch = start_node_watch(RestoreGatherer, Nodes),
+    Restored =
+        try
+            ok = start_post_migration_restore_on_each_node(
+                Nodes, RestoreGatherer, PreparationState, VHost
+            ),
+            ?LOG_DEBUG("rqm: waiting for all workers to complete for post-migration restore"),
+            Deadline = erlang:monotonic_time(millisecond) + ?RESTORE_WAIT_MS,
+            collect_restore_results(RestoreGatherer, length(Nodes), #{}, Deadline)
+        after
+            stop_node_watch(Watch)
+        end,
+    case Restored of
+        {ok, RestoreStates} ->
+            ?LOG_DEBUG("rqm: RestoreStates ~tp", [RestoreStates]);
+        {incomplete, RestoreStates, Reason} ->
+            %% The queues are migrated, so the migration still completes.
+            %% Each node that did not restore its listeners resumes them
+            %% through its guard once its own work ends (#234).
+            Missing = Nodes -- maps:keys(RestoreStates),
+            ?LOG_WARNING(
+                "rqm: nodes ~tp did not restore their listeners after the migration (~tp); "
+                "their listener guards resume them",
+                [Missing, Reason]
+            ),
+            ok = end_migration_on_nodes(Missing, MigrationId)
+    end,
 
     RestoreEnd = erlang:system_time(second),
     RestoreDuration = RestoreEnd - RestoreStart,
     ?LOG_DEBUG("rqm: post-migration restore duration ~w seconds", [RestoreDuration]),
     ok.
+
+%% Collects each node's restore result, bounded: a node lost before it
+%% reported, or not done by Deadline, leaves the restore incomplete rather
+%% than waiting forever (#234). A node lost after it reported does not. The
+%% other nodes' results are still collected until Deadline, and an error
+%% that a node reports fails the restore, as before. The gatherer is stopped
+%% on every path.
+collect_restore_results(Gatherer, Count, Acc, Deadline) ->
+    try collect_restore_results(Gatherer, Count, Acc, [], Deadline) of
+        Result -> Result
+    after
+        _ = catch rqm_gatherer:stop(Gatherer)
+    end.
+
+collect_restore_results(_Gatherer, Count, Acc, [], _Deadline) when Count =< 0 ->
+    {ok, Acc};
+collect_restore_results(_Gatherer, Count, Acc, [Lost | _], _Deadline) when Count =< 0 ->
+    {incomplete, Acc, Lost};
+collect_restore_results(Gatherer, Count, Acc, Lost, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    try rqm_gatherer:out(Gatherer, Timeout) of
+        empty ->
+            %% Fewer nodes started their restore than were asked to.
+            {incomplete, Acc, hd(Lost ++ [missing_results])};
+        {value, {ok, Result}} when is_map(Result) ->
+            %% A node counted as lost that still reported is not counted again.
+            Late = [Down || {node_down, N} = Down <- Lost, is_map_key(N, Result)],
+            collect_restore_results(
+                Gatherer, Count - 1 + length(Late), maps:merge(Acc, Result), Lost -- Late, Deadline
+            );
+        {value, {error, {node_down, Node}}} when is_map_key(Node, Acc) ->
+            collect_restore_results(Gatherer, Count, Acc, Lost, Deadline);
+        {value, {error, {node_down, _} = Down}} ->
+            collect_restore_results(Gatherer, Count - 1, Acc, Lost ++ [Down], Deadline);
+        {value, {error, Error}} ->
+            throw({error, {post_migration_restore, Error}})
+    catch
+        exit:{timeout, _} ->
+            {incomplete, Acc, timeout}
+    end.
 
 start_post_migration_restore_on_each_node(Nodes, RestoreGatherer, PreparationState, VHost) ->
     {ok, PidsAndRefs} = start_post_migration_restore_on_each_node(
@@ -1236,7 +1336,7 @@ start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHos
             Class:Reason:Stack ->
                 ?LOG_ERROR("rqm: post-migration restore: exception: ~tp:~tp", [Class, Reason]),
                 ?LOG_ERROR("~tp", [Stack]),
-                ok = rqm_gatherer:in(RestoreGatherer, {Class, {Reason, Stack}})
+                ok = rqm_gatherer:in(RestoreGatherer, {error, {Class, Reason}})
         after
             ?LOG_DEBUG("rqm: node ~tp finished post-migration restore for vhost ~tp", [
                 node(), VHost
@@ -1302,19 +1402,120 @@ mcq_qq_migration(
     ),
 
     NodeAllocations = compute_node_allocations(Nodes, Opts),
-    {ok, PidsAndRefs} = start_migration_on_each_node(
-        NodeAllocations, QueueCountGatherer, Gatherer, Opts, []
-    ),
-    {ok, TotalQueueCount} = wait_for_total_queue_count(QueueCountGatherer, length(Nodes)),
+    %% A node lost from here on fails the migration at once (#234, #287).
+    Watch = start_node_watch([QueueCountGatherer, Gatherer], Nodes),
+    try
+        {ok, PidsAndRefs} = start_migration_on_each_node(
+            NodeAllocations, QueueCountGatherer, Gatherer, Opts, Watch, []
+        ),
+        NodeQueues =
+            case wait_for_total_queue_count(QueueCountGatherer, Nodes) of
+                {ok, NodeQueues0} ->
+                    NodeQueues0;
+                {node_lost, Node, Reason, NodeQueues0} ->
+                    fail_lost_node(
+                        {MigrationId, QueueCountGatherer, Gatherer},
+                        Nodes,
+                        Node,
+                        Reason,
+                        NodeQueues0
+                    )
+            end,
+        TotalQueueCount = lists:sum([length(Rs) || Rs <- maps:values(NodeQueues)]),
 
-    ?LOG_DEBUG(
-        "rqm: waiting for all workers to complete migrating ~tp queues (migration ~s)",
-        [TotalQueueCount, format_migration_id(MigrationId)]
-    ),
+        ?LOG_DEBUG(
+            "rqm: waiting for all workers to complete migrating ~tp queues (migration ~s)",
+            [TotalQueueCount, format_migration_id(MigrationId)]
+        ),
 
-    ok = wait_for_monitored_processes(PidsAndRefs, rqm_config:max_migration_duration_ms()),
-    Result = wait_for_per_queue_migration_results(Gatherer, TotalQueueCount),
-    handle_migration_result(Result, MigrationId, Start).
+        ok = wait_for_monitored_processes(PidsAndRefs, rqm_config:max_migration_duration_ms()),
+        case wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) of
+            {node_lost, LostNode, LostReason} ->
+                fail_lost_node(
+                    {MigrationId, QueueCountGatherer, Gatherer},
+                    Nodes,
+                    LostNode,
+                    LostReason,
+                    NodeQueues
+                );
+            Result ->
+                handle_migration_result(Result, MigrationId, Start)
+        end
+    after
+        stop_node_watch(Watch)
+    end.
+
+%% A node was lost after the work was dispatched. Lost nodes are rare, and
+%% are seen at once, so the migration does not wait for the other nodes: it
+%% stops further work, which their queued queues see and abort, marks the
+%% unfinished queues of each lost node failed, clears those queues' migration
+%% shovels, and ends failed, releasing the lock. Every node of the migration
+%% that is not connected by then is taken as lost too. Queues the other nodes
+%% are already migrating may still finish. Each node resumes its listeners
+%% once its own work ends, through the failure path. The snapshots are kept:
+%% they were recorded when the run started, and only a completed migration,
+%% or a failed preparation, cleans them up (#234).
+-spec fail_lost_node({term(), pid(), pid()}, [node()], node(), term(), map()) -> no_return().
+fail_lost_node({MigrationId, QueueCountGatherer, Gatherer}, Nodes, Node, Reason, NodeQueues) ->
+    Error = {node_lost, Node, Reason},
+    ?LOG_ERROR(
+        "rqm: migration ~s lost node ~tp (~tp); stopping the migration. Queues already "
+        "migrating on other nodes may still finish",
+        [format_migration_id(MigrationId), Node, Reason]
+    ),
+    %% First, so that no queue starts from here on.
+    {ok, _} = rqm_db:update_migration_failed(MigrationId, format_migration_error(error, Error)),
+    _ = catch rqm_gatherer:stop(QueueCountGatherer),
+    _ = catch rqm_gatherer:stop(Gatherer),
+    Connected = [node() | nodes()],
+    LostNodes = lists:usort([Node | [N || N <- Nodes, not lists:member(N, Connected)]]),
+    Failed = mark_lost_node_queues(MigrationId, LostNodes, NodeQueues),
+    lists:foreach(fun clear_migration_shovels/1, Failed),
+    error(Error).
+
+%% Marks failed each unfinished queue of the migration that is a lost node's,
+%% and returns them. A queue is the node's that reported it. A queue that no
+%% node reported, as from a node lost before it reported, is the node's that
+%% leads it, so that a queue of a node that has not reported yet is not taken
+%% for a lost node's (#287).
+mark_lost_node_queues(MigrationId, LostNodes, NodeQueues) ->
+    ReportedBy = maps:from_list([{R, N} || {N, Rs} <- maps:to_list(NodeQueues), R <- Rs]),
+    IsLost = maps:from_keys(LostNodes, true),
+    Lost = [
+        {R, N}
+     || #queue_migration_status{queue_resource = R, status = S} <-
+            rqm_db:get_queue_statuses_for_migration(MigrationId),
+        S =:= pending orelse S =:= in_progress,
+        N <- [queue_node(R, ReportedBy)],
+        is_map_key(N, IsLost)
+    ],
+    ?LOG_WARNING("rqm: marking ~b queue(s) of lost node(s) ~tp failed", [length(Lost), LostNodes]),
+    [R || {R, N} <- Lost, fail_unfinished_queue(R, MigrationId, N)].
+
+fail_unfinished_queue(Resource, MigrationId, Node) ->
+    case rqm_db:fail_unfinished_queue(Resource, MigrationId, {node_lost, Node}) of
+        {ok, failed} ->
+            true;
+        {ok, not_unfinished} ->
+            false;
+        {error, Reason} ->
+            ?LOG_ERROR("rqm: could not mark ~ts failed: ~tp", [rabbit_misc:rs(Resource), Reason]),
+            false
+    end.
+
+queue_node(Resource, ReportedBy) ->
+    case ReportedBy of
+        #{Resource := Node} -> Node;
+        #{} -> leader_node(Resource)
+    end.
+
+leader_node(Resource) ->
+    try rabbit_amqqueue:lookup(Resource) of
+        {ok, Q} -> node(amqqueue:get_pid(Q));
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
 
 handle_migration_result({ok, _Results}, MigrationId, Start) ->
     ?LOG_INFO("rqm: migration ~s completed", [format_migration_id(MigrationId)]),
@@ -1354,39 +1555,117 @@ handle_migration_result({error, Errors}, MigrationId, _Start) ->
             error({migration_failed_no_rollback, {errors, Errors}})
     end.
 
-wait_for_total_queue_count(Gatherer, NodeCount) ->
-    wait_for_total_queue_count(Gatherer, NodeCount, []).
+%% Each node's queues, as #{Node => [Resource]}, or the first node lost
+%% before every node reported.
+wait_for_total_queue_count(Gatherer, Nodes) ->
+    wait_for_total_queue_count(Gatherer, length(Nodes), #{}).
 
 wait_for_total_queue_count(Gatherer, 0, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
-    {ok, lists:sum(Acc)};
+    {ok, Acc};
 wait_for_total_queue_count(Gatherer, NodeCount, Acc0) ->
     case rqm_gatherer:out(Gatherer) of
-        {value, {ok, {node_queue_count, QueueCount}}} ->
-            Acc1 = [QueueCount | Acc0],
-            wait_for_total_queue_count(Gatherer, NodeCount - 1, Acc1);
+        {value, {ok, {node_queues, Node, Resources}}} ->
+            wait_for_total_queue_count(Gatherer, NodeCount - 1, Acc0#{Node => Resources});
+        {value, {error, Lost}} when
+            element(1, Lost) =:= node_down; element(1, Lost) =:= dispatch_failed
+        ->
+            {node_lost, element(2, Lost), Lost, Acc0};
         Unexpected ->
             error({unexpected_value, Unexpected})
     end.
 
-%% Until stopped, puts an error in Gatherer for the first of Nodes to go
-%% down, so that a wait for a result that node can no longer send ends, and
+%% Until stopped, puts an error in each of Gatherers for the first of Nodes
+%% to fail, so that a wait for a result that node can no longer send ends, and
 %% fails the migration through its usual path, rather than waiting forever
-%% (#234). A node that is already down is reported at once.
-start_node_watch(Gatherer, Nodes) ->
+%% (#234). A node fails if it goes down, which a partition looks like too, or
+%% if its worker pool exits while it stays connected, as when the plugin or
+%% the broker app is stopped on it, since that ends every task it runs (#287).
+%% A node that is already down, or runs no worker pool when the watch starts,
+%% is reported at once. Either is reported as {node_down, Node}.
+%%
+%% A dispatch process started through spawn_dispatch/3 that exits other than
+%% normally is reported as {dispatch_failed, Node, Reason} (#287). Each node
+%% is reported once, for its first failure.
+start_node_watch(Gatherers0, Nodes) ->
+    Gatherers = lists:flatten([Gatherers0]),
     Self = self(),
     Ref = make_ref(),
+    Pool = rqm_config:worker_pool_name(),
     Watch = spawn_link(fun() ->
         _ = [erlang:monitor_node(N, true) || N <- Nodes, N =/= node()],
+        Pools = maps:from_list([{erlang:monitor(process, {Pool, N}), N} || N <- Nodes]),
         Self ! {Ref, watching},
-        receive
-            {nodedown, Node} ->
-                ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
-                ok = rqm_gatherer:in(Gatherer, {error, {node_down, Node}})
-        end
+        node_watch_loop(Gatherers, Pools, #{})
     end),
     receive
         {Ref, watching} -> Watch
+    end.
+
+node_watch_loop(Gatherers, Monitors, Reported) ->
+    receive
+        {nodedown, Node} ->
+            ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
+            report(Gatherers, Node, {node_down, Node}, Monitors, Reported);
+        {spawn_dispatch, From, Ref, Node, {M, F, A}} ->
+            %% Monitored as it starts, so that no exit goes unseen.
+            {Pid, MRef} = spawn_monitor(Node, M, F, A),
+            From ! {Ref, Pid},
+            node_watch_loop(Gatherers, Monitors#{MRef => {dispatch, Node}}, Reported);
+        {'DOWN', MRef, process, _, Reason} when is_map_key(MRef, Monitors) ->
+            case maps:get(MRef, Monitors) of
+                {dispatch, _Node} when Reason =:= normal ->
+                    %% It reported, or failed through its own catch.
+                    node_watch_loop(Gatherers, maps:remove(MRef, Monitors), Reported);
+                {dispatch, Node} when Reason =:= noconnection ->
+                    ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
+                    report(
+                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
+                    );
+                {dispatch, Node} ->
+                    ?LOG_ERROR("rqm: the migration's dispatch on node ~tp failed: ~tp", [
+                        Node, Reason
+                    ]),
+                    report(
+                        Gatherers,
+                        Node,
+                        {dispatch_failed, Node, Reason},
+                        maps:remove(MRef, Monitors),
+                        Reported
+                    );
+                Node when Reason =:= noproc ->
+                    ?LOG_ERROR(
+                        "rqm: the migration worker pool is not running on node ~tp", [Node]
+                    ),
+                    report(
+                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
+                    );
+                Node ->
+                    ?LOG_ERROR(
+                        "rqm: the migration worker pool on node ~tp exited during the "
+                        "migration: ~tp",
+                        [Node, Reason]
+                    ),
+                    report(
+                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
+                    )
+            end
+    end.
+
+report(Gatherers, Node, _Error, Monitors, Reported) when is_map_key(Node, Reported) ->
+    node_watch_loop(Gatherers, Monitors, Reported);
+report(Gatherers, Node, Error, Monitors, Reported) ->
+    lists:foreach(fun(G) -> ok = rqm_gatherer:in(G, {error, Error}) end, Gatherers),
+    node_watch_loop(Gatherers, Monitors, Reported#{Node => true}).
+
+%% Spawns M:F(A...) on Node through Watch, which watches it from its start
+%% until Watch is stopped. Returns the process and a monitor on it, as
+%% spawn_monitor/4 does.
+spawn_dispatch(Watch, Node, {M, F, A}) when is_atom(M), is_atom(F), is_list(A) ->
+    Ref = make_ref(),
+    Watch ! {spawn_dispatch, self(), Ref, Node, {M, F, A}},
+    receive
+        {Ref, Pid} -> {Pid, erlang:monitor(process, Pid)}
     end.
 
 stop_node_watch(Watch) ->
@@ -1438,6 +1717,10 @@ wait_for_per_queue_migration_results(Gatherer, TotalQueueCount, IsError, IsInter
             wait_for_per_queue_migration_results(
                 Gatherer, TotalQueueCount - 1, true, IsInterrupted, Acc1
             );
+        {value, {error, {node_down, Node} = Lost}} ->
+            {node_lost, Node, Lost};
+        {value, {error, {dispatch_failed, Node, _} = Lost}} ->
+            {node_lost, Node, Lost};
         Other ->
             ?LOG_WARNING("rqm: unexpected gatherer result: ~tp", [Other]),
             Acc1 = [Other | Acc0],
@@ -1447,7 +1730,7 @@ wait_for_per_queue_migration_results(Gatherer, TotalQueueCount, IsError, IsInter
     end.
 
 start_migration_on_each_node(
-    [], _QueueCountGatherer, _Gatherer, _Opts, Acc
+    [], _QueueCountGatherer, _Gatherer, _Opts, _Watch, Acc
 ) ->
     {ok, Acc};
 start_migration_on_each_node(
@@ -1455,6 +1738,7 @@ start_migration_on_each_node(
     QueueCountGatherer,
     Gatherer,
     #migration_opts{} = Opts,
+    Watch,
     Acc0
 ) ->
     ok = rqm_gatherer:fork(QueueCountGatherer),
@@ -1462,26 +1746,46 @@ start_migration_on_each_node(
     Args = [
         QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()
     ],
-    % elp:ignore W0014
-    PidAndRef = spawn_monitor(Node, ?MODULE, start_migration_on_node, Args),
+    PidAndRef = spawn_dispatch(Watch, Node, {?MODULE, start_migration_on_node, Args}),
     Acc1 = [PidAndRef | Acc0],
     start_migration_on_each_node(
-        Rest, QueueCountGatherer, Gatherer, Opts, Acc1
+        Rest, QueueCountGatherer, Gatherer, Opts, Watch, Acc1
     ).
 
 %% The dispatch counts as migration work on this node, so that its listeners
 %% are not resumed while it hands queues to the worker pool. It does not start
 %% if this node already knows Coordinator is lost (#285).
-start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts, Coordinator) ->
-    case rqm_listener_guard:work_begin(Coordinator) of
+start_migration_on_node(
+    QueueCountGatherer,
+    Gatherer,
+    NodeBatchSize,
+    #migration_opts{migration_id = MigrationId} = Opts,
+    Coordinator
+) ->
+    case rqm_listener_guard:work_begin({Coordinator, MigrationId}) of
         {ok, Ticket} ->
             try
                 start_node_queues(QueueCountGatherer, Gatherer, NodeBatchSize, Opts)
+            catch
+                Class:Reason:Stack ->
+                    %% Reported to both gatherers, so that the coordinator
+                    %% waits neither for this node's count nor, if it has
+                    %% the count, for queues this node did not start (#287).
+                    ?LOG_ERROR("rqm: dispatch on node ~tp failed: ~tp:~tp~n~tp", [
+                        node(), Class, Reason, Stack
+                    ]),
+                    Failed = {error, {dispatch_failed, node(), {Class, Reason}}},
+                    ok = rqm_gatherer:in(Gatherer, Failed),
+                    ok = rqm_gatherer:in(QueueCountGatherer, Failed),
+                    ok = rqm_gatherer:finish(QueueCountGatherer)
             after
                 rqm_listener_guard:work_done(Ticket)
             end;
-        {error, coordinator_lost} = Error ->
-            ok = rqm_gatherer:in(QueueCountGatherer, Error),
+        {error, coordinator_lost} ->
+            %% A failed dispatch, so that the coordinator, if it still runs,
+            %% fails the migration rather than wait for this node (#287).
+            Refused = {error, {dispatch_failed, node(), coordinator_lost}},
+            ok = rqm_gatherer:in(QueueCountGatherer, Refused),
             ok = rqm_gatherer:finish(QueueCountGatherer)
     end.
 
@@ -1532,31 +1836,34 @@ start_node_queues(
         ]
     ),
 
+    %% Reported before the queues start, so that if this node is lost, the
+    %% coordinator knows which of the migration's queues were its (#287). The
+    %% coordinator waits for every dispatch to end before it waits for the
+    %% queues' results, so each queue's fork comes first.
+    NodeQueues = {ok, {node_queues, node(), [amqqueue:get_name(Q) || Q <- QueuesToMigrate]}},
     % Update the migration record with the number of queues in a transaction
-    GathererInData =
-        case QueueCount > 0 of
-            true ->
-                % Update total queue count in the migration record and create queue status records
-                case rqm_db:update_migration_with_queues(MigrationId, QueuesToMigrate, VHost) of
-                    {atomic, {ok, UpdatedQueueCount}} ->
-                        ?LOG_DEBUG("rqm: updated migration record with ~w queues", [
-                            UpdatedQueueCount
-                        ]);
-                    Other ->
-                        ?LOG_WARNING("rqm: unexpected result when updating migration record: ~tp", [
-                            Other
-                        ])
-                end,
-                % Process the eligible queues
-                process_queues_for_migration(QueuesToMigrate, Gatherer, Opts),
-                {ok, {node_queue_count, QueueCount}};
-            false ->
-                {ok, {node_queue_count, 0}}
-        end,
+    case QueueCount > 0 of
+        true ->
+            % Update total queue count in the migration record and create queue status records
+            case rqm_db:update_migration_with_queues(MigrationId, QueuesToMigrate, VHost) of
+                {atomic, {ok, UpdatedQueueCount}} ->
+                    ?LOG_DEBUG("rqm: updated migration record with ~w queues", [
+                        UpdatedQueueCount
+                    ]);
+                Other ->
+                    ?LOG_WARNING("rqm: unexpected result when updating migration record: ~tp", [
+                        Other
+                    ])
+            end,
+            ok = rqm_gatherer:in(QueueCountGatherer, NodeQueues),
+            % Process the eligible queues
+            process_queues_for_migration(QueuesToMigrate, Gatherer, Opts);
+        false ->
+            ok = rqm_gatherer:in(QueueCountGatherer, NodeQueues)
+    end,
     %% NB: *must* do this after calling process_queues_for_migration,
     %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
     %% QueueCountGatherer
-    ok = rqm_gatherer:in(QueueCountGatherer, GathererInData),
     ok = rqm_gatherer:finish(QueueCountGatherer).
 
 process_queues_for_migration([], _Gatherer, _Opts) ->
@@ -1564,7 +1871,11 @@ process_queues_for_migration([], _Gatherer, _Opts) ->
 process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Opts) ->
     MigrationFun = fun() -> do_migration(ClassicQ, Gatherer, Opts) end,
     ok = rqm_gatherer:fork(Gatherer),
-    ok = submit_migration_work(MigrationFun),
+    case submit_migration_work(MigrationFun) of
+        ok -> ok;
+        %% Raised to the dispatch, which reports this node's failure.
+        {error, no_pool} -> error({worker_pool_not_running, node()})
+    end,
     process_queues_for_migration(Rest, Gatherer, Opts).
 
 %% Every queue a worker takes on must report exactly one result to the
@@ -2719,6 +3030,19 @@ format_migration_error(
         error ->
             <<"Snapshot creation failed">>
     end;
+format_migration_error(_Class, {node_lost, Node, {dispatch_failed, _, {Class, Reason}}}) ->
+    %% The node is still running: the dispatch of its queues failed.
+    rqm_util:unicode_format(
+        "The migration's dispatch on node ~ts failed (~ts:~tp). Queues already migrating "
+        "on other nodes may still finish: check every queue before starting again",
+        [Node, Class, Reason]
+    );
+format_migration_error(_Class, {node_lost, Node, _Reason}) ->
+    rqm_util:unicode_format(
+        "Node ~ts was lost during the migration. Queues already migrating on other "
+        "nodes may still finish: check every queue before starting again",
+        [Node]
+    );
 format_migration_error(Class, Ex) ->
     rqm_util:unicode_format("~tp: ~tp", [Class, Ex]).
 
@@ -3065,7 +3389,7 @@ submit_to_worker_pool(Fun) ->
 %% The task counts as migration work on this node until it ends, so that the
 %% listener guard does not resume this node's listeners meanwhile (#285).
 submit_migration_work(Fun) ->
-    ok = rqm_listener_guard:submit(rqm_config:worker_pool_name(), Fun).
+    rqm_listener_guard:submit(rqm_config:worker_pool_name(), Fun).
 
 %% @doc Extract and store snapshot information from preparation state
 -spec store_snapshot_information(term(), map()) -> ok.
@@ -3131,27 +3455,6 @@ extract_node_snapshots(Node, NodeState, Acc) ->
         Other ->
             ?LOG_WARNING("rqm: unexpected snapshot state format: ~p", [Other]),
             Acc
-    end.
-
-collect_rqm_gatherer_results(Gatherer, GathererDescription, Count) ->
-    collect_rqm_gatherer_results(Gatherer, GathererDescription, Count, #{}).
-
-collect_rqm_gatherer_results(Gatherer, GathererDescription, 0, Acc) ->
-    ok = rqm_gatherer:stop(Gatherer),
-    ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [GathererDescription]),
-    {ok, Acc};
-collect_rqm_gatherer_results(Gatherer, GathererDescription, Count, Acc) ->
-    case rqm_gatherer:out(Gatherer) of
-        empty ->
-            ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [GathererDescription]),
-            {ok, Acc};
-        %% NB: Result is a map with a node name as the key,
-        %% whose value is the actual result
-        {value, {ok, Result}} when is_map(Result) ->
-            Acc1 = maps:merge(Acc, Result),
-            collect_rqm_gatherer_results(Gatherer, GathererDescription, Count - 1, Acc1);
-        {value, {error, Error}} ->
-            throw({error, {GathererDescription, Error}})
     end.
 
 wait_for_monitored_processes(PidsAndRefs) ->
