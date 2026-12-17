@@ -1010,7 +1010,7 @@ An earlier migration's record is still `in_progress`, or `interrupted` without a
   "not_found": []
 }
 ```
-When some named queues are unsuitable and the others are not mirrored classic queues in the vhost, the reason says so and `not_found` lists the others.
+When some named queues are unsuitable and the others are not mirrored classic queues in the vhost, the reason says so and `not_found` lists the others, each once.
 
 **Action:** Run the compatibility check: each queue is unsuitable, or its mirrors are not synchronized. Check the names in `not_found`.
 

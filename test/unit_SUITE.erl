@@ -276,6 +276,7 @@
     eligible_count_named_queues_all_unsuitable_test/1,
     eligible_count_named_queues_not_found_test/1,
     eligible_count_named_queues_unsuitable_or_not_found_test/1,
+    eligible_count_not_found_lists_each_name_once_test/1,
     select_migration_queues_reports_ineligible_test/1,
     exclude_skipped_test/1,
     batch_limit_test/1,
@@ -655,7 +656,8 @@ groups() ->
             suitability_error_counts_queues_test,
             eligible_count_named_queues_all_unsuitable_test,
             eligible_count_named_queues_not_found_test,
-            eligible_count_named_queues_unsuitable_or_not_found_test
+            eligible_count_named_queues_unsuitable_or_not_found_test,
+            eligible_count_not_found_lists_each_name_once_test
         ]},
         %% Not parallel: meck replaces modules node-wide.
         {migration_queue_scope, [], [
@@ -2738,6 +2740,19 @@ eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
         {error,
             {unsuitable_named_queues, #{
                 specified => [<<"bad1">>, <<"typo">>], unsuitable => 1, not_found => [<<"typo">>]
+            }}},
+        rqm_checks:check_eligible_queue_count(Opts)
+    ).
+
+%% A missing name given twice is listed once (#279).
+eligible_count_not_found_lists_each_name_once_test(_Config) ->
+    mock_mirrored_queues([<<"ok">>, <<"bad1">>]),
+    Specified = [<<"typo">>, <<"bad1">>, <<"typo">>],
+    Opts = eligible_count_opts(Specified, [<<"bad1">>]),
+    ?assertEqual(
+        {error,
+            {unsuitable_named_queues, #{
+                specified => Specified, unsuitable => 1, not_found => [<<"typo">>]
             }}},
         rqm_checks:check_eligible_queue_count(Opts)
     ).

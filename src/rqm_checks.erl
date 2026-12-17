@@ -1017,7 +1017,8 @@ check_eligible_queue_count(
                 {unsuitable_named_queues, #{
                     specified => QueueNames,
                     unsuitable => length(Unsuitable),
-                    not_found => [N || N <- QueueNames, not lists:member(N, Found)]
+                    %% Each missing name once, however often it is given (#279).
+                    not_found => unmatched_queue_names(Found, QueueNames)
                 }}};
         [] ->
             {error,
