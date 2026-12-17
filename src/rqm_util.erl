@@ -8,6 +8,8 @@
 -include_lib("kernel/include/logger.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
+-define(MIGRATION_ID_CLOCK, {?MODULE, migration_id_clock}).
+
 %% Public API
 -export([
     has_ha_policy/1,
@@ -18,6 +20,7 @@
     base64url_decode/1,
     add_base64_padding/1,
     generate_migration_id/0,
+    init_migration_id_clock/0,
     format_migration_id/1,
     parse_migration_id/1,
     to_unicode/1,
@@ -123,9 +126,53 @@ format_migration_id({Timestamp, Node}) ->
     MigrationId = {Timestamp, Node},
     base64url_encode(term_to_binary(MigrationId)).
 
+%% @doc Return a new migration id: a millisecond timestamp and this node.
+%% The timestamp never repeats on a node while it runs, so two starts whose
+%% checks end in the same millisecond get different ids (#212). When ids are
+%% asked for faster than one per millisecond, the timestamp runs ahead of the
+%% clock until the clock catches up.
 -spec generate_migration_id() -> {integer(), atom()}.
 generate_migration_id() ->
-    {erlang:system_time(millisecond), node()}.
+    {next_migration_timestamp(migration_id_clock()), node()}.
+
+%% @doc Create the clock behind generate_migration_id/0 unless it exists.
+%% The application calls this when it starts, so the clock exists before any
+%% migration can start; generate_migration_id/0 also creates it if needed.
+-spec init_migration_id_clock() -> ok.
+init_migration_id_clock() ->
+    _ = migration_id_clock(),
+    ok.
+
+migration_id_clock() ->
+    case persistent_term:get(?MIGRATION_ID_CLOCK, undefined) of
+        undefined ->
+            %% Create it under a lock on this node, so two first callers
+            %% cannot each create a clock.
+            global:trans(
+                {?MIGRATION_ID_CLOCK, self()},
+                fun() ->
+                    case persistent_term:get(?MIGRATION_ID_CLOCK, undefined) of
+                        undefined ->
+                            Clock = atomics:new(1, [{signed, true}]),
+                            ok = persistent_term:put(?MIGRATION_ID_CLOCK, Clock),
+                            Clock;
+                        Clock ->
+                            Clock
+                    end
+                end,
+                [node()]
+            );
+        Clock ->
+            Clock
+    end.
+
+next_migration_timestamp(Clock) ->
+    Last = atomics:get(Clock, 1),
+    Next = max(erlang:system_time(millisecond), Last + 1),
+    case atomics:compare_exchange(Clock, 1, Last, Next) of
+        ok -> Next;
+        _ -> next_migration_timestamp(Clock)
+    end.
 
 %% @doc Parse a URL-encoded migration ID string back to the original tuple
 %% Returns {ok, MigrationId} or error if the input is invalid

@@ -1127,6 +1127,8 @@ format_validation_error({error, {unsuitable_queues, Details}}) ->
         [unsuitable_queue_count(maps:get(problematic_queues, Details, []))]
     );
 %% Errors without a clause above, such as in_progress, keep this text.
+format_validation_error({error, {migration_exists, _}}) ->
+    <<"Another migration already has this start's migration ID. Start the migration again.">>;
 format_validation_error({error, Other}) ->
     rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
 

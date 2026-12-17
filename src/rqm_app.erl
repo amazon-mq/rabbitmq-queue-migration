@@ -6,7 +6,8 @@
 %% @doc Plugin application callback module.
 %%
 %% start/2 is intentionally kept thin: it calls rqm_config:setup_defaults/0
-%% (idempotent application:set_env calls) and starts rqm_sup. All Mnesia
+%% (idempotent application:set_env calls), creates the migration id clock
+%% (rqm_util:init_migration_id_clock/0) and starts rqm_sup. All Mnesia
 %% table setup is handled asynchronously by rqm_init_state under rqm_sup,
 %% so this module never blocks on broker boot.
 %%
@@ -29,6 +30,7 @@
 start(_Type, _StartArgs) ->
     try
         ok = rqm_config:setup_defaults(),
+        ok = rqm_util:init_migration_id_clock(),
         case rqm_sup:start_link() of
             {ok, Pid} ->
                 {ok, Pid};
