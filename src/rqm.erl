@@ -41,7 +41,8 @@
     start_migration_preparation_on_node/2,
     start_post_migration_restore_on_node/3,
     start_migration_on_node/4,
-    clean_up_preparation_snapshot/1
+    clean_up_preparation_snapshot/1,
+    resume_preparation_listeners/1
 ]).
 
 %% Exported for testing
@@ -51,7 +52,7 @@
     format_migration_error/2,
     start_with_lock/3,
     compute_node_allocations/2,
-    collect_preparation_results/2,
+    collect_preparation_results/3,
     clean_up_preparation_snapshots/1,
     do_migration/3,
     wait_for_migration/4,
@@ -633,7 +634,7 @@ run_created_migration(
         %% counts these queues as skipped.
         ok = create_skipped_queue_records(MigrationId, UnsuitableQueues),
 
-        {ok, PreparationState} = pre_migration_preparation(Nodes, VHost),
+        {ok, PreparationState} = pre_migration_preparation(GlobalLockId, Nodes, VHost),
 
         {ok, MigrationDuration, CompletionStatus} = mcq_qq_migration(
             PreparationState, Nodes, Opts
@@ -806,7 +807,7 @@ post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus) ->
     ?LOG_INFO("rqm:   Nodes involved: ~w", [length(Nodes)]),
     ok.
 
-pre_migration_preparation(Nodes, VHost) ->
+pre_migration_preparation(LockId, Nodes, VHost) ->
     ?LOG_DEBUG(
         "rqm: starting pre-migration preparation for vhost ~tp on nodes ~tp",
         [VHost, Nodes]
@@ -822,7 +823,7 @@ pre_migration_preparation(Nodes, VHost) ->
         try
             ok = start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost),
             ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
-            collect_preparation_results(PrepGatherer, length(Nodes))
+            collect_preparation_results(PrepGatherer, length(Nodes), {LockId, Nodes})
         after
             stop_node_watch(Watch)
         end,
@@ -839,28 +840,28 @@ pre_migration_preparation(Nodes, VHost) ->
 %% so nothing can be rolled back to them, and nothing else records them. The
 %% failure is raised at once, as before, and the cleanup runs in the background:
 %% it waits for the nodes still preparing, so it must not hold up the restore of
-%% connection listeners or the release of the migration lock.
-collect_preparation_results(Gatherer, Count) ->
-    collect_preparation_results(Gatherer, Count, #{}).
+%% connection listeners. It holds the migration lock until it ends, so that it
+%% can resume the listeners of a node whose preparation succeeds late without
+%% resuming ones a later migration suspended (#258). Lock is the migration's
+%% {LockId, Nodes}.
+collect_preparation_results(Gatherer, Count, Lock) ->
+    collect_preparation_results(Gatherer, Count, Lock, #{}).
 
-collect_preparation_results(Gatherer, 0, Acc) ->
+collect_preparation_results(Gatherer, 0, _Lock, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
     ?LOG_DEBUG("rqm: all workers completed successfully for ~tp", [migration_preparation]),
     {ok, Acc};
-collect_preparation_results(Gatherer, Count, Acc) ->
+collect_preparation_results(Gatherer, Count, Lock, Acc) ->
     case rqm_gatherer:out(Gatherer) of
         empty ->
             %% Every node's task ended, but not every node sent a result, so
             %% a node did not prepare (#234).
             ?LOG_ERROR("rqm: ~b node(s) ended migration preparation without a result", [Count]),
-            true = unlink(Gatherer),
-            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, 0, Acc, []) end),
+            ok = start_preparation_cleanup(Gatherer, 0, Acc, [], Lock),
             throw({error, {migration_preparation, {missing_results, Count}}});
         {value, {ok, Result}} when is_map(Result) ->
-            collect_preparation_results(Gatherer, Count - 1, maps:merge(Acc, Result));
+            collect_preparation_results(Gatherer, Count - 1, Lock, maps:merge(Acc, Result));
         {value, {error, Error}} ->
-            %% The gatherer is linked to this process, which may not exit normally.
-            true = unlink(Gatherer),
             %% A node that went down after it reported still fails the
             %% migration, but the cleanup must go on waiting for every node
             %% that has not reported yet.
@@ -870,21 +871,98 @@ collect_preparation_results(Gatherer, Count, Acc) ->
                     {node_down, Node} -> {Count - 1, [Node]};
                     _ -> {Count - 1, []}
                 end,
-            _ = spawn(fun() -> clean_up_failed_preparation(Gatherer, Remaining, Acc, Down) end),
+            ok = start_preparation_cleanup(Gatherer, Remaining, Acc, Down, Lock),
             throw({error, {migration_preparation, Error}})
     end.
 
+%% Returns once the cleanup holds the migration lock, which this process
+%% releases when the failure reaches it.
+start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
+    %% The gatherer is linked to this process, which may not exit normally.
+    true = unlink(Gatherer),
+    Self = self(),
+    Ref = make_ref(),
+    _ = spawn(fun() ->
+        Held = take_cleanup_lock(Lock),
+        Self ! {Ref, cleanup_started},
+        try
+            clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held)
+        after
+            release_cleanup_lock(Lock, Held)
+        end
+    end),
+    receive
+        {Ref, cleanup_started} -> ok
+    end.
+
+%% Taken under the migration's own requester id, which still holds it, so it
+%% does not wait for the migration.
+take_cleanup_lock({LockId, Nodes}) ->
+    case global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES) of
+        true ->
+            true;
+        false ->
+            ?LOG_WARNING(
+                "rqm: preparation cleanup could not take the migration lock; "
+                "it will not resume listeners on nodes that prepare late"
+            ),
+            false
+    end.
+
+release_cleanup_lock({LockId, Nodes}, true) ->
+    global:del_lock(LockId, Nodes);
+release_cleanup_lock(_Lock, _Held) ->
+    true.
+
 %% Down lists the nodes counted as finished because they went down. One of
 %% them may only have been disconnected, and may still prepare; its snapshot is
-%% cleaned up if its result arrives while the cleanup still waits.
-clean_up_failed_preparation(Gatherer, Count, Prepared, Down) ->
+%% cleaned up, and its listeners resumed, if its result arrives while the
+%% cleanup still waits.
+clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held) ->
     Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
     ok = clean_up_preparation_snapshots(Prepared),
     PreparedLater = collect_remaining_preparation(
         Gatherer, Count, {Prepared, Down}, #{}, Deadline
     ),
     _ = catch rqm_gatherer:stop(Gatherer),
+    %% A node that prepares after the failure has suspended its listeners,
+    %% and nothing else resumes them (#258).
+    Held andalso resume_late_preparation_listeners(PreparedLater),
     clean_up_preparation_snapshots(PreparedLater).
+
+resume_late_preparation_listeners(PreparedLater) ->
+    case maps:keys(PreparedLater) of
+        [] ->
+            ok;
+        Nodes ->
+            ?LOG_WARNING(
+                "rqm: nodes ~tp prepared after the migration failed; resuming their listeners",
+                [Nodes]
+            ),
+            Results = erpc:multicall(
+                Nodes,
+                ?MODULE,
+                resume_preparation_listeners,
+                [PreparedLater],
+                ?PREPARATION_CLEANUP_TIMEOUT_MS
+            ),
+            lists:foreach(
+                fun
+                    ({_Node, {ok, {ok, _}}}) ->
+                        ok;
+                    ({Node, Failure}) ->
+                        ?LOG_ERROR("rqm: could not resume listeners on ~tp: ~tp", [Node, Failure])
+                end,
+                lists:zip(Nodes, Results)
+            )
+    end.
+
+%% Called on each node that prepared late, by resume_late_preparation_listeners/1.
+-spec resume_preparation_listeners(map()) -> {ok, map()}.
+resume_preparation_listeners(PreparationState) ->
+    #{connection_preparation_state := ConnectionPreparationState} =
+        maps:get(node(), PreparationState),
+    restore_connection_listeners(ConnectionPreparationState).
 
 collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
     Acc;
