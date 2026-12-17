@@ -60,6 +60,7 @@
     run_validated_migration/4,
     wait_for_shovel_completion/7,
     maybe_set_default_queue_type/3,
+    get_queue_migrate_lock/1,
     start_node_watch/2,
     stop_node_watch/1,
     collect_remaining_preparation/5
@@ -79,7 +80,7 @@ start(OptsMap) when is_map(OptsMap) ->
             {error, in_progress};
         {true, LockId} ->
             try
-                validate_and_run(OptsMap)
+                validate_and_run(LockId, OptsMap)
             after
                 global:del_lock(LockId)
             end
@@ -87,11 +88,11 @@ start(OptsMap) when is_map(OptsMap) ->
 
 %% The migration takes the lock again under the same requester id, which
 %% start/1 already holds.
-validate_and_run(OptsMap) ->
+validate_and_run(LockId, OptsMap) ->
     try
         Opts = build_migration_opts(migration, OptsMap),
         case pre_migration_validation(shovel_plugin, Opts) of
-            {ok, Nodes, ValidatedOpts} -> run_migration(Nodes, ValidatedOpts);
+            {ok, Nodes, ValidatedOpts} -> run_migration(LockId, Nodes, ValidatedOpts);
             {error, _} = Error -> Error
         end
     catch
@@ -452,8 +453,8 @@ handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
 
-run_migration(Nodes, #migration_opts{vhost = VHost} = Opts) ->
-    handle_migration_result(start_migration(Nodes, Opts), VHost).
+run_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts) ->
+    handle_migration_result(start_migration(LockId, Nodes, Opts), VHost).
 
 %% The migration takes the lock under the same requester id as the start
 %% that validated it, which still holds it, then tells the start it may let
@@ -536,16 +537,20 @@ handle_migration_result({error, MigrationError}, _VHost) ->
     % Do not attempt to restore normal operations as cluster state may be inconsistent
     {error, {migration_failed, MigrationError}}.
 
-start_migration(Nodes, #migration_opts{migration_id = undefined} = Opts0) ->
+start_migration(LockId, Nodes, #migration_opts{migration_id = undefined} = Opts0) ->
     MigrationId = rqm_util:generate_migration_id(),
     Opts1 = Opts0#migration_opts{migration_id = MigrationId},
-    start_migration(Nodes, Opts1);
-start_migration(Nodes, Opts) ->
-    maybe_start_with_lock(get_queue_migrate_lock(Nodes), Nodes, Opts).
+    start_migration(LockId, Nodes, Opts1);
+start_migration(LockId, Nodes, Opts) ->
+    %% Under start/1's requester id, which it already holds, so the lock is
+    %% never free between the checks and the migration.
+    maybe_start_with_lock(
+        global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES), LockId, Nodes, Opts
+    ).
 
-maybe_start_with_lock({true, GlobalLockId}, Nodes, Opts) ->
+maybe_start_with_lock(true, GlobalLockId, Nodes, Opts) ->
     start_with_lock(GlobalLockId, Nodes, Opts);
-maybe_start_with_lock(false, _Nodes, _Opts) ->
+maybe_start_with_lock(false, _GlobalLockId, _Nodes, _Opts) ->
     ?LOG_WARNING("rqm: already in progress."),
     {error, in_progress}.
 
@@ -2575,9 +2580,12 @@ qstr(Q) when ?is_amqqueue(Q) ->
     rabbit_misc:rs(Res).
 
 -spec get_queue_migrate_lock(list(node())) ->
-    {true, {?MODULE, pid()}} | false.
+    {true, {?MODULE, reference()}} | false.
 get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
-    Id = {?MODULE, self()},
+    %% A fresh id for each start, not this process: a failed preparation's
+    %% cleanup can still hold the last start's lock under its id, and global
+    %% would let a retry from the same process join it (#258).
+    Id = {?MODULE, make_ref()},
     %% Retried, as a validated start is, so that a status read does not
     %% refuse it (#213).
     case global:set_lock(Id, Nodes, ?START_LOCK_RETRIES) of

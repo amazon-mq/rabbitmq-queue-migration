@@ -120,6 +120,7 @@
     reported_node_down_waits_for_others_test/1,
     preparation_cleanup_counts_each_node_once_test/1,
     late_preparation_listeners_resumed_under_lock_test/1,
+    start_retry_refused_while_cleanup_holds_lock_test/1,
     lost_node_fails_preparation_wait_test/1,
     failed_preparation_does_not_wait_test/1,
     preparation_cleanup_skips_none_mode_test/1,
@@ -333,6 +334,7 @@ groups() ->
             reported_node_down_waits_for_others_test,
             preparation_cleanup_counts_each_node_once_test,
             late_preparation_listeners_resumed_under_lock_test,
+            start_retry_refused_while_cleanup_holds_lock_test,
             lost_node_fails_preparation_wait_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
@@ -4817,6 +4819,30 @@ late_preparation_listeners_resumed_under_lock_test(_Config) ->
     after 5000 -> ct:fail(late_listeners_not_resumed)
     end,
     meck:wait(rqm_snapshot, cleanup_snapshot, [<<"snap-late">>], 5000),
+    ok = wait_until_status(not_running, 50).
+
+%% A start retried from the same process, as from a shell, is refused while a
+%% failed preparation's cleanup holds the last start's lock (#258).
+start_retry_refused_while_cleanup_holds_lock_test(_Config) ->
+    {true, LockId} = rqm:get_queue_migrate_lock([node()]),
+    Self = self(),
+    Cleanup = spawn(fun() ->
+        true = global:set_lock(LockId, [node()], 0),
+        Self ! holding,
+        receive
+            stop -> global:del_lock(LockId, [node()])
+        end
+    end),
+    receive
+        holding -> ok
+    after 5000 -> ct:fail(cleanup_not_holding)
+    end,
+    true = global:del_lock(LockId, [node()]),
+    try
+        ?assertEqual(false, rqm:get_queue_migrate_lock([node()]))
+    after
+        Cleanup ! stop
+    end,
     ok = wait_until_status(not_running, 50).
 
 wait_until_status(Expected, 0) ->
