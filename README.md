@@ -2,6 +2,9 @@
 
 A RabbitMQ plugin for migrating mirrored classic queues to quorum queues in RabbitMQ 3.13.x clusters.
 
+> [!IMPORTANT]
+> The `main` branch documents unreleased changes. For the documentation that matches the plugin you run, open the [tag for your version](https://github.com/amazon-mq/rabbitmq-queue-migration/tags) (see [Releases](https://github.com/amazon-mq/rabbitmq-queue-migration/releases)). From 2.0.0, the `version` field of `GET /api/queue-migration/status` reports the version you run.
+
 ## Overview
 
 - Two-phase migration algorithm with message-by-message transfer
