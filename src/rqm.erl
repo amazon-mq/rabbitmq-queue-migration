@@ -47,6 +47,8 @@
     status/0,
     get_rollback_pending_migration_json/0,
     migration_running/0,
+    mark_rollback_completed/1,
+    end_rollback/2,
     start_migration_preparation_on_node/3,
     start_post_migration_restore_on_node/3,
     start_migration_on_node/5,
@@ -3042,6 +3044,68 @@ get_rollback_pending_migration_json() ->
             rabbit_json:encode(rqm_mgmt:migration_to_json_detail(Migration));
         {error, not_found} ->
             {error, not_found}
+    end.
+
+%% @doc Mark a migration rollback_completed, after the cluster has been
+%% restored from its snapshots. MigrationId is the id as
+%% get_rollback_pending_migration_json/0 and the HTTP API return it. Applies
+%% the same rule as the HTTP status endpoint (end_rollback/2), so a repeat
+%% returns {ok, unchanged}.
+-spec mark_rollback_completed(binary()) ->
+    {ok, changed | unchanged}
+    | {error, not_found | invalid_migration_id | {conflict, migration_status()}}.
+mark_rollback_completed(MigrationIdUrlEncoded) ->
+    case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
+        {ok, MigrationId} ->
+            case end_rollback(MigrationId, rollback_completed) of
+                {ok, Change, _Migration} ->
+                    {ok, Change};
+                {error, not_found} ->
+                    {error, not_found};
+                {error, {conflict, Status, _Running}} ->
+                    {error, {conflict, Status}}
+            end;
+        error ->
+            {error, invalid_migration_id}
+    end.
+
+%% @doc End a migration's pending rollback by marking it To. The HTTP status
+%% endpoint and mark_rollback_completed/1 both call this, so they apply one
+%% rule. A conflict also says whether a migration was running, so a caller
+%% can explain it without checking again.
+-spec end_rollback(term(), rollback_completed | rollback_skipped) ->
+    {ok, changed | unchanged, #queue_migration{}}
+    | {error, not_found}
+    | {error, {conflict, migration_status(), Running :: boolean()}}.
+end_rollback(MigrationId, To) ->
+    Running = rqm:migration_running(),
+    case rqm_db:transition_migration_status(MigrationId, rollback_end_from(To, Running), To) of
+        {error, {conflict, Status}} ->
+            {error, {conflict, Status, Running}};
+        Result ->
+            Result
+    end.
+
+%% A migration's rollback is marked completed or skipped only while no
+%% migration is running. While one runs, a rollback_pending migration's
+%% coordinator is still finishing and would overwrite the mark. With none
+%% running, a rollback_pending migration can be marked either way. One left
+%% in_progress or interrupted can also be marked rollback_completed: a cluster
+%% restored from a migration's snapshots has that migration's record as it was
+%% when the snapshot was taken. One left in_progress whose coordinator is
+%% gone, or interrupted, can also be marked rollback_skipped, to keep the
+%% cluster as it is (#246).
+rollback_end_from(_To, true) ->
+    [];
+rollback_end_from(rollback_completed, false) ->
+    [rollback_pending, in_progress, interrupted];
+rollback_end_from(rollback_skipped, false) ->
+    %% One left in_progress or interrupted is only known to be orphaned when
+    %% every node is up and connected: across a partition its coordinator may
+    %% still be running on the far side.
+    case rqm_checks:orphans_detectable(true) of
+        true -> [rollback_pending, in_progress, interrupted];
+        false -> [rollback_pending]
     end.
 
 %% Helper function to format migration ID for logging
