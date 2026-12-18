@@ -30,6 +30,16 @@ SPDX-License-Identifier: Apache-2.0
     </ul>
     <p>This page will refresh automatically every 5 seconds.</p>
   </div>
+<% } else if (status === 'unavailable') { %>
+  <div class="section">
+    <h2>Plugin is busy</h2>
+    <p>
+      The queue migration plugin did not report its state in time,
+      usually because it is in the middle of setting up its Mnesia
+      tables. Its HTTP API is temporarily unavailable.
+    </p>
+    <p>This page will refresh automatically every 5 seconds.</p>
+  </div>
 <% } else if (status === 'failed') { %>
   <div class="section">
     <h2>Plugin initialisation failed</h2>

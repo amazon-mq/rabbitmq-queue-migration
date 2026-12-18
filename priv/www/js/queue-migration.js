@@ -126,10 +126,11 @@ function rqm_show_conflict(req) {
 function rqm_render_init_status_if_applicable(req) {
     try {
         var data = JSON.parse(req.responseText);
-        if (data && (data.status === 'initializing' || data.status === 'failed')) {
+        if (data && (data.status === 'initializing' || data.status === 'unavailable' ||
+                     data.status === 'failed')) {
             var html = format('queue-migration-init-status', data);
             replace_content('main', html);
-            if (data.status === 'initializing') {
+            if (data.status !== 'failed') {
                 // Re-run the route every 5 seconds while the plugin is
                 // initialising. Skip the refresh if the user has navigated
                 // away to a different page. Setting the same hash again

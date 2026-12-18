@@ -70,7 +70,7 @@ init(Req, [EndpointType]) ->
 %% the init state. This single callback covers all routes that
 %% `dispatcher/0` registers.
 service_available(ReqData, {EndpointType, Context}) ->
-    case rqm_init_state:status_detail() of
+    case init_status_detail() of
         {ok, ready} ->
             {true, ReqData, {EndpointType, Context}};
         {ok, {not_ready, Detail}} when is_map(Detail) ->
@@ -81,6 +81,26 @@ service_available(ReqData, {EndpointType, Context}) ->
                 rabbit_json:encode(Detail), ReqData1
             ),
             {false, ReqData2, {EndpointType, Context}}
+    end.
+
+%% The init-state server answers from its state, but not while it is running
+%% a schema setup attempt, which can outlast the call's timeout, nor while it
+%% is not running, before the plugin has started it or after it stops. Report
+%% that as unavailable rather than failing the request.
+init_status_detail() ->
+    try
+        rqm_init_state:status_detail()
+    catch
+        exit:{Reason, _} when
+            Reason =:= timeout; Reason =:= noproc; Reason =:= shutdown; Reason =:= normal
+        ->
+            ?LOG_DEBUG("rqm: init state server did not answer (~tp); replying 503", [Reason]),
+            {ok,
+                {not_ready, #{
+                    status => <<"unavailable">>,
+                    version => rqm_util:plugin_version(),
+                    reason => <<"The plugin did not report its initialization state in time">>
+                }}}
     end.
 
 content_types_accepted(ReqData, {EndpointType, Context}) ->
