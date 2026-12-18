@@ -195,7 +195,10 @@ to_json(ReqData, {status_list, Context}) ->
 to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} = Context) ->
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
     Json = rabbit_json:encode(#{
-        migration => (migration_to_json_detail(Migration))#{orphaned => orphaned(Migration)},
+        migration => (migration_to_json_detail(Migration))#{
+            orphaned => orphaned(Migration),
+            failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
+        },
         queues => [queue_status_to_json(Q) || Q <- QueueStatuses]
     }),
     {Json, ReqData, {status_detail, Context}}.
@@ -808,7 +811,8 @@ rollback_end_conflict_reason(rollback_skipped, false, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
             "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
-            "or interrupted can be marked rollback_skipped.",
+            "or interrupted, or one an earlier plugin version left unfinished and this "
+            "version marked failed, can be marked rollback_skipped.",
             [Status]
         )
     );
@@ -816,8 +820,9 @@ rollback_end_conflict_reason(rollback_completed, false, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
             "The migration is ~ts. Only a migration that is rollback_pending, or one "
-            "left in_progress or interrupted by a snapshot restore, can be marked "
-            "rollback_completed.",
+            "left in_progress or interrupted by a snapshot restore, or one an earlier "
+            "plugin version left unfinished and this version marked failed, can be "
+            "marked rollback_completed.",
             [Status]
         )
     ).
@@ -852,6 +857,13 @@ acting_user(_Context) ->
 %% lost its coordinator (#246).
 orphaned(#queue_migration{} = Migration) ->
     rqm_db:is_unfinished(Migration) andalso rqm_checks:orphans_detectable(false).
+
+%% A migration the one-time fix of records left by an earlier plugin version
+%% marked failed (#365).
+failed_by_earlier_version_fix(#queue_migration{id = Id, status = failed}) ->
+    rqm_db:failed_by_earlier_version_fix(Id);
+failed_by_earlier_version_fix(#queue_migration{}) ->
+    false.
 
 conflict_reason(Status, Required, Action) ->
     rabbit_data_coercion:to_binary(

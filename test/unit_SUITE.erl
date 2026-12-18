@@ -31,6 +31,7 @@
     earlier_version_fix_second_boot_test/1,
     earlier_version_fix_concurrent_test/1,
     init_state_runs_earlier_version_fix_test/1,
+    earlier_version_fix_failed_can_end_rollback_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
@@ -899,6 +900,7 @@ groups() ->
             earlier_version_fix_second_boot_test,
             earlier_version_fix_concurrent_test,
             init_state_runs_earlier_version_fix_test,
+            earlier_version_fix_failed_can_end_rollback_test,
             init_state_creates_marker_table_when_cluster_whole_test
         ]},
         {migration_records, [], [
@@ -967,6 +969,10 @@ init_per_group(earlier_version_fix, Config) ->
     ]),
     {atomic, ok} = mnesia:create_table(queue_migration_meta, [
         {attributes, record_info(fields, queue_migration_meta)},
+        {ram_copies, [node()]}
+    ]),
+    {atomic, ok} = mnesia:create_table(queue_migration_status, [
+        {attributes, record_info(fields, queue_migration_status)},
         {ram_copies, [node()]}
     ]),
     Config;
@@ -6622,7 +6628,8 @@ status_endpoint_marks_rollback_test(_Config) ->
     ?assertEqual(
         <<
             "The migration is completed. Only a migration that is rollback_pending, in_progress "
-            "or interrupted can be marked rollback_skipped."
+            "or interrupted, or one an earlier plugin version left unfinished and this "
+            "version marked failed, can be marked rollback_skipped."
         >>,
         CompletedReason
     ),
@@ -9087,9 +9094,82 @@ init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
         ])
     end.
 
+%% A restore of snapshots taken before the upgrade brings back the record
+%% in_progress, and no marker, so the fix runs again and marks it failed. The
+%% operator can still mark it rollback_completed, or rollback_skipped; any
+%% other failed migration is finished, and gets 409.
+earlier_version_fix_failed_can_end_rollback_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    ok = meck:new(cowboy_req, [passthrough, no_link]),
+    ok = meck:expect(cowboy_req, read_body, fun(#{body := B} = R) -> {ok, B, R} end),
+    ok = meck:expect(cowboy_req, set_resp_body, fun(B, R) -> R#{resp => B} end),
+    ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, migration_running, 0, false),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
+    Post = fun(Id, Status) ->
+        Req = #{body => rabbit_json:encode(#{status => Status})},
+        Reply =
+            case rqm_mgmt:accept_status_update(rqm_util:format_migration_id(Id), Req, {s, ctx}) of
+                {true, #{resp := Body}, _} -> {200, Body};
+                {stop, #{code := Code, resp := Body}, _} -> {Code, Body}
+            end,
+        {element(1, Reply), rabbit_json:decode(element(2, Reply))}
+    end,
+    Detail = fun(Id) ->
+        Context = #context{impl = {migration_id, Id}},
+        {Json, _, _} = rqm_mgmt:to_json(req, {status_detail, Context}),
+        maps:get(<<"migration">>, rabbit_json:decode(Json))
+    end,
+    Restored = earlier_version_record(1, in_progress, undefined, undefined),
+    Kept = earlier_version_record(2, in_progress, undefined, undefined),
+    Other = earlier_version_record(3, failed, os:timestamp(), <<"queue failed">>),
+    _ = [ok = mnesia:dirty_write(M) || M <- [Restored, Kept, Other]],
+    {ok, {failed, _}} = rqm_db:fail_unfinished_from_earlier_version(),
+    RestoredId = Restored#queue_migration.id,
+    KeptId = Kept#queue_migration.id,
+    OtherId = Other#queue_migration.id,
+    ?assertMatch(
+        #{<<"status">> := <<"failed">>, <<"failed_by_earlier_version_fix">> := true},
+        Detail(RestoredId)
+    ),
+    ?assertMatch(#{<<"failed_by_earlier_version_fix">> := false}, Detail(OtherId)),
+    ?assertEqual(
+        {ok, changed}, rqm:mark_rollback_completed(rqm_util:format_migration_id(RestoredId))
+    ),
+    ?assertEqual(rollback_completed, migration_status(RestoredId)),
+    ?assertMatch(#{<<"failed_by_earlier_version_fix">> := false}, Detail(RestoredId)),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(KeptId, <<"rollback_skipped">>)),
+    ?assertEqual(rollback_skipped, migration_status(KeptId)),
+    %% Any other failed migration is finished.
+    {409, #{<<"status">> := <<"failed">>, <<"reason">> := Reason}} =
+        Post(OtherId, <<"rollback_completed">>),
+    ?assertNotEqual(nomatch, binary:match(Reason, <<"this version marked failed">>)),
+    ?assertMatch({409, _}, Post(OtherId, <<"rollback_skipped">>)),
+    ?assertEqual(
+        {error, {conflict, failed}},
+        rqm:mark_rollback_completed(rqm_util:format_migration_id(OtherId))
+    ),
+    ?assertEqual(failed, migration_status(OtherId)),
+    %% Nor while a migration runs.
+    Again = earlier_version_record(4, in_progress, undefined, undefined),
+    ok = mnesia:dirty_write(Again),
+    [#queue_migration_meta{value = Marker}] =
+        mnesia:dirty_read(queue_migration_meta, earlier_version_fix),
+    ok = mnesia:dirty_write(#queue_migration_meta{
+        key = earlier_version_fix,
+        value = Marker#{failed => [Again#queue_migration.id | maps:get(failed, Marker)]}
+    }),
+    ok = mnesia:dirty_write(Again#queue_migration{status = failed}),
+    ok = meck:expect(rqm, migration_running, 0, true),
+    ?assertMatch({409, _}, Post(Again#queue_migration.id, <<"rollback_completed">>)),
+    ?assertEqual(failed, migration_status(Again#queue_migration.id)).
+
 clear_earlier_version_fix_tables() ->
     {atomic, ok} = mnesia:clear_table(queue_migration),
     {atomic, ok} = mnesia:clear_table(queue_migration_meta),
+    {atomic, ok} = mnesia:clear_table(queue_migration_status),
     ok.
 
 earlier_version_record(N, Status, CompletedAt, Error) ->
