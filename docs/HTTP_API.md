@@ -80,6 +80,12 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/start/%2Ftest%2F%
 curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/check/%2Ftest%2F%E6%97%A5%E6%9C%AC%E8%AA%9E%26queue
 ```
 
+### Names that are not valid UTF-8
+
+A queue or virtual host name can hold bytes that are not valid UTF-8 when it was created through the management HTTP API, which takes names from percent-decoded URL path segments: for example `PUT /api/vhosts/caf%E9` creates a vhost whose name is the bytes `caf` followed by `0xE9`. AMQP 0-9-1 clients cannot create such names. JSON cannot carry them, so the plugin reads such a name as Latin-1 in its responses: queue and vhost names in status, `/check` and the all-vhosts check, and queue names in the start endpoint's `400` for unsynchronized queues. Each byte becomes one character, so the byte `0xE9` is shown as `é`.
+
+A converted name cannot be sent back. It is valid UTF-8 once converted, so a converted vhost name in a `/start` or `/check` URL, a converted queue name in `queue_names`, or one passed to `rabbitmqctl sync_queue`, names a different vhost or queue, or none: a queue named with the single byte `0xE9` and one named `é` in UTF-8 (`0xC3 0xA9`) both appear as `é`. The response does not mark which names were converted, and a link built from a converted name, such as the management UI's queue link, opens the UTF-8 queue. The single-vhost routes refuse a vhost name in the URL that is not valid UTF-8, so a vhost with such a name can only be checked with the all-vhosts check, and not migrated.
+
 ---
 
 ## Plugin Initialization States
