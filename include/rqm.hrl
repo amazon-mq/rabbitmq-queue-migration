@@ -141,6 +141,15 @@
     rollback_error
 }).
 
+%% Record for the plugin's cluster-wide markers, one per key. The value is a
+%% map, so what a marker records can change without changing the table. Key
+%% `earlier_version_fix` records that the one-time fix of migrations left
+%% unfinished by an earlier plugin version has run (#365).
+-record(queue_migration_meta, {
+    key :: atom() | '_',
+    value :: map() | '_'
+}).
+
 %% Type definitions
 -type snapshot_id() :: binary().
 -type volume_id() :: binary() | string().
