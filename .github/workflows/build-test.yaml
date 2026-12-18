@@ -73,6 +73,9 @@ jobs:
       - run: make --file ${{ github.workspace }}/integration-test.mk integration-test
       - name: Maybe collect RabbitMQ logs
         if: failure() || cancelled()
+        # Leave the upload step time to run within the 5 minutes a
+        # cancelled job is given.
+        timeout-minutes: 2
         run: |
           mkdir -p ${{ github.workspace }}/broker-logs
           for node in rmq0 rmq1 rmq2; do
