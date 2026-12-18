@@ -213,7 +213,7 @@ rabbitmq-plugins disable rabbitmq_queue_migration
 rabbitmq-plugins enable rabbitmq_queue_migration
 ```
 
-For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node.
+For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node. One that contains `noproc` usually means the plugin failed to start on that node at broker boot: see [While `unavailable`](#while-unavailable).
 
 See [Plugin Initialization](#plugin-initialization) for the full lifecycle of `initializing` and `failed` states.
 
@@ -309,7 +309,7 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
-If every request returns `unavailable`, the plugin may have failed to start on this node. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). Fix the cause, then disable and enable the plugin on that node as described under **Recovery** below.
+If every request returns `unavailable`, the plugin may have failed to start on this node during broker boot. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. Fix the cause, then disable and enable the plugin on that node as described under **Recovery** below. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 #### After `failed`
 
@@ -754,7 +754,7 @@ A restore returns the cluster to the moment this migration run started, after it
      -d '{"status":"rollback_completed"}' \
      http://localhost:15672/api/queue-migration/status/<migration_id>
    ```
-   Or, on a cluster node, mark it with `rabbitmqctl eval`, which returns `{ok,changed}`. The plugin must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, see [Plugin Initialization](#plugin-initialization).
+   Or, on a cluster node, mark it with `rabbitmqctl eval`, which returns `{ok,changed}`. The plugin must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](#plugin-initialization).
    ```bash
    rabbitmqctl eval 'rqm:mark_rollback_completed(<<"<migration_id>">>).'
    ```
