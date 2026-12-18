@@ -749,7 +749,7 @@ A restore returns the cluster to the moment this migration run started, after it
 1. **Stop RabbitMQ on all nodes**
 2. **Restore from snapshots** (EBS or tar - see [Snapshots Guide](SNAPSHOTS.md))
 3. **Restart RabbitMQ cluster**
-4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. If the snapshots were taken by a plugin version before 2.2.0 and the cluster now runs 2.2.0 or later, it reads `failed` instead: the [one-time fix](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) ran again on the restored cluster. Mark it `rollback_completed` all the same. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
+4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. If the snapshots were taken by a plugin version before 2.2.0 and the cluster now runs 2.2.0 or later, it reads `failed` instead once the plugin reports `ready`: the [one-time fix](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) runs again on the restored cluster before that. Mark it `rollback_completed` all the same; that works whether it reads `in_progress` or `failed`. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
    ```bash
    curl -u guest:guest -X POST -H 'Content-Type: application/json' \
      -d '{"status":"rollback_completed"}' \

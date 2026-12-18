@@ -3097,7 +3097,8 @@ mark_rollback_completed(MigrationIdUrlEncoded) ->
 end_rollback(MigrationId, To) ->
     Running = rqm:migration_running(),
     From = rollback_end_from(To, Running) ++ earlier_version_fix_from(MigrationId, Running),
-    case rqm_db:transition_migration_status(MigrationId, From, To) of
+    Result0 = rqm_db:transition_migration_status(MigrationId, From, To),
+    case retry_if_fixed_meanwhile(Result0, MigrationId, From, To, Running) of
         {error, {conflict, Status}} ->
             {error, {conflict, Status, Running}};
         Result ->
@@ -3137,6 +3138,22 @@ earlier_version_fix_from(MigrationId, false) ->
         true -> [failed];
         false -> []
     end.
+
+%% The one-time fix may have marked the migration failed after From was
+%% built, for example on a cluster just restored from snapshots taken before
+%% the upgrade. It writes the marker in the same transaction, and the marker
+%% does not change afterwards, so read it again and repeat the transition
+%% once.
+retry_if_fixed_meanwhile({error, {conflict, failed}} = Conflict, MigrationId, From, To, Running) ->
+    case
+        not lists:member(failed, From) andalso
+            earlier_version_fix_from(MigrationId, Running) =:= [failed]
+    of
+        true -> rqm_db:transition_migration_status(MigrationId, From ++ [failed], To);
+        false -> Conflict
+    end;
+retry_if_fixed_meanwhile(Result, _MigrationId, _From, _To, _Running) ->
+    Result.
 
 %% Helper function to format migration ID for logging
 %% Extracts timestamp from {Timestamp, Node} tuple and formats as string
