@@ -105,7 +105,7 @@ A converted name cannot be sent back. It is valid UTF-8 once converted, so a con
 
 ## Plugin Initialization States
 
-The plugin sets up its Mnesia tables asynchronously when the broker starts. Until that setup completes, every endpoint listed below returns `503 Service Unavailable` with a JSON body identifying the plugin's init state. Callers must be prepared to handle 503 from any endpoint, including the status endpoints, until the plugin reports `ready`.
+The plugin sets up its Mnesia tables asynchronously when the broker starts, and from 2.2.0 then runs the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Until both complete, every endpoint listed below returns `503 Service Unavailable` with a JSON body identifying the plugin's init state. Callers must be prepared to handle 503 from any endpoint, including the status endpoints, until the plugin reports `ready`.
 
 ### `503` body while the plugin is initialising
 
@@ -119,7 +119,7 @@ The plugin sets up its Mnesia tables asynchronously when the broker starts. Unti
 }
 ```
 
-The plugin is still attempting to set up its tables. The retry budget is 10 attempts of 30 seconds each (5 minutes total). Subsequent requests may succeed once the plugin transitions to `ready`. Callers can poll any endpoint until they receive a 2xx response.
+The plugin is still attempting to set up its tables, or to run the one-time fix. The retry budget is 10 attempts of 30 seconds each (5 minutes total). Subsequent requests may succeed once the plugin transitions to `ready`. Callers can poll any endpoint until they receive a 2xx response.
 
 ### `503` body when the plugin failed to initialise
 
@@ -149,7 +149,7 @@ The same `failed` body, with `attempts` and `max_attempts` both 1, is returned w
 }
 ```
 
-The plugin did not answer within 5 seconds, usually because it is in the middle of a table setup attempt. Retry the request.
+The plugin did not answer within 5 seconds, usually because it is in the middle of a setup attempt. Retry the request.
 
 ---
 

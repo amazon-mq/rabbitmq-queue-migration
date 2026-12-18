@@ -296,11 +296,11 @@ How to recover depends on your cluster's `cluster_partition_handling` strategy a
 
 **Symptom:** Every request to `/api/queue-migration/*` returns `503 Service Unavailable` with a JSON body whose `status` field is `initializing`, `unavailable` or `failed`.
 
-**Why this happens:** Starting in plugin version 1.1.0, the plugin's Mnesia table setup runs asynchronously after the broker starts so that table-setup failures cannot abort broker boot. Until the tables are ready, the plugin's HTTP routes return 503. See [HTTP API: Plugin Initialization States](HTTP_API.md#plugin-initialization-states) for the response contract.
+**Why this happens:** Starting in plugin version 1.1.0, the plugin's Mnesia table setup runs asynchronously after the broker starts so that table-setup failures cannot abort broker boot. Until the tables are ready, and, from 2.2.0, the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) has run, the plugin's HTTP routes return 503. See [HTTP API: Plugin Initialization States](HTTP_API.md#plugin-initialization-states) for the response contract.
 
 #### While `initializing`
 
-The plugin is still attempting to create and load its Mnesia tables. The retry budget is 10 attempts of 30 seconds each, totalling 5 minutes. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
+The plugin is still attempting to create and load its Mnesia tables, or, once they are loaded, to run the one-time fix of records left by an earlier version. The retry budget is 10 attempts of 30 seconds each, totalling 5 minutes. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
 
 The most common reasons for the plugin to spend time in `initializing`:
 
@@ -309,15 +309,15 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 #### While `unavailable`
 
-The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
+The plugin did not report its state within 5 seconds, usually because a setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
 #### After `failed`
 
-The plugin exhausted its retry budget without ever loading its tables, or failed to start at all. Common causes:
+The plugin exhausted its retry budget without completing a setup attempt (loading its tables, then running the one-time fix of records left by an earlier version), or failed to start at all. Common causes:
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
 2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`.
-3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[error] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
+3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[warning] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
 4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` points to the broker log. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 **Recovery:** Once the underlying issue is resolved (peer replicas are reachable, schema is consistent, etc.), retry initialisation by running:
@@ -389,7 +389,7 @@ The first line is also logged for handled queue failures; the reason after it id
 
 The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
 
-Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version).
+Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Such a record needs no status change, and cannot be marked `rollback_completed` or `rollback_skipped`; the plugin does not know whether it was rolled back, so check only its queues, as in step 4 below.
 
 **Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.
 
