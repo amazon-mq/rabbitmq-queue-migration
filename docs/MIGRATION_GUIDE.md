@@ -70,19 +70,19 @@ The plugin creates the final quorum queue under the original queue name, which i
 
 ### Fast Path for Empty Queues
 
-A queue with zero messages skips the two-phase process entirely: the plugin creates the final quorum queue directly, copies its bindings, and deletes the classic queue. With no messages to transfer, this is significantly faster.
+A queue with zero messages skips the two-phase process entirely: the plugin deletes the classic queue, declares the final quorum queue under the same name, and adds the bindings back. If that declare fails, no queue is left under the original name (see [Recovering a Failed Queue](TROUBLESHOOTING.md#recovering-a-failed-queue)). With no messages to transfer, this is significantly faster.
 
 ---
 
 ## Connection Handling During Migration
 
-When a migration starts, the plugin suspends all non-HTTP listeners (AMQP, MQTT, STOMP) and closes existing client connections of every protocol: AMQP 0-9-1, AMQP 1.0, MQTT and Web MQTT, STOMP and Web STOMP, and RabbitMQ Stream. It waits up to ten seconds for them to close, and logs an error if some are still open. This is broker-wide, not limited to the vhost being migrated: every vhost is affected. Suspending listeners keeps publishers and consumers off the migrating queues so that message counts stay accurate. The HTTP API stays available throughout so you can monitor progress.
+When a migration starts, the plugin suspends every listener except the management HTTP API's (and inter-node clustering), and closes existing client connections of every protocol: AMQP 0-9-1, AMQP 1.0, MQTT and Web MQTT, STOMP and Web STOMP, and RabbitMQ Stream. It waits up to ten seconds for them to close, and logs an error if some are still open. The suspended listeners include AMQP, MQTT and STOMP, and also the HTTP-based Prometheus, Web MQTT and Web STOMP listeners. This is broker-wide, not limited to the vhost being migrated: every vhost is affected. Suspending listeners keeps publishers and consumers off the migrating queues so that message counts stay accurate. The HTTP API stays available throughout so you can monitor progress.
 
 When the migration ends, all listeners are restored automatically and clients can reconnect. Messages and bindings are preserved; the only change is that the migrated queues are now quorum queues.
 
 If the node coordinating the migration stops before the migration ends, each other node resumes its own listeners once the queues already given to it have finished migrating. A node that loses its connection to the coordinator keeps its listeners suspended while the coordinator may still be running; it resumes them only if the coordinator turns out to have stopped, or stays out of reach for five minutes. A node that is being drained keeps its listeners suspended. The migration itself is left unfinished; see [Troubleshooting](TROUBLESHOOTING.md).
 
-Because the entire broker goes offline to non-HTTP clients, plan a maintenance window. Clients with automatic reconnection will recover on their own once listeners are restored, but test that behavior before running a production migration.
+Because the broker stops accepting connections from every client except the management HTTP API, plan a maintenance window. Clients with automatic reconnection will recover on their own once listeners are restored, but test that behavior before running a production migration.
 
 ### The HTTP API stays available
 
@@ -118,7 +118,7 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
 
-This returns the total queues in the vhost, the compatible queues eligible for migration, the unsuitable queues with their reasons, and the system check results.
+This returns counts of the vhost's mirrored classic queues (narrowed by `queue_names` if given, but not by `batch_size` or skipping) and of how many of them are compatible, lists only the unsuitable queues with their reasons, and returns the system check results.
 
 ---
 

@@ -39,7 +39,7 @@ See [OSS 3.13.7 Known Issues](docs/OSS_313_KNOWN_ISSUES.md) for details.
 
 ### Message TTL
 
-Message TTL is the most common cause of a failed, rolled-back migration, and it takes two forms.
+Message TTL is the most common cause of a failed migration, and it takes two forms.
 
 > [!WARNING]
 > **This plugin cannot detect per-message TTL set by publishers.** Messages with the `expiration` property may expire during migration, causing a `message_count_mismatch` failure. This is especially common on dead-letter and `_error` queues.

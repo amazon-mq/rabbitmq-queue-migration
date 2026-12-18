@@ -103,7 +103,7 @@ curl -u guest:guest \
 
 ## Interrupting a Migration
 
-Stop a running migration gracefully. In-flight queues finish; queues not yet started are marked `skipped` with reason `interrupted`, and the migration ends with status `interrupted`. See [Interrupt Migration](HTTP_API.md#interrupt-migration).
+Stop a running migration gracefully. In-flight queues finish. If they all succeed, queues not yet started are marked `skipped` with reason `interrupted`, and the migration ends with status `interrupted` (or `completed` if every remaining queue was already in flight); if one fails, the migration ends `rollback_pending`. See [Interrupt Migration](HTTP_API.md#interrupt-migration).
 
 ```bash
 curl -u guest:guest -X POST \
@@ -157,25 +157,7 @@ Repeat until all queues are migrated. If a batch fails and ends `rollback_pendin
 
 ### Workflow 3: Resume After Interruption
 
-Wait for the interrupted migration to finish, check how it ended, then start a new migration; idempotency ensures completed queues are skipped:
-
-```bash
-# Step 1: Wait until the overall status reports "not_running". An interrupted
-# migration holds the migration lock until it has fully finished, and a start
-# before then is refused with 400.
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status
-
-# Step 2: Check what was completed. Continue only if the migration ended
-# "interrupted": a queue that was in flight can still fail, which leaves the
-# migration "rollback_pending" (see TROUBLESHOOTING.md, Rollback and Recovery).
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status/<migration_id>
-
-# Step 3: Start a new migration to pick up the rest
-curl -u guest:guest -X POST \
-  http://localhost:15672/api/queue-migration/start
-```
+Wait for the interrupted migration to finish, check how it ended and continue only if it ended `interrupted`, then start a new migration with the same vhost and request body; idempotency ensures completed queues are skipped. If it ended `rollback_pending`, first recover each failed queue (see [Recovering a Failed Queue](TROUBLESHOOTING.md#recovering-a-failed-queue)). The script in [Migration Interrupted](TROUBLESHOOTING.md#migration-interrupted) does all of this and stops on any error.
 
 An interrupted migration does not block the next one. If a queue failed before the interrupt took effect, the migration ends `rollback_pending` instead; mark it `rollback_skipped` before Step 2:
 

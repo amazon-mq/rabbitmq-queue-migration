@@ -313,12 +313,16 @@ curl -u guest:guest http://localhost:15672/api/shovels
 
 **Note:** This is fixed in RabbitMQ 4.1.x and later via [rabbitmq/rabbitmq-server#15229](https://github.com/rabbitmq/rabbitmq-server/pull/15229). On RabbitMQ 3.13.x this fix must be backported manually. Amazon MQ for RabbitMQ includes this fix.
 
-**Solution:** Plugin has automatic retry (10 attempts). If still failing:
-```bash
-# Restart shovel plugin
-rabbitmq-plugins disable rabbitmq_shovel
-rabbitmq-plugins enable rabbitmq_shovel
-```
+**Solution:** The plugin retries creating each shovel (up to 10 attempts, and a second round of up to 10 if the new shovel does not start), so the first line alone is not a failure. The second line is final: that queue is marked failed and the migration ends `rollback_pending`. Then:
+
+1. Wait until `GET /api/queue-migration/status` reports `not_running`. Other queues can still be migrating on that node, and restarting the shovel plugin before then interrupts their shovels.
+2. Restart the shovel plugin on the node that logged the failure:
+   ```bash
+   rabbitmq-plugins disable rabbitmq_shovel
+   rabbitmq-plugins enable rabbitmq_shovel rabbitmq_shovel_management
+   ```
+   Disabling `rabbitmq_shovel` also disables `rabbitmq_shovel_management`, which depends on it, so enable both again. It also stops every other shovel on that node, including ones that are not part of the migration, until the plugin is enabled again.
+3. Follow [Rollback and Recovery](#rollback-and-recovery) for the failed queue before starting another migration.
 
 #### 2. Worker Process Crashed
 
@@ -347,7 +351,7 @@ The migration is reported this way only while every cluster node is running and 
 
 **Symptom:** Shovels created but no message transfer
 
-**Solution:** Check network connectivity between the cluster nodes, including the inter-node (distribution) ports, and review firewall rules. Migration shovels use direct connections inside the broker (`amqp:///<URL-encoded vhost>`, for example `amqp:///%2F`), not the AMQP port. The plugin suspends every listener except the HTTP(S) and clustering listeners for the whole migration, so a closed AMQP port 5672 is expected while a migration runs.
+**Solution:** Check network connectivity between the cluster nodes, including the inter-node (distribution) ports, and review firewall rules. Migration shovels use direct connections inside the broker (`amqp:///<URL-encoded vhost>`, for example `amqp:///%2F`), not the AMQP port. The plugin suspends every listener except the management HTTP API's and the clustering listener for the whole migration, so closed AMQP (5672), Prometheus (15692), Web MQTT and Web STOMP ports are expected while a migration runs.
 
 ---
 
@@ -381,7 +385,7 @@ curl -u guest:guest \
 
 **Cause:** The destination queue ended up with fewer (or more) messages than the source, by more than the configured tolerance. On a large under-delivery the usual culprit is message expiry from a TTL, most often on a dead-letter or `_error` queue. This has two forms: publisher-set per-message TTL (the `expiration` property), and a queue-level TTL whose stamped expiry survives even after you delete the `message-ttl` policy or `x-message-ttl` argument. If you cleared a TTL policy before migrating and the check then passed, this is very likely your cause: see [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
 
-**Solution:** See [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md#the-message_count_mismatch-error) for how to read the numbers, confirm the cause, and re-run with an appropriate `tolerance` (or drain the queue first). Before re-running, mark the failed `rollback_pending` migration `rollback_skipped` (see [Partial Migration Recovery](#partial-migration-recovery)). Do not raise the tolerance to force a migration through when you cannot explain the missing messages.
+**Solution:** See [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md#the-message_count_mismatch-error) for how to read the numbers, confirm the cause, recover the failed queue and its `tmp_<timestamp>_<queue name>` queue, and then, if the queue failed in phase one, re-run with an appropriate `tolerance` (or drain the queue first). Before re-running, mark the failed migration `rollback_skipped` (see [Recovering a Failed Queue](#recovering-a-failed-queue)). A re-run does not recover the failed queue for you, and `tolerance` applies to every queue in the run. Do not raise the tolerance to force a migration through when you cannot explain the missing messages.
 
 #### 2. Shovel Transfer Failed
 
@@ -398,31 +402,131 @@ curl -u guest:guest \
 **Cause:** User manually interrupted migration via the interrupt endpoint
 
 **What Happens:**
-- Queues actively migrating complete normally
-- Queues not yet started are marked "skipped" with reason "interrupted"
-- Original classic queues remain for skipped queues
+- Queues actively migrating finish; they can still fail
+- Queues not yet started are marked "skipped" with reason "interrupted" when the migration ends `interrupted`. If a queue that was in flight fails instead, the migration ends `rollback_pending` and the queues that had not started keep their earlier status (`pending`), except that one a worker had just picked up can be left `in_progress` with nothing done to it; treat it like `pending`
+- Original classic queues remain for queues that were not started
 - Completed queues remain as quorum queues
 
-**Recovery:**
+**Recovery:** start a new migration with the same vhost and request body as the interrupted one; idempotency skips the queues already migrated. The script below does that. It reads the vhost from the migration record, and it starts nothing unless the migration really ended `interrupted`. Set:
+
+- `MIGRATION_ID`: the `id` the start returned, also listed by `GET /api/queue-migration/status`.
+- `START_BODY`: the interrupted migration's request body, or `'{}'` if it was started without one. The status API keeps only its `skip_unsuitable_queues` and `tolerance`; a `tolerance` of `100.0` can also mean it ran with `allow_message_ttl: true`. Every option it ran with is in the INFO log line `rqm: starting migration <start time in ms> for vhost <vhost> with options: ...`, written on the node named in `display_id` at the time shown in `started_at`. The values there are Erlang terms. To turn them into JSON, write atoms such as `smallest_first` and binaries such as `<<"quorum">>` as strings, `[<<"a">>]` as `["a"]`, and leave out any option logged as `undefined`: never send `null`, which is refused with `400`.
+
+Two things to expect from the new start:
+
+- **With `batch_size`, the same body migrates a new batch.** It picks up to `batch_size` of the queues still to migrate, in `batch_order`, not the rest of the interrupted batch. To migrate exactly the queues the interrupt skipped, send them as `queue_names` instead (with no `batch_size`). This lists them:
+
+  ```bash
+  curl -s -u guest:guest http://localhost:15672/api/queue-migration/status/<migration_id> |
+    jq -c '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted")) | .resource.name]'
+  ```
+- **It must pass the leader balance check.** When 10 or more queues remain, the start checks that their leaders are balanced across the nodes, and the queues an interrupt leaves behind often are not. A start refused with `400` and `Queue leaders are imbalanced` needs the leaders re-balanced:
+  1. Confirm every mirror is synchronized first (`rabbitmqctl list_queues -p <vhost> name slave_pids synchronised_slave_pids`). A leader moved onto an unsynchronized mirror loses the messages that mirror lacks.
+  2. Re-balance with an anchored pattern that matches the decoded vhost name, for example `rabbitmq-queues rebalance classic --vhost-pattern '^/$'`. An unanchored `'/'` matches every vhost whose name contains a slash.
+  3. The moved queues come back with unsynchronized mirrors, which the start refuses (or skips, with `skip_unsuitable_queues`). Run `rabbitmqctl sync_queue -p <vhost> <queue>` on each moved queue that holds messages (see [Unsynchronized Mirrored Queues](#4-unsynchronized-mirrored-queues)), then run the script again.
+
+  One re-balance may still not satisfy the check, which needs the most leaders on a node to be at most 1.6 times the fewest. A re-balance aims only for an even share per node, so 10 leaders split 5/4/1 become 4/4/2, and the start can still be refused.
+
 ```bash
-# Repeat until the overall status reports "not_running". An interrupted
+#!/usr/bin/env bash
+# Requires bash, curl and jq. Run it as a script (bash resume.sh), not pasted
+# into an interactive shell: it exits on the first error.
+set -euo pipefail
+
+# Set these first.
+MIGRATION_ID=''   # the interrupted migration's id
+START_BODY=''     # its request body, for example '{"batch_size": 50}'; '{}' if it had none
+AUTH='guest:guest'
+API='http://localhost:15672/api/queue-migration'
+WAIT_MINUTES=60   # longer than max_migration_duration_ms, 45 minutes by default
+
+: "${MIGRATION_ID:?set MIGRATION_ID}" "${START_BODY:?set START_BODY}"
+if ! jq -e 'type == "object"' <<<"$START_BODY" >/dev/null 2>&1; then
+  echo "START_BODY is not a JSON object" >&2
+  exit 1
+fi
+
+OUT=$(mktemp)
+trap 'rm -f "$OUT"' EXIT
+
+# Calls the API and prints the response body. On an HTTP status of 400 or more
+# it prints the body to stderr and fails. Works with any curl version.
+api() {
+  local code
+  code=$(curl -sS -o "$OUT" -w '%{http_code}' -u "$AUTH" "$@")
+  if [ "$code" -ge 400 ]; then
+    echo "HTTP $code: $(cat "$OUT")" >&2
+    return 1
+  fi
+  cat "$OUT"
+}
+
+# Fail at once on a wrong id.
+api "$API/status/$MIGRATION_ID" >/dev/null
+
+# Wait until the overall status reports "not_running". An interrupted
 # migration holds the migration lock until it has fully finished, and a start
 # before then is refused with 400.
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status
+DEADLINE=$((SECONDS + WAIT_MINUTES * 60))
+while :; do
+  OVERALL=$(api "$API/status" | jq -r .status)
+  echo "overall status: $OVERALL"
+  [ "$OVERALL" = not_running ] && break
+  if [ "$SECONDS" -ge "$DEADLINE" ]; then
+    echo "A migration is still running after $WAIT_MINUTES minutes: run this again later" >&2
+    exit 1
+  fi
+  sleep 5
+done
 
-# Do not continue if the migration ended "rollback_pending": a queue that was
-# in flight can still fail after an interrupt. See Rollback and Recovery below.
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status/<migration_id>
+DETAILS=$(api "$API/status/$MIGRATION_ID")
+STATUS=$(jq -r .migration.status <<<"$DETAILS")
+COMPLETED_AT=$(jq -r .migration.completed_at <<<"$DETAILS")
+ERROR=$(jq -c .migration.error <<<"$DETAILS")
+DISPLAY_ID=$(jq -r .migration.display_id <<<"$DETAILS")
+VHOST=$(jq -r '.migration.vhost | @uri' <<<"$DETAILS")   # %2F for "/"
+SKIPPED_BY_INTERRUPT=$(jq \
+  '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted"))] | length' \
+  <<<"$DETAILS")
 
-# Start new migration for remaining queues
-# Idempotency ensures already-migrated queues are skipped
-curl -u guest:guest -X POST \
-  http://localhost:15672/api/queue-migration/start
+case "$STATUS" in
+  interrupted)
+    if [ "$COMPLETED_AT" = null ]; then
+      echo "Migration $DISPLAY_ID stopped without finishing. Check the logs of the" \
+        "node named in it, that the listeners are back, and its snapshots" >&2
+      exit 1
+    fi
+    # A migration that ends interrupted has an error-free record and at least
+    # one queue skipped by the interrupt.
+    if [ "$ERROR" != null ] || [ "$SKIPPED_BY_INTERRUPT" -eq 0 ]; then
+      echo "Migration $DISPLAY_ID reads interrupted but did not end that way" \
+        "(error: $ERROR). Check how it ended before starting again" >&2
+      exit 1
+    fi
+    echo "Resuming $DISPLAY_ID with $START_BODY"
+    api -X POST -H 'Content-Type: application/json' -d "$START_BODY" "$API/start/$VHOST"
+    echo
+    ;;
+  completed)
+    echo "Migration completed: every remaining queue was already in flight, so nothing from it is left to resume"
+    ;;
+  rollback_pending)
+    echo "Migration ended rollback_pending: recover each failed queue first (see Rollback and Recovery)" >&2
+    exit 1
+    ;;
+  failed)
+    echo "Migration failed (error: $ERROR): see Migration Failures" >&2
+    exit 1
+    ;;
+  *)
+    echo "Unexpected status '$STATUS' for migration $MIGRATION_ID" >&2
+    exit 1
+    ;;
+esac
 ```
 
-If the migration ended `rollback_pending` instead, see [Rollback and Recovery](#rollback-and-recovery).
+
+If the migration ended `rollback_pending` instead, see [Rollback and Recovery](#rollback-and-recovery); if it ended `failed`, see [Migration Failures](#migration-failures).
 
 ---
 
@@ -513,34 +617,71 @@ vm_memory_high_watermark.relative = 0.6
 **Scenario:** Migration failed with status `rollback_pending` (rare edge case)
 
 **What Happens:**
-- Migration status set to `rollback_pending`
+- Migration status set to `rollback_pending`. It stays there until you mark it `rollback_completed` (after a restore) or `rollback_skipped` (after recovering in place), and until then no other migration can start and `GET /api/queue-migration/rollback-pending` keeps returning it with its snapshot list
 - Failed queue marked with error details
-- Shovels cleaned up automatically; the cleanup can finish shortly after the status changes, and the migration keeps its lock until it has (wait for `not_running`)
-- Destination quorum queues remain (not automatically deleted)
-- Classic queues remain with original data
+- A failed queue's migration shovels are normally deleted, but one can be left behind (see [Recovering a Failed Queue](#recovering-a-failed-queue)). The cleanup can finish shortly after the status changes, and the migration keeps its lock until it has (wait for `not_running`)
+- Listeners are resumed when the migration ends, so clients reconnect and carry on. The snapshots are kept
+- Queues that completed are quorum queues. A failed queue is left part-way
 
 **Current State:**
 - Automatic rollback is not implemented in this plugin
-- Manual intervention required to clean up
+- Manual intervention required: either restore from snapshots, or recover each failed queue in place. Decide quickly, because clients are back
 
-**Manual Recovery:**
+**Restore from snapshots:**
 
-Since automatic rollback is not implemented in this plugin, the safest recovery method is to restore from snapshots:
+A restore returns the cluster to the moment this migration run started, after it closed client connections. Know what that undoes before you choose it:
+
+- **Only this run.** A run that ends `completed` or `interrupted` deletes its snapshots unless `cleanup_snapshots_on_success` is `false`, so queues migrated by earlier runs, such as earlier batches, stay quorum queues. With `snapshot_mode = none` there are no snapshots at all.
+- **Everything clients did since.** The listeners resumed when the migration ended, so a restore redelivers every message consumed since the run started and loses every message published since, in every vhost. If you may restore, stop clients as soon as the migration ends `rollback_pending`.
 
 1. **Stop RabbitMQ on all nodes**
 2. **Restore from snapshots** (EBS or tar - see [Snapshots Guide](SNAPSHOTS.md))
 3. **Restart RabbitMQ cluster**
-4. **Mark the migration `rollback_completed`** with `POST /api/queue-migration/status/<migration_id>` and the body `{"status": "rollback_completed"}` (see [HTTP API](HTTP_API.md#authentication)). Until a `rollback_pending` migration is marked, no other migration can start
+4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
+   ```bash
+   curl -u guest:guest -X POST -H "Content-Type: application/json" \
+     -d '{"status":"rollback_completed"}' \
+     http://localhost:15672/api/queue-migration/status/<migration_id>
+   ```
 5. **Fix the issue that caused failure**
 6. **Start new migration when ready**
 
-**Why snapshot restore is recommended:**
-- Migration state is complex (some queues completed, some failed at different phases)
-- Failed queues may have temporary queues with `tmp_<timestamp>_` prefix
-- Classic queues may have been deleted during phase 1
-- Manual cleanup is error-prone and risks data loss
+**When to prefer a snapshot restore:**
+- Several queues failed, or you cannot tell how a queue was left
+- A failed queue's message order matters, and you cannot stop its clients while you recover it
+- Clients were stopped as soon as the migration failed, so a restore loses nothing they did
+
+Neither path is free of duplicates once clients have reconnected: recovering a queue in place can leave duplicates in it, and a restore redelivers what was consumed.
 
 **Note:** Automatic rollback is a feature of Amazon MQ for RabbitMQ and is not planned for this open-source plugin. For tar snapshot restoration, see `priv/tools/restore_snapshot_test.sh` as a starting point.
+
+---
+
+### Recovering a Failed Queue
+
+Recover every failed queue before you start another migration: a re-run never touches a failed queue's temporary quorum queue, `tmp_<timestamp>_<queue name>`. In the API paths below, percent-encode the vhost and every name, for example `%2F` for `/`.
+
+**Find out how the queue was left.** The plugin logs its phases only at debug level, so look at which queues exist, with `rabbitmqctl list_queues -p <vhost> name type messages_ready messages_unacknowledged`, and at the name of any leftover shovel (`_p1` is phase one, `_p2` phase two):
+
+- **The classic queue still exists:** it failed in phase one, moving its messages to the temporary queue.
+- **A quorum queue exists under the original name:** it failed in phase two, moving the messages from the temporary queue to the final queue.
+- **No queue exists under the original name:** the final quorum queue could not be declared, and the queue's error contains `Cannot declare quorum`. Either an empty queue's classic queue was already deleted, or phase two failed to declare the final queue.
+
+Then:
+
+1. **Make sure no migration shovel is left, for every failed queue.** List `GET /api/parameters/shovel/<vhost>` and look for `migration_<queue name>_p1` or `migration_<queue name>_p2`. Delete one with `DELETE /api/parameters/shovel/<vhost>/<shovel name>`, for example `DELETE /api/parameters/shovel/%2F/migration_orders_p1`. If `rabbitmq_shovel_management` is enabled, also check `GET /api/shovels/<vhost>`: it is the only place a shovel that is still running without its parameter shows up, and the `DELETE` cannot stop that one. Stop it by restarting the shovel plugin, as in [Shovel Creation Failed](#1-shovel-creation-failed). Do not go on while a shovel is left: a `_p1` shovel keeps moving messages from the classic queue into the temporary queue, and once that queue is deleted the shovel discards them as unroutable.
+2. **Save, then remove, the temporary queue's bindings.** Save them first (`GET /api/queues/<vhost>/<temporary queue name>/bindings`), because you need them if no queue is left under the original name. They are copies of the original queue's bindings (not its default-exchange routing), so while they exist the temporary queue receives a copy of every message routed through them.
+3. **Then, depending on how the queue was left:**
+   - **Classic queue exists (phase one).** Every message in the temporary queue must go back to the classic queue: the ones moved before the failure, and any a leftover `_p1` shovel moved later. Some can be duplicates of messages routed to both queues after the listeners resumed. Move them all back, for example with a shovel, then delete the temporary queue. Their order is not kept: these messages were the head of the queue, and they land behind any published since. If order matters, stop the queue's clients, move the classic queue's remaining messages to the end of the temporary queue, then move everything back; or restore from snapshots. A re-run migrates the classic queue again.
+   - **Quorum queue under the original name exists (phase two).** The temporary queue can still hold messages that never reached the final queue: all of them if the shovel never started, the rest if it stopped part-way, and those it had checked out, which return when the shovel is deleted. Check its total count (ready plus unacknowledged) once step 1 is done. Move anything left into the quorum queue, accepting that some can be duplicates, and only then delete the temporary queue. A re-run skips the queue, because it is now a quorum queue.
+   - **No queue under the original name.** Declare it as a quorum queue with the original queue's arguments, `x-queue-type` set to `quorum` and the classic-only ones left out (see [Automatic Argument Conversion](MIGRATION_GUIDE.md#automatic-argument-conversion)). Take the arguments from a definitions export made before the migration: the API does not return the plugin's stored copy. Recreate its bindings from those saved in step 2, or from the export if there is no temporary queue. Then move any messages in the temporary queue into it, and delete the temporary queue.
+4. **Close the migration record.** Once every failed queue is recovered, mark the migration `rollback_skipped`, either with the **Keep Cluster As Is (Skip Rollback)** button on its details page in the management UI, or with the HTTP API. Until then no other migration can start.
+   ```bash
+   curl -u guest:guest -X POST -H "Content-Type: application/json" \
+     -d '{"status": "rollback_skipped"}' \
+     http://localhost:15672/api/queue-migration/status/<migration_id>
+   ```
+   Its snapshots must not be used afterwards: restoring from them would undo the next migration. They are not deleted automatically, and `GET /api/queue-migration/rollback-pending` no longer lists them. Delete them once you are sure you will not restore from them: in `ebs` mode they are tagged `rabbitmq-queue-migration:purpose=pre-migration` (see [Snapshots](SNAPSHOTS.md)); in `tar` mode they are the archives the migration's details list.
 
 ---
 
@@ -556,31 +697,24 @@ Since automatic rollback is not implemented in this plugin, the safest recovery 
 
 If only a few queues failed:
 1. Investigate the failure cause (check error field in queue status)
-2. Fix the underlying issue
-3. Mark the failed migration `rollback_skipped`, either with the **Keep Cluster As Is (Skip Rollback)** button on its details page in the management UI, or with the HTTP API:
-   ```bash
-   curl -u guest:guest -X POST -H "Content-Type: application/json" \
-     -d '{"status": "rollback_skipped"}' \
-     http://localhost:15672/api/queue-migration/status/<migration_id>
-   ```
-   While a migration is `rollback_pending`, no other migration can start. Skipping the rollback means its snapshots must not be used afterwards: restoring from them would undo the next migration.
+2. Recover each failed queue and mark the migration `rollback_skipped` (see [Recovering a Failed Queue](#recovering-a-failed-queue))
+3. Fix the underlying issue
 4. Start a new migration - idempotency ensures already-migrated queues are skipped
 
-**Note:** A new migration does not recover the failed queues. A queue that failed may be left in an inconsistent state: its messages may be in a temporary quorum queue named `tmp_<timestamp>_<queue name>`, and its classic queue may already be deleted, in which case no later migration selects it. Check each failed queue in the migration's details, and move any messages left in its temporary queue back by hand (for example with a shovel) before deleting the temporary queue.
-
-**Note:** A skipped migration's snapshots are not deleted automatically, and `GET /api/queue-migration/rollback-pending` no longer lists them. Delete them once you are sure you will not restore from them: in `ebs` mode they are tagged `rabbitmq-queue-migration:purpose=pre-migration` (see [Snapshots](SNAPSHOTS.md)); in `tar` mode they are the archives the migration's details list.
+**Note:** A queue left as a classic queue is migrated again. A queue that is now a quorum queue, including one you declared, is not retried.
 
 **Note:** If a queue of the skipped migration still fails afterwards, which can only happen when the migration's coordinating node died without finishing it, the migration goes back to `rollback_pending` and must be marked again.
 
-**Option 2: Full rollback to pre-migration state**
+**Option 2: Roll back this migration run**
 
-Restore from snapshots (only reliable method):
+Restore from snapshots, which undoes only this run, along with everything clients did since it started (see [Restore from snapshots](#rollback-and-recovery) above):
 1. Stop RabbitMQ on all nodes
 2. Restore from snapshots (EBS or tar)
 3. Restart RabbitMQ cluster
+4. Mark the migration `rollback_completed`
 
 > [!CAUTION]
-> Manual cleanup of failed queues is not recommended due to complex migration state.
+> Recover a failed queue in place only once you know how it was left and have confirmed that no migration shovel remains. Otherwise, restore from snapshots, knowing what a restore undoes.
 
 ---
 
