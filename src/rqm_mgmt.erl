@@ -401,12 +401,7 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     StatusBin =:= <<"rollback_completed">>; StatusBin =:= <<"rollback_skipped">>
                 ->
                     To = binary_to_existing_atom(StatusBin),
-                    Running = migration_running(),
-                    case
-                        rqm_db:transition_migration_status(
-                            MigrationId, rollback_end_from(To, Running), To
-                        )
-                    of
+                    case rqm:end_rollback(MigrationId, To) of
                         {ok, Change, Migration} ->
                             log_rollback_skipped(To, Change, Migration, Context),
                             Json = rabbit_json:encode(#{
@@ -418,7 +413,7 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                             {true, ReqData3, {EndpointType, Context}};
                         {error, not_found} ->
                             not_found_reply(ReqData2, {EndpointType, Context});
-                        {error, {conflict, Status}} ->
+                        {error, {conflict, Status, Running}} ->
                             Reason = rollback_end_conflict_reason(To, Running, Status),
                             conflict_reply(
                                 Reason,
@@ -789,28 +784,6 @@ parse_set_default_queue_type(Json, Opts) ->
 invalid_option(Option, Detail) ->
     {error, <<"Invalid value for option '", Option/binary, "': ", Detail/binary>>}.
 
-%% A migration's rollback is marked completed or skipped only while no
-%% migration is running. While one runs, a rollback_pending migration's
-%% coordinator is still finishing and would overwrite the mark. With none
-%% running, a rollback_pending migration can be marked either way. One left
-%% in_progress or interrupted can also be marked rollback_completed: a cluster
-%% restored from a migration's snapshots has that migration's record as it was
-%% when the snapshot was taken. One left in_progress whose coordinator is
-%% gone, or interrupted, can also be marked rollback_skipped, to keep the
-%% cluster as it is (#246).
-rollback_end_from(_To, true) ->
-    [];
-rollback_end_from(rollback_completed, false) ->
-    [rollback_pending, in_progress, interrupted];
-rollback_end_from(rollback_skipped, false) ->
-    %% One left in_progress or interrupted is only known to be orphaned when
-    %% every node is up and connected: across a partition its coordinator may
-    %% still be running on the far side.
-    case rqm_checks:orphans_detectable(true) of
-        true -> [rollback_pending, in_progress, interrupted];
-        false -> [rollback_pending]
-    end.
-
 rollback_end_conflict_reason(To, true, _Status) ->
     rqm_util:unicode_format(
         "A migration is running. A migration can be marked ~ts only when no migration is running.",
@@ -867,9 +840,6 @@ acting_user(#context{user = #user{username = Username}}) ->
     Username;
 acting_user(_Context) ->
     <<"unknown">>.
-
-migration_running() ->
-    rqm:status() =:= {ok, in_progress}.
 
 %% A migration left unfinished while no migration runs, and every node is up,
 %% lost its coordinator (#246).

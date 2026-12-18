@@ -394,6 +394,7 @@
     status_endpoint_marks_rollback_test/1,
     rollback_pending_advice_follows_recorded_snapshots_test/1,
     rollback_completed_after_pending_test/1,
+    mark_rollback_completed_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
     rollback_pending_failure_returns_error_test/1,
@@ -832,6 +833,7 @@ groups() ->
             orphaned_in_progress_blocks_start_test,
             orphaned_migration_detail_test,
             status_endpoint_marks_rollback_test,
+            mark_rollback_completed_test,
             rollback_pending_advice_follows_recorded_snapshots_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
@@ -6008,6 +6010,44 @@ status_endpoint_marks_rollback_test(_Config) ->
     ?assertMatch({409, _}, Post(Running, <<"rollback_completed">>)),
     ?assertEqual(rollback_pending, migration_status(Running)),
     ?assertMatch({400, _}, Post(Running, <<"interrupted">>)).
+
+%% rqm:mark_rollback_completed/1, for rabbitmqctl eval, applies the same rule
+%% as the status endpoint and takes the id as the HTTP API returns it.
+mark_rollback_completed_test(_Config) ->
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    Mark = fun(Id) -> rqm:mark_rollback_completed(rqm_util:format_migration_id(Id)) end,
+    Pending = real_id_migration('mark_pending@host'),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
+    ?assertEqual({ok, changed}, Mark(Pending)),
+    ?assertEqual(rollback_completed, migration_status(Pending)),
+    ?assertEqual({ok, unchanged}, Mark(Pending)),
+    ?assertEqual(rollback_completed, migration_status(Pending)),
+    %% A record restored from a snapshot is in_progress.
+    InProgress = real_id_migration('mark_in_progress@host'),
+    ?assertEqual({ok, changed}, Mark(InProgress)),
+    ?assertEqual(rollback_completed, migration_status(InProgress)),
+    Interrupted = real_id_migration('mark_interrupted@host'),
+    {ok, _} = rqm_db:update_migration_status(Interrupted, interrupted),
+    ?assertEqual({ok, changed}, Mark(Interrupted)),
+    ?assertEqual(rollback_completed, migration_status(Interrupted)),
+    Completed = real_id_migration('mark_completed@host'),
+    {ok, _} = rqm_db:update_migration_status(Completed, completed),
+    ?assertEqual({error, {conflict, completed}}, Mark(Completed)),
+    ?assertEqual(completed, migration_status(Completed)),
+    Failed = real_id_migration('mark_failed@host'),
+    {ok, _} = rqm_db:update_migration_status(Failed, failed),
+    ?assertEqual({error, {conflict, failed}}, Mark(Failed)),
+    ?assertEqual(failed, migration_status(Failed)),
+    Unknown = {erlang:system_time(millisecond), 'mark_unknown@host'},
+    ?assertEqual({error, not_found}, Mark(Unknown)),
+    ?assertEqual({error, invalid_migration_id}, rqm:mark_rollback_completed(<<"not-an-id">>)),
+    %% While a migration runs, nothing is marked.
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    Running = real_id_migration('mark_running@host'),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Running, <<"q1 failed">>),
+    ?assertEqual({error, {conflict, rollback_pending}}, Mark(Running)),
+    ?assertEqual(rollback_pending, migration_status(Running)).
 
 %% The start's 400 and /check name the migration whose rollback is pending.
 %% Each is named by vhost and start time as well as id, and a restore is

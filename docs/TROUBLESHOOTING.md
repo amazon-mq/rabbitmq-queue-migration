@@ -727,6 +727,10 @@ A restore returns the cluster to the moment this migration run started, after it
      -d '{"status":"rollback_completed"}' \
      http://localhost:15672/api/queue-migration/status/<migration_id>
    ```
+   Or run this on a cluster node; it returns `{ok,changed}`:
+   ```bash
+   rabbitmqctl eval 'rqm:mark_rollback_completed(<<"<migration_id>">>).'
+   ```
 5. **Fix the issue that caused failure**
 6. **Start new migration when ready**
 
