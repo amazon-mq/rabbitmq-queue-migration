@@ -26,6 +26,11 @@
 
 %% Common Test callbacks
 -export([
+    earlier_version_fix_fresh_install_test/1,
+    earlier_version_fix_records_test/1,
+    earlier_version_fix_second_boot_test/1,
+    earlier_version_fix_concurrent_test/1,
+    init_state_runs_earlier_version_fix_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
     queue_wait_reports_lost_node_test/1,
@@ -461,6 +466,7 @@ all() ->
         {group, failure_reporting},
         {group, queue_status_records},
         {group, migration_records},
+        {group, earlier_version_fix},
         {group, client_connections}
     ].
 
@@ -866,6 +872,15 @@ groups() ->
             failed_queue_error_keeps_unicode_test,
             shovel_timeout_error_message_test
         ]},
+        %% Not parallel: the tests share the Mnesia tables, and meck replaces
+        %% modules node-wide.
+        {earlier_version_fix, [], [
+            earlier_version_fix_fresh_install_test,
+            earlier_version_fix_records_test,
+            earlier_version_fix_second_boot_test,
+            earlier_version_fix_concurrent_test,
+            init_state_runs_earlier_version_fix_test
+        ]},
         {migration_records, [], [
             rollback_pending_is_sticky_test,
             rollback_completed_after_pending_test,
@@ -922,11 +937,26 @@ init_per_group(migration_records, Config) ->
         {ram_copies, [node()]}
     ]),
     Config;
+init_per_group(earlier_version_fix, Config) ->
+    %% A RAM-only Mnesia with the plugin's migration and marker tables.
+    ok = application:set_env(mnesia, dir, ?config(priv_dir, Config)),
+    ok = mnesia:start(),
+    {atomic, ok} = mnesia:create_table(queue_migration, [
+        {attributes, record_info(fields, queue_migration)},
+        {ram_copies, [node()]}
+    ]),
+    {atomic, ok} = mnesia:create_table(queue_migration_meta, [
+        {attributes, record_info(fields, queue_migration_meta)},
+        {ram_copies, [node()]}
+    ]),
+    Config;
 init_per_group(_GroupName, Config) ->
     Config.
 
 end_per_group(Group, _Config) when
-    Group =:= queue_status_records; Group =:= migration_records
+    Group =:= queue_status_records;
+    Group =:= migration_records;
+    Group =:= earlier_version_fix
 ->
     stopped = mnesia:stop(),
     ok;
@@ -939,6 +969,7 @@ init_per_testcase(_TestCase, Config) ->
 end_per_testcase(_TestCase, _Config) ->
     %% A guard or fake pool left by a test that failed or timed out.
     _ = catch gen_server:stop(rqm_listener_guard),
+    _ = catch gen_server:stop(rqm_init_state),
     _ = catch exit(whereis(rqm_test_pool), kill),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
@@ -8639,3 +8670,167 @@ service_available_init_state_timeout_test(_Config) ->
     %% Other exits still propagate.
     ok = meck:expect(rqm_init_state, status_detail, fun() -> exit(boom) end),
     ?assertExit(boom, rqm_mgmt:service_available(#{}, {status, context})).
+
+%% =============================================================================
+%% One-time fix of migrations left unfinished by an earlier version (#365)
+%% =============================================================================
+
+%% A fresh install has nothing to fix, but still records that the fix ran.
+earlier_version_fix_fresh_install_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    ?assertEqual({ok, {failed, []}}, rqm_db:fail_unfinished_from_earlier_version()),
+    [#queue_migration_meta{value = Marker}] =
+        mnesia:dirty_read(queue_migration_meta, earlier_version_fix),
+    ?assertMatch(#{failed := [], version := _, node := _, at := _}, Marker),
+    ?assertEqual({ok, already_done}, rqm_db:fail_unfinished_from_earlier_version()).
+
+%% in_progress records, and interrupted ones without a completion time, are
+%% marked failed with an error that says why. Every other record is left as
+%% it is, rollback_pending included.
+earlier_version_fix_records_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    Done = os:timestamp(),
+    InProgress = earlier_version_record(1, in_progress, undefined, undefined),
+    Interrupted = earlier_version_record(2, interrupted, undefined, undefined),
+    WithError = earlier_version_record(3, in_progress, undefined, <<"disk full">>),
+    Kept = [
+        earlier_version_record(4, interrupted, Done, undefined),
+        earlier_version_record(5, rollback_pending, undefined, <<"queue failed">>),
+        earlier_version_record(6, completed, Done, undefined),
+        earlier_version_record(7, failed, Done, <<"queue failed">>),
+        earlier_version_record(8, rollback_completed, Done, undefined),
+        earlier_version_record(9, rollback_skipped, Done, undefined)
+    ],
+    _ = [ok = mnesia:dirty_write(M) || M <- [InProgress, Interrupted, WithError | Kept]],
+    {ok, {failed, Ids}} = rqm_db:fail_unfinished_from_earlier_version(),
+    ?assertEqual(
+        lists:sort([M#queue_migration.id || M <- [InProgress, Interrupted, WithError]]),
+        lists:sort(Ids)
+    ),
+    Version = rqm_util:plugin_version(),
+    lists:foreach(
+        fun({#queue_migration{id = Id}, LeftAs}) ->
+            {ok, #queue_migration{status = Status, completed_at = CompletedAt, error = Error}} =
+                rqm_db:get_migration(Id),
+            ?assertEqual(failed, Status),
+            ?assertNotEqual(undefined, CompletedAt),
+            Expected =
+                <<"Left ", LeftAs/binary, " by an earlier plugin version, which did not ",
+                    "finish it. Marked failed when version ", Version/binary,
+                    " first started on this cluster.">>,
+            ?assertEqual(Expected, binary:part(Error, 0, byte_size(Expected)))
+        end,
+        [
+            {InProgress, <<"in_progress">>},
+            {Interrupted, <<"interrupted">>},
+            {WithError, <<"in_progress">>}
+        ]
+    ),
+    {ok, #queue_migration{error = WithErrorText}} = rqm_db:get_migration(
+        WithError#queue_migration.id
+    ),
+    ?assertNotEqual(nomatch, binary:match(WithErrorText, <<"Earlier error: disk full">>)),
+    _ = [?assertEqual({ok, M}, rqm_db:get_migration(M#queue_migration.id)) || M <- Kept],
+    ?assertEqual([], rqm_db:get_in_progress_migrations()),
+    [#queue_migration_meta{value = #{failed := MarkedIds}}] =
+        mnesia:dirty_read(queue_migration_meta, earlier_version_fix),
+    ?assertEqual(lists:sort(Ids), lists:sort(MarkedIds)).
+
+%% Once the fix has run, a record left in_progress is a real orphan: a later
+%% start of the plugin leaves it, so it keeps refusing starts.
+earlier_version_fix_second_boot_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    ?assertEqual({ok, {failed, []}}, rqm_db:fail_unfinished_from_earlier_version()),
+    Orphan = earlier_version_record(1, in_progress, undefined, undefined),
+    ok = mnesia:dirty_write(Orphan),
+    ?assertEqual({ok, already_done}, rqm_db:fail_unfinished_from_earlier_version()),
+    ?assertEqual({ok, Orphan}, rqm_db:get_migration(Orphan#queue_migration.id)),
+    ?assertEqual([Orphan], rqm_db:get_in_progress_migrations()).
+
+%% Several nodes starting at once: one fix runs, and every other caller finds
+%% its marker. Mnesia locks the same way on one node, so callers in parallel
+%% processes stand in for the nodes.
+earlier_version_fix_concurrent_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    Migrations = [
+        earlier_version_record(N, in_progress, undefined, undefined)
+     || N <- lists:seq(1, 20)
+    ],
+    _ = [ok = mnesia:dirty_write(M) || M <- Migrations],
+    Self = self(),
+    Callers = [
+        spawn_link(fun() ->
+            receive
+                go -> ok
+            end,
+            Self ! {fix_result, self(), rqm_db:fail_unfinished_from_earlier_version()}
+        end)
+     || _ <- lists:seq(1, 10)
+    ],
+    _ = [Pid ! go || Pid <- Callers],
+    Results = [
+        receive
+            {fix_result, Pid, Result} -> Result
+        after 10000 -> error({no_fix_result, Pid})
+        end
+     || Pid <- Callers
+    ],
+    {Fixed, AlreadyDone} = lists:partition(
+        fun(R) -> R =/= {ok, already_done} end, Results
+    ),
+    ?assertEqual(9, length(AlreadyDone)),
+    [{ok, {failed, Ids}}] = Fixed,
+    ?assertEqual(lists:sort([M#queue_migration.id || M <- Migrations]), lists:sort(Ids)),
+    ?assertEqual([], rqm_db:get_in_progress_migrations()).
+
+%% The plugin is ready only after the fix has run, and a fix that fails or
+%% raises leaves it initializing, to be retried, without stopping it.
+init_state_runs_earlier_version_fix_test(_Config) ->
+    ok = meck:new(rabbit_table, [no_link]),
+    ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
+    ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
+    ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
+        {error, {no_exists, queue_migration_meta}}
+    end),
+    {ok, Pid} = rqm_init_state:start_link(),
+    try
+        ?assertEqual(initializing, rqm_init_state:status()),
+        ?assert(
+            meck:called(rabbit_table, wait, [
+                [queue_migration, queue_migration_status, queue_migration_meta]
+            ])
+        ),
+        ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() -> error(boom) end),
+        rqm_init_state ! attempt,
+        ?assertEqual(initializing, rqm_init_state:status()),
+        ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
+            {ok, already_done}
+        end),
+        rqm_init_state ! attempt,
+        ?assertEqual(ready, rqm_init_state:status()),
+        ?assertEqual(3, meck:num_calls(rqm_db, fail_unfinished_from_earlier_version, [])),
+        ?assert(is_process_alive(Pid))
+    after
+        true = unlink(Pid),
+        ok = gen_server:stop(Pid)
+    end.
+
+clear_earlier_version_fix_tables() ->
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    {atomic, ok} = mnesia:clear_table(queue_migration_meta),
+    ok.
+
+earlier_version_record(N, Status, CompletedAt, Error) ->
+    #queue_migration{
+        id = {1700000000000 + N, 'rabbit@earlier'},
+        vhost = <<"/">>,
+        started_at = {1700, N, 0},
+        completed_at = CompletedAt,
+        total_queues = 10,
+        completed_queues = 3,
+        status = Status,
+        error = Error,
+        snapshots = []
+    }.
