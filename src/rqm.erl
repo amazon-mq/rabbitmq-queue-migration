@@ -191,28 +191,22 @@ validate_and_hand_off(LockId, OptsMap) ->
             Error
     end.
 
+%% Answers from migration_running/0, so that every caller that asks whether
+%% a migration is running gets the same answer (#366).
 status() ->
-    %% Every read-only probe of the lock, this and migration_running/0, uses
-    %% the same requester id, so probes that overlap share the lock rather
-    %% than seeing each other as a migration. A start's or a migration's hold
-    %% still makes them fail.
-    Id = ?STATUS_LOCK_ID,
-    Nodes = [node() | nodes()],
-    try
-        case global:set_lock(Id, Nodes, 0) of
-            true ->
-                {ok, not_running};
-            false ->
-                {ok, in_progress}
-        end
-    after
-        global:del_lock(Id)
+    case migration_running() of
+        false ->
+            {ok, not_running};
+        true ->
+            {ok, in_progress}
     end.
 
 %% Whether a migration is running, or a start is being checked, as a start
 %% would find it: the lock is tried with the start's retries, so that a
-%% moment's hold by rqm:start/1 does not count. It probes under the status
-%% read's requester id, so that it and a status read never see each other.
+%% moment's hold by rqm:start/1 does not count. Every probe uses the same
+%% requester id, so probes that overlap share the lock rather than seeing
+%% each other as a migration. A start's or a migration's hold still makes
+%% them fail.
 -spec migration_running() -> boolean().
 migration_running() ->
     Id = ?STATUS_LOCK_ID,
