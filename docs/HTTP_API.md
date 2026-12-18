@@ -137,6 +137,8 @@ The plugin is still attempting to set up its tables. The retry budget is 10 atte
 
 The plugin exhausted its retry budget. The plugin's HTTP API will continue to return 503 until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on each broker node.
 
+The same `failed` body, with `attempts` and `max_attempts` both 1, is returned when the plugin failed to start at all during broker boot, for example because its supervisor could not start; `error` holds the reason. The broker keeps running without the plugin, and the broker log has an `[error] rqm: the plugin failed to start and is unavailable` entry after the error that caused it. On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. Fix the cause, then disable and enable the plugin on that node (or restart the node). If the plugin fails to start on `rabbitmq-plugins enable` on a running broker, the command fails with `could_not_start` instead, and the node keeps running.
+
 ### `503` body when the plugin did not report its state
 
 ```json
@@ -148,8 +150,6 @@ The plugin exhausted its retry budget. The plugin's HTTP API will continue to re
 ```
 
 The plugin did not answer within 5 seconds, usually because it is in the middle of a table setup attempt. Retry the request.
-
-The same body is returned on every request when the plugin failed to start at all during broker boot, for example because its supervisor could not start. The broker keeps running without the plugin, and the broker log has an `[error] rqm: the plugin failed to start and is unavailable` entry after the error that caused it. On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. The plugin stays unavailable until an operator fixes the cause and runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on that node, or the node restarts. If the plugin fails to start on `rabbitmq-plugins enable` on a running broker, the command fails with `could_not_start` instead, and the node keeps running.
 
 ---
 

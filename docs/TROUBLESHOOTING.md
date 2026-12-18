@@ -213,9 +213,9 @@ rabbitmq-plugins disable rabbitmq_queue_migration
 rabbitmq-plugins enable rabbitmq_queue_migration
 ```
 
-For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node. One that contains `noproc` usually means the plugin failed to start on that node at broker boot: see [While `unavailable`](#while-unavailable).
+For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node. One that contains `noproc` usually means the plugin failed to start on that node at broker boot: see [After `failed`](#after-failed).
 
-The node that checks the others reports itself `unavailable` when its own plugin did not answer: usually because it failed to start at broker boot (see [While `unavailable`](#while-unavailable)), or, briefly, because a setup attempt was running.
+The node that checks the others reports itself `failed` when its own plugin failed to start at broker boot (see [After `failed`](#after-failed)), and `unavailable` when its plugin did not answer, briefly, because a setup attempt was running.
 
 See [Plugin Initialization](#plugin-initialization) for the full lifecycle of `initializing` and `failed` states.
 
@@ -311,15 +311,14 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
-If every request returns `unavailable`, the plugin may have failed to start on this node during broker boot. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. Fix the cause, then disable and enable the plugin on that node as described under **Recovery** below. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
-
 #### After `failed`
 
-The plugin exhausted its retry budget without ever loading its tables. Common causes:
+The plugin exhausted its retry budget without ever loading its tables, or failed to start at all. Common causes:
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
 2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`.
 3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[error] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure.
+4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` holds the reason. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 **Recovery:** Once the underlying issue is resolved (peer replicas are reachable, schema is consistent, etc.), retry initialisation by running:
 

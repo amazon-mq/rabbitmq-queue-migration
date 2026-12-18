@@ -38,7 +38,8 @@
 -export([
     start_link/0,
     status/0,
-    status_detail/0
+    status_detail/0,
+    start_failure_detail/0
 ]).
 
 %% gen_server callbacks
@@ -81,6 +82,26 @@ status() ->
 -spec status_detail() -> {ok, ready | {not_ready, map()}}.
 status_detail() ->
     gen_server:call(?MODULE, status_detail).
+
+%% @doc When the plugin failed to start at broker boot (rqm_app), this
+%% server is not running. Returns the 503 body for that failure, a `failed`
+%% state for a single start attempt, or `undefined` if no failure is
+%% recorded. Does not call the server.
+-spec start_failure_detail() -> undefined | map().
+start_failure_detail() ->
+    case persistent_term:get(?START_FAILURE_KEY, undefined) of
+        #{started_at := StartedAt, failed_at := FailedAt, error := Error} ->
+            Detail = build_status_detail(#state{
+                status = failed,
+                attempts = 1,
+                started_at = StartedAt,
+                failed_at = FailedAt,
+                last_error = Error
+            }),
+            Detail#{max_attempts => 1};
+        undefined ->
+            undefined
+    end.
 
 %%----------------------------------------------------------------------------
 %% gen_server callbacks

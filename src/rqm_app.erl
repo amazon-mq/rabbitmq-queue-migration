@@ -16,10 +16,13 @@
 %% failure is logged and start/2 starts a supervisor with no children
 %% instead, from this module's supervisor init/1, and returns `{ok, Pid}`
 %% for it. The application then
-%% counts as started, so the broker keeps running, but rqm_init_state is not,
-%% so every HTTP route returns 503 with status `unavailable`
-%% (rqm_mgmt:service_available/2) and a migration start on another node is
-%% refused by its plugin readiness check. Recovery is `rabbitmq-plugins
+%% counts as started, so the broker keeps running, but rqm_init_state is not.
+%% start/2 records the failure in a persistent_term (?START_FAILURE_KEY),
+%% cleared by a successful start and by stop/1, so every HTTP route returns
+%% 503 with status `failed` and the error (rqm_mgmt:service_available/2,
+%% rqm_init_state:start_failure_detail/0), the readiness check reports this
+%% node `failed`, and a migration start on another node is refused by its
+%% plugin readiness check. Recovery is `rabbitmq-plugins
 %% disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable
 %% rabbitmq_queue_migration`.
 %%
@@ -35,6 +38,7 @@
 
 -module(rqm_app).
 
+-include("rqm.hrl").
 -include_lib("kernel/include/logger.hrl").
 
 -behaviour(application).
@@ -47,18 +51,21 @@
 -spec start(application:start_type(), term()) ->
     {ok, pid()} | {error, term()}.
 start(_Type, _StartArgs) ->
+    StartedAt = erlang:system_time(millisecond),
+    _ = persistent_term:erase(?START_FAILURE_KEY),
     case start_plugin() of
         {ok, Pid} ->
             {ok, Pid};
         {failed, Reason} ->
             case broker_booting() of
-                true -> start_unavailable();
+                true -> start_unavailable(StartedAt, Reason);
                 false -> {error, Reason}
             end
     end.
 
 -spec stop(term()) -> ok.
 stop(_State) ->
+    _ = persistent_term:erase(?START_FAILURE_KEY),
     ok.
 
 %% The supervisor started when the plugin fails to start. It has no
@@ -104,9 +111,14 @@ broker_booting() ->
         _:_ -> true
     end.
 
-start_unavailable() ->
+start_unavailable(StartedAt, Reason) ->
     case supervisor:start_link(?MODULE, unavailable) of
         {ok, Pid} ->
+            ok = persistent_term:put(?START_FAILURE_KEY, #{
+                started_at => StartedAt,
+                failed_at => erlang:system_time(millisecond),
+                error => Reason
+            }),
             ?LOG_ERROR(
                 "rqm: the plugin failed to start and is unavailable; the "
                 "broker keeps running. To retry, run `rabbitmq-plugins "
