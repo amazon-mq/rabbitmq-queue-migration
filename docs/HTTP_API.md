@@ -406,6 +406,8 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
 - `status` - Overall system status:
   - `not_running` - No active migration
   - `in_progress` - A migration is running, or a start is being checked
+
+  The migration lock is tried with a start's retries, so a hold that ends within them is not counted, and this field agrees with `/check`'s `migration_not_running` check. While a migration is running, the request takes up to about 2 seconds to answer `in_progress`.
 - `version` - The plugin's deployed version. For a tagged release this matches the release tag (e.g. `1.2.1`); untagged/dirty builds carry a commit/`+dirty` suffix.
 - `migrations` - Array of migration records (most recent first)
 

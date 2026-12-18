@@ -323,6 +323,7 @@
     system_checks_use_given_queues_test/1,
     check_reports_migration_in_progress_test/1,
     check_and_status_read_overlap_test/1,
+    status_waits_out_a_moments_hold_test/1,
     unmatched_queue_names_counts_each_name_once_test/1,
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
@@ -736,6 +737,7 @@ groups() ->
             system_checks_use_given_queues_test,
             check_reports_migration_in_progress_test,
             check_and_status_read_overlap_test,
+            status_waits_out_a_moments_hold_test,
             unmatched_queue_names_counts_each_name_once_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
@@ -3722,6 +3724,40 @@ check_and_status_read_overlap_test(_Config) ->
         ?assertEqual(true, from_other_process(fun rqm:migration_running/0))
     after
         exit(Start, kill)
+    end.
+
+%% A status read, and so /check's orphan check, waits out a moment's hold of
+%% the migration lock, as the migration_not_running check does, so that they
+%% agree on whether a migration is running (#366).
+status_waits_out_a_moments_hold_test(_Config) ->
+    cluster_healthy(true),
+    Probes = [
+        fun rqm:status/0,
+        fun rqm:migration_running/0,
+        fun() -> rqm_checks:orphans_detectable(false) end
+    ],
+    ?assertEqual(
+        [{ok, not_running}, false, true],
+        [probe_through_moments_hold(Probe) || Probe <- Probes]
+    ).
+
+%% Runs Probe in another process while the migration lock is held, and
+%% releases the lock once the probe is backing off after a refused attempt.
+probe_through_moments_hold(Probe) ->
+    Holder = hold_migration_lock(),
+    try
+        {Pid, MRef} = spawn_monitor(fun() -> exit({result, Probe()}) end),
+        ok = wait_until_backing_off(Pid, 100),
+        exit(Holder, kill),
+        receive
+            {'DOWN', MRef, process, Pid, {result, Result}} -> Result;
+            {'DOWN', MRef, process, Pid, Reason} -> ct:fail({crashed, Reason})
+        after 10000 ->
+            exit(Pid, kill),
+            ct:fail(no_result)
+        end
+    after
+        exit(Holder, kill)
     end.
 
 %% A name listed twice is reported once if no queue matches it, and not at
