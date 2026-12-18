@@ -168,6 +168,7 @@ Reading status and the compatibility check need the `monitoring` tag; starting, 
 POST /api/queue-migration/start           # Start migration on default vhost (/)
 POST /api/queue-migration/start/:vhost    # Start migration on specific vhost
 POST /api/queue-migration/check/:vhost    # Check compatibility before migration
+POST /api/queue-migration/check-all-vhosts # Check compatibility of every vhost
 POST /api/queue-migration/interrupt/:migration_id  # Interrupt running migration
 ```
 
@@ -428,7 +429,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
 - `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
 - `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
-- `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging; `/check` lists them per queue
+- `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging
+- `queue_check_results/2` - The synchronization and suitability checks' results, read once by `/check` for its system checks and its per-queue results
 - `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`
 - `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms

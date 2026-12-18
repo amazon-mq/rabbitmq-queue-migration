@@ -21,6 +21,8 @@
     check_disk_space/3,
     check_system_migration_readiness/2,
     check_system_migration_readiness/3,
+    check_system_migration_readiness/4,
+    queue_check_results/2,
     cluster_check_results/0,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
@@ -49,7 +51,9 @@
     determine_insufficient_space_reason/4,
     check_queue_count_result/3,
     check_queue_synchronization_result/1,
-    skipped_queues/3
+    skipped_queues/3,
+    check_migration_not_running_result/0,
+    unmatched_queue_names/2
 ]).
 -endif.
 
@@ -280,7 +284,8 @@ check_queue_synchronization(VHost, QueueNames) ->
 
 %% @doc The queues, of those given, that the synchronization check fails, as
 %% the records a start with skip_unsuitable_queues skips them with. Logs
-%% nothing, so /check can list them per queue.
+%% nothing. /check lists the records of check_queue_synchronization/2 instead,
+%% from queue_check_results/2.
 -spec unsynchronized_queues([amqqueue:amqqueue()]) -> [#unsuitable_queue{}].
 unsynchronized_queues(Queues) ->
     [
@@ -1070,9 +1075,14 @@ warn_unmatched_queue_names(migration, FilteredQueues, QueueNames) ->
     ],
     _ = [
         ?LOG_WARNING("rqm: specified queue '~ts' not found or not eligible for migration", [QName])
-     || QName <- QueueNames -- FoundNames
+     || QName <- unmatched_queue_names(FoundNames, QueueNames)
     ],
     ok.
+
+%% Each name in QueueNames that is not in FoundNames, once, however often it
+%% is listed.
+unmatched_queue_names(FoundNames, QueueNames) ->
+    lists:usort(QueueNames) -- FoundNames.
 
 -spec check_queue_suitability(rabbit_types:vhost(), map()) ->
     ok | {error, {unsuitable_queues, map()}}.
@@ -1225,6 +1235,7 @@ check_system_migration_readiness(VHost, Opts) ->
 -spec cluster_check_results() -> #{atom() => map()}.
 cluster_check_results() ->
     #{
+        migration_not_running => check_migration_not_running_result(),
         shovel_plugin => validation_result(
             shovel_plugin,
             check_shovel_plugin(),
@@ -1264,14 +1275,36 @@ cluster_check_results() ->
 -spec check_system_migration_readiness(rabbit_types:vhost(), map(), #{atom() => map()}) ->
     [map()].
 check_system_migration_readiness(VHost, Opts, ClusterResults) ->
+    check_system_migration_readiness(
+        VHost, Opts, ClusterResults, queue_check_results(VHost, Opts)
+    ).
+
+%% @doc The synchronization and suitability checks' results, which /check
+%% reads once and passes to check_system_migration_readiness/4 and its
+%% per-queue results.
+-spec queue_check_results(rabbit_types:vhost(), map()) ->
+    {
+        ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}},
+        ok | {error, {unsuitable_queues, map()}}
+    }.
+queue_check_results(VHost, Opts) ->
+    {
+        check_queue_synchronization(VHost, maps:get(queue_names, Opts, undefined)),
+        check_queue_suitability(VHost, Opts)
+    }.
+
+%% As check_system_migration_readiness/3, with the queue checks' results from
+%% queue_check_results/2. Computed once: the disk and queue count checks need
+%% both to leave out skipped queues, and the synchronization check logs every
+%% unsynchronized queue.
+-spec check_system_migration_readiness(
+    rabbit_types:vhost(), map(), #{atom() => map()}, {term(), term()}
+) -> [map()].
+check_system_migration_readiness(VHost, Opts, ClusterResults, {Synchronization, Suitability}) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
-    %% Computed once: the disk and queue count checks need both to leave out
-    %% skipped queues, and the synchronization check logs every unsynchronized
-    %% queue.
-    Synchronization = check_queue_synchronization(VHost, QueueNames),
-    Suitability = check_queue_suitability(VHost, Opts),
     Skipped = skipped_queues(Opts, Synchronization, Suitability),
     #{
+        migration_not_running := MigrationNotRunning,
         shovel_plugin := ShovelPlugin,
         khepri_disabled := KhepriDisabled,
         no_rollback_pending := NoRollbackPending,
@@ -1284,6 +1317,7 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
         cluster_partitions := ClusterPartitions
     } = ClusterResults,
     [
+        MigrationNotRunning,
         ShovelPlugin,
         KhepriDisabled,
         NoRollbackPending,
@@ -1300,6 +1334,28 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
         ClusterPartitions,
         check_queue_count_result(VHost, Opts, Skipped)
     ].
+
+%% A start is refused while a migration runs or another start is being
+%% checked, before any other check runs.
+check_migration_not_running_result() ->
+    case rqm:migration_running() of
+        false ->
+            #{
+                check_type => migration_not_running,
+                status => passed,
+                message => <<"No migration is running">>
+            };
+        true ->
+            #{
+                check_type => migration_not_running,
+                status => failed,
+                message => <<
+                    "A migration is running, or another start is being checked. "
+                    "Wait for GET /api/queue-migration/status to report not_running "
+                    "before starting a migration."
+                >>
+            }
+    end.
 
 %% A check result for a check whose failures format_validation_error/1 covers
 validation_result(CheckType, Result, PassedMessage) when
@@ -1520,7 +1576,10 @@ check_queue_synchronization_result(Synchronization) ->
             Message = unicode:characters_to_binary([
                 <<"Unsynchronized queues: ">>,
                 QueueNamesStr,
-                <<". Wait for all mirrors to synchronize before migration.">>
+                <<
+                    ". Wait for all mirrors to synchronize before migration, "
+                    "or synchronize them with 'rabbitmqctl sync_queue'."
+                >>
             ]),
             #{
                 check_type => queue_synchronization,

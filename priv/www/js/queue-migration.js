@@ -475,6 +475,7 @@ function fmt_sort_desc_by_default(display, sort) {
 
 function fmt_check_type_name(checkType) {
     var nameMap = {
+        'migration_not_running': 'No Migration Running',
         'shovel_plugin': 'Shovel Plugin',
         'khepri_disabled': 'Khepri Disabled',
         'no_rollback_pending': 'No Rollback Pending',

@@ -53,6 +53,7 @@
     validate_and_start/1,
     status/0,
     get_rollback_pending_migration_json/0,
+    migration_running/0,
     start_migration_preparation_on_node/3,
     start_post_migration_restore_on_node/3,
     start_migration_on_node/5,
@@ -198,8 +199,10 @@ validate_and_hand_off(LockId, OptsMap) ->
     end.
 
 status() ->
-    %% Every status read uses the same requester id, so reads that overlap
-    %% share the lock rather than seeing each other as a migration (#213).
+    %% Every read-only probe of the lock, this and migration_running/0, uses
+    %% the same requester id, so probes that overlap share the lock rather
+    %% than seeing each other as a migration. A start's or a migration's hold
+    %% still makes them fail.
     Id = ?STATUS_LOCK_ID,
     Nodes = [node() | nodes()],
     try
@@ -209,6 +212,19 @@ status() ->
             false ->
                 {ok, in_progress}
         end
+    after
+        global:del_lock(Id)
+    end.
+
+%% Whether a migration is running, or a start is being checked, as a start
+%% would find it: the lock is tried with the start's retries, so that a
+%% moment's hold by rqm:start/1 does not count. It probes under the status
+%% read's requester id, so that it and a status read never see each other.
+-spec migration_running() -> boolean().
+migration_running() ->
+    Id = ?STATUS_LOCK_ID,
+    try
+        not global:set_lock(Id, [node() | nodes()], ?START_LOCK_RETRIES)
     after
         global:del_lock(Id)
     end.
@@ -2949,8 +2965,8 @@ get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
     %% cleanup can still hold the last start's lock under its id, and global
     %% would let a retry from the same process join it (#258).
     Id = {?MODULE, make_ref()},
-    %% Retried, as a validated start is, so that a status read does not
-    %% refuse it (#213).
+    %% Retried, as a validated start is, so that a status read or a check
+    %% does not refuse it (#213).
     case global:set_lock(Id, Nodes, ?START_LOCK_RETRIES) of
         true ->
             {true, Id};

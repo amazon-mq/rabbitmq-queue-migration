@@ -23,6 +23,7 @@ Reading migration state and running the compatibility check need a user with the
 | `/api/queue-migration/status/:migration_id` | GET | `monitoring` |
 | `/api/queue-migration/rollback-pending` | GET | `monitoring` |
 | `/api/queue-migration/check/:vhost` | POST | `monitoring` |
+| `/api/queue-migration/check-all-vhosts` | POST | `monitoring` |
 | `/api/queue-migration/start` | POST | `administrator` |
 | `/api/queue-migration/start/:vhost` | POST | `administrator` |
 | `/api/queue-migration/interrupt/:migration_id` | POST | `administrator` |
@@ -288,7 +289,7 @@ Unsynchronized mirrors (when skip mode not enabled):
 ```json
 {
   "error": "bad_request",
-  "reason": "1 queue(s) have mirrors that are not synchronized. Wait for them to synchronize, or start with skip_unsuitable_queues to skip them.",
+  "reason": "1 queue(s) have mirrors that are not synchronized. Wait for them to synchronize, synchronize them with 'rabbitmqctl sync_queue', or start with skip_unsuitable_queues to skip them.",
   "unsynchronized_queues": ["queue1"]
 }
 ```
@@ -574,16 +575,19 @@ Returned when the migration is neither `in_progress` nor `interrupted`, for exam
 
 Check if queues are eligible for migration and validate system readiness.
 
-**Endpoint:**
+**Endpoints:**
 ```
 POST /api/queue-migration/check/:vhost
+POST /api/queue-migration/check-all-vhosts
 ```
 
 **Parameters:**
-- `:vhost` - Virtual host name (URL-encoded). **Must be specified in the URL path.** Use `all` to check all vhosts.
+- `:vhost` - Virtual host name (URL-encoded). **Must be specified in the URL path.** `all` checks all vhosts, unless a vhost is named `all`.
+
+To check every vhost, use `POST /api/queue-migration/check-all-vhosts`, a separate route with no `:vhost`.
 
 > [!IMPORTANT]
-> Unlike the start endpoint, there is no default vhost for the check endpoint. You must always specify the vhost in the URL path.
+> Unlike the start endpoint, `/check/:vhost` has no default vhost. Name the vhost in the URL path, or use `/check-all-vhosts`.
 
 **Request Body (optional):**
 ```json
@@ -616,7 +620,7 @@ curl -u guest:guest -X POST \
 
 # Check all vhosts
 curl -u guest:guest -X POST \
-  http://localhost:15672/api/queue-migration/check/all
+  http://localhost:15672/api/queue-migration/check-all-vhosts
 
 # With skip mode enabled
 curl -u guest:guest -X POST \
@@ -649,6 +653,11 @@ curl -u guest:guest -X POST \
   "system_checks": {
     "all_passed": true,
     "checks": [
+      {
+        "check_type": "migration_not_running",
+        "status": "passed",
+        "message": "No migration is running"
+      },
       {
         "check_type": "shovel_plugin",
         "status": "passed",
@@ -744,6 +753,7 @@ curl -u guest:guest -X POST \
 
 These are the checks a start runs, in the same order. A check of `all` vhosts runs the checks that do not depend on the vhost once and reports the same result for each vhost.
 
+- `migration_not_running` - No migration is running and no other start is being checked; a start is refused with `in_progress` otherwise
 - `shovel_plugin` - rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 - `khepri_disabled` - Khepri database disabled
 - `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`
@@ -760,7 +770,7 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 - `cluster_partitions` - All cluster nodes running and booted, with no partitions
 - `queue_count` - At least one queue to migrate, and no more than `max_queues_for_migration`
 
-**Response (200 OK) - all vhosts (`/api/queue-migration/check/all`):**
+**Response (200 OK) - all vhosts (`/api/queue-migration/check-all-vhosts`):**
 ```json
 {
   "vhost": "all",
@@ -784,6 +794,8 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 ```
 
 Each entry in `vhost_results` has the same shape as the single-vhost response.
+
+`POST /api/queue-migration/check/all` also checks all vhosts, unless a vhost is named `all`: then it checks that vhost and returns the single-vhost response, whose `vhost` is also `all`. `check-all-vhosts` always checks all vhosts. Tell the two shapes apart by `vhost_results`, which only the all-vhosts response has.
 
 ---
 
