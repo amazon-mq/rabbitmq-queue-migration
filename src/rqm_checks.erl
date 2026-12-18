@@ -243,10 +243,11 @@ check_leader_balance(VHost, QueueNames) ->
 -spec check_leader_balance(rabbit_types:vhost(), undefined | [binary()], float()) ->
     {ok, balanced} | {error, {imbalanced, map()}}.
 check_leader_balance(VHost, QueueNames, MaxImbalanceRatio) ->
-    leader_balance(migration_queues(VHost, QueueNames), MaxImbalanceRatio).
+    leader_balance(QueueNames, MaxImbalanceRatio, vhost_queues(VHost)).
 
-%% The leader balance check over the queues a migration would move.
-leader_balance(ClassicQueues, MaxImbalanceRatio) ->
+%% As check_leader_balance/3, over VHostQueues from vhost_queues/1.
+leader_balance(QueueNames, MaxImbalanceRatio, VHostQueues) ->
+    ClassicQueues = select_migration_queues(VHostQueues, QueueNames),
     QueueCount = length(ClassicQueues),
     case QueueCount < rqm_config:min_queues_for_balance_check() of
         true ->
@@ -268,10 +269,11 @@ leader_balance(ClassicQueues, MaxImbalanceRatio) ->
 -spec check_queue_synchronization(rabbit_types:vhost(), undefined | [binary()]) ->
     ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}}.
 check_queue_synchronization(VHost, QueueNames) ->
-    queue_synchronization(migration_queues(VHost, QueueNames)).
+    queue_synchronization(QueueNames, vhost_queues(VHost)).
 
-%% The synchronization check over the queues a migration would move.
-queue_synchronization(MigratableQueues) ->
+%% As check_queue_synchronization/2, over VHostQueues from vhost_queues/1.
+queue_synchronization(QueueNames, VHostQueues) ->
+    MigratableQueues = select_migration_queues(VHostQueues, QueueNames),
     case unsynchronized_queues(MigratableQueues) of
         [] ->
             ?LOG_DEBUG(
@@ -293,8 +295,8 @@ queue_synchronization(MigratableQueues) ->
 
 %% @doc The queues, of those given, that the synchronization check fails, as
 %% the records a start with skip_unsuitable_queues skips them with. Logs
-%% nothing. /check lists the records of check_queue_synchronization/2 instead,
-%% from queue_check_results/2.
+%% nothing. /check lists the records of the synchronization check instead,
+%% from queue_check_results/3.
 -spec unsynchronized_queues([amqqueue:amqqueue()]) -> [#unsuitable_queue{}].
 unsynchronized_queues(Queues) ->
     [
@@ -1330,7 +1332,7 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
 queue_check_results(VHost, Opts, VHostQueues) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
     {
-        queue_synchronization(select_migration_queues(VHostQueues, QueueNames)),
+        queue_synchronization(QueueNames, VHostQueues),
         check_queue_suitability(VHost, Opts, VHostQueues)
     }.
 
@@ -1591,11 +1593,7 @@ check_relaxed_checks_result() ->
     validation_result(relaxed_checks_setting, Result, <<"Relaxed checks setting is enabled">>).
 
 check_leader_balance_result(QueueNames, VHostQueues) ->
-    case
-        leader_balance(
-            select_migration_queues(VHostQueues, QueueNames), rqm_config:max_imbalance_ratio()
-        )
-    of
+    case leader_balance(QueueNames, rqm_config:max_imbalance_ratio(), VHostQueues) of
         {ok, balanced} ->
             #{
                 check_type => leader_balance,
@@ -1642,8 +1640,9 @@ check_queue_synchronization_result(Synchronization) ->
 check_queue_suitability_result(Suitability) ->
     validation_result(queue_suitability, Suitability, <<"All queues are suitable for migration">>).
 
-%% The outcome of check_eligible_queue_count/2, the last step of a start:
-%% at least one queue to migrate, and no more than max_queues_for_migration.
+%% The outcome of check_eligible_queue_count/2 over VHostQueues; a start runs
+%% this check last, through check_eligible_queue_count/1: at least one queue
+%% to migrate, and no more than max_queues_for_migration.
 check_queue_count_result(VHost, Opts, Skipped, VHostQueues) ->
     MigrationOpts = #migration_opts{
         vhost = VHost,
