@@ -8790,6 +8790,8 @@ init_state_runs_earlier_version_fix_test(_Config) ->
     ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
     ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
     ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> ['rabbit@other', node()] end),
     ok = meck:new(rqm_db, [passthrough, no_link]),
     ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
         {error, {no_exists, queue_migration_meta}}
@@ -8801,6 +8803,17 @@ init_state_runs_earlier_version_fix_test(_Config) ->
             meck:called(rabbit_table, wait, [
                 [queue_migration, queue_migration_status, queue_migration_meta]
             ])
+        ),
+        %% The marker table gets a copy on every running node.
+        [MetaDef] = [
+            Def
+         || {_, {rabbit_table, create, [queue_migration_meta, Def]}, _} <- meck:history(
+                rabbit_table
+            )
+        ],
+        ?assertEqual(
+            lists:sort(['rabbit@other', node()]),
+            lists:sort(proplists:get_value(disc_copies, MetaDef))
         ),
         ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() -> error(boom) end),
         rqm_init_state ! attempt,

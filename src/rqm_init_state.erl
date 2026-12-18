@@ -226,10 +226,13 @@ try_setup_schema() ->
                 {disc_copies, [node()]},
                 {type, ordered_set}
             ]},
+            %% Created with a copy on every running node, so the one-time
+            %% fix's marker is on every node from the start; a node that
+            %% joins later adds its copy below.
             {queue_migration_meta, [
                 {record_name, queue_migration_meta},
                 {attributes, record_info(fields, queue_migration_meta)},
-                {disc_copies, [node()]},
+                {disc_copies, lists:usort([node() | rabbit_nodes:list_running()])},
                 {type, set}
             ]}
         ],
