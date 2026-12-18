@@ -319,7 +319,10 @@ handle_check_shovel_plugin({error, shovel_plugin_not_enabled}, _Opts) ->
         "rqm: rabbitmq_shovel plugin must be enabled for migration. "
         "Enable the plugin with: rabbitmq-plugins enable rabbitmq_shovel"
     ),
-    {error, shovel_plugin_not_enabled}.
+    {error, shovel_plugin_not_enabled};
+handle_check_shovel_plugin({error, {shovel_supervisor_not_running, _}} = Error, _Opts) ->
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_khepri_disabled(ok, Opts) ->
     pre_migration_validation(no_rollback_pending, Opts);

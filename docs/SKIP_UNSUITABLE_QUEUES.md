@@ -377,7 +377,7 @@ curl -u guest:guest -X POST \
 
 Skip mode only applies to queue-level checks. These system-level checks still block migration:
 
-- Shovel plugin not enabled
+- Shovel plugin not enabled, or its shovel supervisor stopped on a node
 - Khepri enabled (must be disabled for migration)
 - `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` not enabled
 - Insufficient disk space

@@ -79,6 +79,7 @@
 
 -export([
     start_refused_while_migration_runs_test/1,
+    start_refused_while_shovel_supervisor_stopped_test/1,
     start_holds_lock_until_migration_has_it_test/1,
     start_waits_out_a_status_read_test/1,
     start_refused_when_migration_fails_before_record_test/1,
@@ -302,6 +303,7 @@
     check_queue_count_fails_when_all_mirrored_skipped_test/1,
     check_queue_count_fails_when_named_queues_skipped_test/1,
     plugin_not_ready_error_is_readable_test/1,
+    shovel_supervisor_not_running_test/1,
     validation_errors_are_readable_test/1,
     relaxed_checks_error_names_setting_test/1,
     memory_error_lists_nodes_test/1,
@@ -682,7 +684,8 @@ groups() ->
             compat_results_convert_latin1_queue_name_test,
             check_queue_count_fails_when_all_mirrored_skipped_test,
             check_queue_count_fails_when_named_queues_skipped_test,
-            plugin_not_ready_error_is_readable_test
+            plugin_not_ready_error_is_readable_test,
+            shovel_supervisor_not_running_test
         ]},
         {validation_error_text, [parallel], [
             validation_errors_are_readable_test,
@@ -713,6 +716,7 @@ groups() ->
         ]},
         {start_validation, [], [
             start_refused_while_migration_runs_test,
+            start_refused_while_shovel_supervisor_stopped_test,
             start_holds_lock_until_migration_has_it_test,
             start_waits_out_a_status_read_test,
             start_refused_when_migration_fails_before_record_test,
@@ -3236,6 +3240,101 @@ plugin_not_ready_error_is_readable_test(_Config) ->
         )
     ).
 
+%% The shovel plugin check refuses a start while a node's dynamic shovel
+%% supervisor is stopped, which a 3.13 mirrored_supervisor crash can leave
+%% for good, or while a node does not answer (#136). A node where the shovel
+%% plugin is not running is not reported.
+shovel_supervisor_not_running_test(_Config) ->
+    ok = meck:new(rabbit_plugins, [no_link]),
+    ok = meck:expect(rabbit_plugins, active, fun() -> [rabbitmq_shovel] end),
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), 'nohost@nohost'] end),
+    NoAnswer = {'nohost@nohost', {rpc_error, noconnection}},
+    try
+        ?assertEqual(not_enabled, rqm_checks:shovel_supervisor_status()),
+        ?assertEqual(
+            {error, {shovel_supervisor_not_running, [NoAnswer]}}, rqm_checks:check_shovel_plugin()
+        ),
+        with_registered(rabbit_shovel_sup, fun idle_process/0, fun() ->
+            ?assertEqual(stopped, rqm_checks:shovel_supervisor_status()),
+            ?assertEqual(
+                {error, {shovel_supervisor_not_running, [{node(), stopped}, NoAnswer]}},
+                rqm_checks:check_shovel_plugin()
+            ),
+            %% A supervisor that has lost its mirroring process, or does
+            %% not answer, is stopped too.
+            with_registered(
+                rabbit_shovel_dyn_worker_sup_sup,
+                fun() -> fake_supervisor([delegate]) end,
+                fun() -> ?assertEqual(stopped, rqm_checks:shovel_supervisor_status()) end
+            ),
+            with_registered(rabbit_shovel_dyn_worker_sup_sup, fun idle_process/0, fun() ->
+                ?assertEqual(stopped, rqm_checks:shovel_supervisor_status())
+            end),
+            with_registered(
+                rabbit_shovel_dyn_worker_sup_sup,
+                fun() -> fake_supervisor([delegate, mirroring]) end,
+                fun() ->
+                    ?assertEqual(running, rqm_checks:shovel_supervisor_status()),
+                    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+                    ?assertEqual(ok, rqm_checks:check_shovel_plugin())
+                end
+            )
+        end),
+        ?assertEqual(
+            <<
+                "The rabbitmq_shovel plugin's dynamic shovel supervisor is not running, or did "
+                "not answer, on 2 node(s): a@host (stopped), b@host (no answer). No shovel can "
+                "start on a node where it is stopped, so every non-empty queue that node leads "
+                "would fail to migrate. A known RabbitMQ 3.13 shovel supervisor crash leaves it "
+                "stopped. On each node listed, restart the shovel plugin ('rabbitmq-plugins "
+                "disable rabbitmq_shovel' followed by 'rabbitmq-plugins enable rabbitmq_shovel', "
+                "and enable rabbitmq_shovel_management again if it was enabled), or restart "
+                "RabbitMQ on that node."
+            >>,
+            rqm_checks:format_validation_error(
+                {error,
+                    {shovel_supervisor_not_running, [
+                        {'a@host', stopped}, {'b@host', {rpc_error, timeout}}
+                    ]}}
+            )
+        )
+    after
+        meck:unload()
+    end.
+
+with_registered(Name, Start, Fun) ->
+    Pid = spawn(Start),
+    true = register(Name, Pid),
+    try
+        Fun()
+    after
+        exit(Pid, kill),
+        wait_until_unregistered(Name)
+    end.
+
+wait_until_unregistered(Name) ->
+    case whereis(Name) of
+        undefined ->
+            ok;
+        _ ->
+            timer:sleep(5),
+            wait_until_unregistered(Name)
+    end.
+
+idle_process() ->
+    receive
+        stop -> ok
+    end.
+
+%% Answers which_children as a mirrored supervisor with these live children.
+fake_supervisor(ChildIds) ->
+    receive
+        {'$gen_call', From, which_children} ->
+            gen:reply(From, [{Id, self(), worker, []} || Id <- ChildIds]),
+            fake_supervisor(ChildIds)
+    end.
+
 %% Batch allocation: the coordinator splits the batch evenly across the
 %% nodes, capped at the queues each node leads, so a batch never misses every
 %% leader and leaders stay balanced between batches.
@@ -3506,6 +3605,7 @@ batch_allocation_without_batch_size_test(_Config) ->
 validation_errors_are_readable_test(_Config) ->
     Errors = [
         shovel_plugin_not_enabled,
+        {shovel_supervisor_not_running, [{'a@host', stopped}]},
         khepri_enabled,
         relaxed_checks_disabled,
         {unsuitable_queues, #{problematic_queues => []}},
@@ -4417,6 +4517,15 @@ start_refused_while_migration_runs_test(_Config) ->
     after
         exit(Holder, kill)
     end.
+
+%% A stopped shovel supervisor stops the validation chain at its first step,
+%% with the error the start endpoint's 400 formats (#136).
+start_refused_while_shovel_supervisor_stopped_test(_Config) ->
+    mock_validation_chain(),
+    Error = {error, {shovel_supervisor_not_running, [{node(), stopped}]}},
+    ok = meck:expect(rqm_checks, check_shovel_plugin, 0, Error),
+    ?assertEqual(Error, rqm:validate_and_start(#{vhost => <<"/">>})),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_khepri_disabled, 0)).
 
 %% The checks run once per start. The start holds the migration lock while it
 %% is checked, so no other migration or start can run meanwhile, and the

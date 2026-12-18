@@ -219,6 +219,23 @@ See [Plugin Initialization](#plugin-initialization) for the full lifecycle of `i
 
 ---
 
+#### 8. Shovel Supervisor Not Running
+
+**Error:** `shovel_supervisor_not_running`
+
+The rabbitmq_shovel plugin's dynamic shovel supervisor has stopped on the nodes listed as `stopped`, or those listed as `no answer` did not reply in time. On RabbitMQ 3.13, a shovel supervisor crash (see [Known Issues on Open-Source RabbitMQ 3.13.7](OSS_313_KNOWN_ISSUES.md)) can stop it on a node for good. No shovel can start there afterwards, so every non-empty queue that node leads would fail to migrate.
+
+**Solution:** restart the shovel plugin on each node listed (run on that node, or pass `-n <node>`):
+```bash
+rabbitmq-plugins disable rabbitmq_shovel
+rabbitmq-plugins enable rabbitmq_shovel
+# if it was enabled before:
+rabbitmq-plugins enable rabbitmq_shovel_management
+```
+This leaves queues alone. If the plugin does not come back, restart RabbitMQ on that node (`rabbitmqctl stop_app`, then `rabbitmqctl start_app`). Restarting RabbitMQ restarts the node's queue mirrors, which may then need to synchronize before the next start.
+
+---
+
 ### EC2 Refused the EBS Snapshot Dry Run
 
 **Error:** `EC2 refused the EBS snapshot dry run (UnauthorizedOperation) on N node(s)`
