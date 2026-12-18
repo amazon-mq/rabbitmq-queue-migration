@@ -106,18 +106,15 @@ create_snapshot(none, _VHost) ->
 %% Fails only when EC2 refuses the request with UnauthorizedOperation. Any other
 %% outcome (throttling, a transport error, volume discovery) is logged and
 %% passes: it says nothing about permissions, and the real snapshot reports it.
-%% Always ok outside ebs mode.
+%% An exception is not caught here: the caller,
+%% rqm_checks:check_snapshot_permitted_on_all_nodes/0, logs it with the node's
+%% name and lets the node pass. Always ok outside ebs mode.
 -spec check_snapshot_permitted() -> ok | {error, {snapshot_not_permitted, string()}}.
 check_snapshot_permitted() ->
     check_snapshot_permitted(rqm_config:snapshot_mode()).
 
 check_snapshot_permitted(ebs) ->
-    try dry_run_snapshot() of
-        Result -> dry_run_result(Result)
-    catch
-        Class:Reason ->
-            skip_permission_check({Class, Reason})
-    end;
+    dry_run_result(dry_run_snapshot());
 check_snapshot_permitted(_SnapshotMode) ->
     ok.
 
@@ -170,19 +167,11 @@ check_no_snapshots_in_progress(ebs) ->
     check_ebs_snapshots_in_progress().
 
 check_ebs_snapshots_in_progress() ->
-    {ok, Region} = rabbitmq_aws_config:region(),
-    ok = rabbitmq_aws:set_region(Region),
-    case rqm_ebs:instance_volumes() of
-        {ok, {_InstanceId, Volumes}} ->
-            case find_rabbitmq_volume(Volumes) of
-                {ok, Volume} ->
-                    check_volume_snapshots_in_progress(proplists:get_value(volume_id, Volume));
-                {error, _} = Error ->
-                    ?LOG_DEBUG("rqm: skipping snapshot check, volume not found: ~p", [Error]),
-                    ok
-            end;
-        {error, _} = Error ->
-            ?LOG_DEBUG("rqm: skipping snapshot check, cannot get volumes: ~p", [Error]),
+    case discover_data_volume() of
+        {ok, _InstanceId, Volume} ->
+            check_volume_snapshots_in_progress(proplists:get_value(volume_id, Volume));
+        {error, {volume_discovery_failed, _}} = Error ->
+            ?LOG_DEBUG("rqm: skipping snapshot check, volume not found: ~p", [Error]),
             ok
     end.
 
