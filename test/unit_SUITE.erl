@@ -8947,8 +8947,8 @@ earlier_version_fix_records_test(_Config) ->
             ?assertNotEqual(undefined, CompletedAt),
             Expected =
                 <<"Left ", LeftAs/binary, " by an earlier plugin version, which did not ",
-                    "finish it. Marked failed when version ", Version/binary,
-                    " first started on this cluster.">>,
+                    "finish it. Marked failed by the one-time fix when version ", Version/binary,
+                    " started on this cluster.">>,
             ?assertEqual(Expected, binary:part(Error, 0, byte_size(Expected)))
         end,
         [
@@ -9152,6 +9152,17 @@ earlier_version_fix_failed_can_end_rollback_test(_Config) ->
         rqm:mark_rollback_completed(rqm_util:format_migration_id(OtherId))
     ),
     ?assertEqual(failed, migration_status(OtherId)),
+    %% A mark that read the marker just before the fix listed the migration is
+    %% repeated once.
+    Late = earlier_version_record(5, in_progress, undefined, undefined),
+    ok = mnesia:dirty_write(Late),
+    ok = mnesia:dirty_delete(queue_migration_meta, earlier_version_fix),
+    {ok, {failed, [LateId]}} = rqm_db:fail_unfinished_from_earlier_version(),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, failed_by_earlier_version_fix, 1, meck:seq([false, true])),
+    ?assertEqual({ok, changed}, rqm:mark_rollback_completed(rqm_util:format_migration_id(LateId))),
+    ?assertEqual(rollback_completed, migration_status(LateId)),
+    ok = meck:unload(rqm_db),
     %% Nor while a migration runs.
     Again = earlier_version_record(4, in_progress, undefined, undefined),
     ok = mnesia:dirty_write(Again),

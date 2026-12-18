@@ -745,9 +745,9 @@ fail_left_by_earlier_version(
 
 left_by_earlier_version_error(Status, Version, Error) ->
     Text = rqm_util:unicode_format(
-        "Left ~ts by an earlier plugin version, which did not finish it. Marked failed when "
-        "version ~ts first started on this cluster. The plugin cannot tell whether the "
-        "cluster was restored from this migration's snapshots",
+        "Left ~ts by an earlier plugin version, which did not finish it. Marked failed by "
+        "the one-time fix when version ~ts started on this cluster. The plugin cannot tell "
+        "whether the cluster was restored from this migration's snapshots",
         [Status, Version]
     ),
     case Error of

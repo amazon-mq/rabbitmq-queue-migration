@@ -260,12 +260,12 @@ Downgrading the plugin is never supported. Once a version has started on a clust
 
 Starting with 2.2.0, a start is refused while any migration record is `in_progress`, or `interrupted` without a completion time, and no migration is running (see [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped)). Earlier versions do not refuse a start for such a record, so a cluster upgraded from one can hold records that version never finished, for example the record restored from a migration's own snapshots after a rollback, or one whose coordinator stopped.
 
-So the first time 2.2.0 or later starts on a cluster, the plugin marks each of those records `failed` before it reports itself ready on any node. The plugin cannot tell whether the cluster was restored from such a migration's snapshots, so it does not mark it `rollback_completed` or `rollback_skipped`. It records in its own Mnesia table, on every node, that the fix has run, and does not run it again, on any node, after a restart or a plugin disable and enable: a record left `in_progress` after that has really lost its coordinator, and keeps refusing starts. The fix runs once on a fresh install too, finding nothing to change. Because downgrades are not supported, the record that the fix has run stays in place for good.
+So the first time 2.2.0 or later starts on a cluster, the plugin marks each of those records `failed` before it reports itself ready on any node. The plugin cannot tell whether the cluster was restored from such a migration's snapshots, so it does not mark it `rollback_completed` or `rollback_skipped`. It records in its own Mnesia table, on every node, that the fix has run, and does not run it again, on any node, after a restart or a plugin disable and enable (only a restore from snapshots taken before 2.2.0, which do not hold that record, makes it run again; see below): a record left `in_progress` after that has really lost its coordinator, and keeps refusing starts. The fix runs once on a fresh install too, finding nothing to change. Because downgrades are not supported, the record that the fix has run stays in place, apart from such a restore.
 
 A record the fix changed is `failed`, its completion time is when the fix ran, and its `error` starts with:
 
 ```
-Left in_progress by an earlier plugin version, which did not finish it. Marked failed when version 2.2.0 first started on this cluster.
+Left in_progress by an earlier plugin version, which did not finish it. Marked failed by the one-time fix when version 2.2.0 started on this cluster.
 ```
 
 (`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs.
