@@ -566,7 +566,7 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 
 **Tests:**
 1. **EndToEndMigrationTest** - Happy path migration validation
-2. **InterruptionTest** - Migration interruption handling
+2. **InterruptionTest** - Migration interruption handling, the status changes allowed afterwards, and that a monitoring user's refused `rollback_completed` leaves the status unchanged
 3. **SkipUnsuitableTest** - Skip unsuitable queues feature (25 suitable + 5 unsuitable)
 4. **SkipMultiIssueTest** - Skip unsuitable queues that each have two issues (10 suitable + 2 unsuitable, one suitable and both unsuitable queues named in `queue_names`)
 5. **UnsynchronizedQueueTest** - The 400 for a queue with unsynchronized mirrors (1 queue with manual sync)
@@ -575,7 +575,7 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 8. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
 9. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
 10. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
-11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that a refused start creates no migration
+11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that a refused start creates no migration and a refused interrupt does not stop a running one
 
 **CI Integration:** All tests run automatically in GitHub Actions
 

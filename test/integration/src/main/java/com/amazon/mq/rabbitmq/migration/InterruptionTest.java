@@ -4,11 +4,13 @@ import com.amazon.mq.rabbitmq.ClusterTopology;
 import com.rabbitmq.http.client.Client;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import com.rabbitmq.http.client.domain.UserPermissions;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,6 +26,7 @@ public class InterruptionTest {
   private static final int QUEUE_COUNT = 50;
   private static final int TOTAL_MESSAGES = 10000;
   private static final int INTERRUPT_AFTER_QUEUES = 1;
+  private static final String MONITORING_USER = "rqm-interrupt-monitoring";
   private static final int SMALL_SIZE = 4096; // 4K
   private static final int MEDIUM_SIZE = 8192; // 8K
   private static final int LARGE_SIZE = 16384; // 16K
@@ -87,7 +90,7 @@ public class InterruptionTest {
 
       // Phase 6: Status changes allowed only from the expected state
       logger.info("=== Phase 6: Repeat interrupt, then mark the migration rolled back ===");
-      valid &= checkStatusTransitions(client, migrationId);
+      valid &= checkStatusTransitions(config, client, migrationId);
 
       if (valid) {
         logger.info("✅ Interruption test passed!");
@@ -104,11 +107,12 @@ public class InterruptionTest {
 
   /**
    * An interrupt of an interrupted migration changes nothing and succeeds. Once no migration is
-   * running, the interrupted migration can be marked rollback_completed, as after a restore from its
-   * snapshots; a repeat reports nothing updated, and it can no longer be interrupted.
+   * running, the interrupted migration can be marked rollback_completed, as after a restore from
+   * its snapshots; a repeat reports nothing updated, and it can no longer be interrupted. Before
+   * that, a monitoring user's rollback_completed is refused and leaves the migration interrupted.
    */
-  private static boolean checkStatusTransitions(QueueMigrationClient client, String migrationId)
-      throws Exception {
+  private static boolean checkStatusTransitions(
+      TestConfiguration config, QueueMigrationClient client, String migrationId) throws Exception {
     boolean valid = true;
     String markRolledBack = "{\"status\":\"rollback_completed\"}";
 
@@ -123,6 +127,9 @@ public class InterruptionTest {
       }
       Thread.sleep(1000);
     }
+
+    // The same request an administrator sends next, from a user who may not send it.
+    valid &= checkRefusedStatusUpdate(config, client, migrationId, markRolledBack);
 
     HttpResponse<String> marked = client.postMigrationRaw("status", migrationId, markRolledBack);
     valid &= expect(marked, 200, "rollback_completed for an interrupted migration");
@@ -145,6 +152,53 @@ public class InterruptionTest {
     valid &= expect(notSkipped, 409, "rollback_skipped for a rolled-back migration");
     valid &= expectField(notSkipped, "status", "rollback_completed");
     return valid;
+  }
+
+  private static boolean checkRefusedStatusUpdate(
+      TestConfiguration config, QueueMigrationClient client, String migrationId, String body)
+      throws Exception {
+    String before = storedStatus(client, migrationId);
+    Client admin = config.createHttpClient();
+    String password = "rqm-interrupt-" + UUID.randomUUID();
+    try {
+      admin.createUser(MONITORING_USER, password.toCharArray(), List.of("monitoring"));
+      admin.updatePermissions(
+          config.getVirtualHost(), MONITORING_USER, new UserPermissions(".*", ".*", ".*"));
+      QueueMigrationClient monitoring =
+          new QueueMigrationClient(
+              config.getHttpHost(),
+              config.getHttpPort(),
+              MONITORING_USER,
+              password,
+              config.getVirtualHost(),
+              config.getSslContext());
+      HttpResponse<String> refused = monitoring.postMigrationRaw("status", migrationId, body);
+      boolean valid = expect(refused, 401, "rollback_completed from a monitoring user");
+      valid &= expectField(refused, "reason", "Not administrator user");
+      String after = storedStatus(client, migrationId);
+      if (!before.equals(after)) {
+        logger.error(
+            "❌ A refused rollback_completed changed the status from {} to {}", before, after);
+        valid = false;
+      }
+      return valid;
+    } finally {
+      try {
+        admin.deleteUser(MONITORING_USER);
+      } catch (Exception e) {
+        // Best effort: the user may not have been created.
+        logger.warn("Could not delete user {}: {}", MONITORING_USER, e.getMessage());
+      }
+    }
+  }
+
+  private static String storedStatus(QueueMigrationClient client, String migrationId)
+      throws Exception {
+    QueueMigrationClient.MigrationDetailResponse details = client.getMigrationDetails(migrationId);
+    if (details == null) {
+      throw new IllegalStateException("migration " + migrationId + " not found");
+    }
+    return details.getStatus();
   }
 
   private static boolean expect(HttpResponse<String> response, int status, String what) {

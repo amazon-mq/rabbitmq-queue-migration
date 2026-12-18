@@ -58,7 +58,7 @@ public class AuthorizationTest {
     try {
       ClusterTopology topology = MigrationTestSetup.topologyFromArgs(args);
       TestConfiguration config = new TestConfiguration(topology);
-      config.setQueueCount(2);
+      config.setQueueCount(10);
       config.setTotalMessages(0);
 
       String scheme = topology.isLoadBalancerMode() ? "https" : "http";
@@ -77,7 +77,7 @@ public class AuthorizationTest {
       logger.info("=== Phase 0: Cleanup ===");
       CleanupEnvironment.performCleanup(config);
 
-      logger.info("=== Phase 1: Setup (2 empty queues, test users) ===");
+      logger.info("=== Phase 1: Setup (10 empty queues, test users) ===");
       MigrationTestSetup.execute(config);
       admin = config.createHttpClient();
       String vhost = config.getVirtualHost();
@@ -90,17 +90,26 @@ public class AuthorizationTest {
       int migrationsBefore = migrationCount();
       String startPath = "/queue-migration/start/" + enc(vhost);
       expectRefused(MONITORING_USER, "POST", startPath, "{}", NOT_ADMIN);
-      // A start that got through would create its record and suspend listeners asynchronously.
+      // A start that got through writes its migration record before it prepares the nodes,
+      // so the record count catches every leaked start and listeners need no check of their own.
+      // A start replies before its migration writes that record, so wait before counting.
       Thread.sleep(3000);
       check(migrationCount() == migrationsBefore, "a refused start created a migration record");
-      check(
-          ConnectionTest.runConnectionTests(config),
-          "AMQP connections failed after a refused start, so listeners were suspended");
 
       logger.info("=== Phase 3: Start a migration as administrator ===");
       Response started = send(adminUser, adminPassword, "POST", startPath, "{}");
-      check(started.status == 200, "administrator start returned " + started);
       String migrationId = mapper.readTree(started.body).path("migration_id").asText();
+      if (started.status != 200 || migrationId.isEmpty()) {
+        throw new RuntimeException("administrator start returned " + started);
+      }
+      // Refused interrupts while the migration runs. One that got through while queues were
+      // still to start would end the migration interrupted, and the wait for completed below
+      // would fail. A leak is missed if the interrupt lands before the record exists (404) or
+      // after the last queue has started (completed overwrites it).
+      String runningInterruptPath = "/queue-migration/interrupt/" + migrationId;
+      expectRefused(MONITORING_USER, "POST", runningInterruptPath, null, NOT_ADMIN);
+      expectRefused(MANAGEMENT_USER, "POST", runningInterruptPath, null, NOT_ADMIN);
+      expectRefused(NO_TAGS_USER, "POST", runningInterruptPath, null, NOT_MANAGEMENT);
       waitForStatus(config.createMigrationClient(), migrationId, "completed");
 
       logger.info("=== Phase 4: Who can call each endpoint ===");
@@ -171,7 +180,8 @@ public class AuthorizationTest {
               + "\"}",
           400);
       check("completed".equals(storedStatus(migrationId)), "a refused status value was stored");
-      // Only a rollback_pending migration can be marked rolled back; this one completed.
+      // rollback_completed is accepted, with no migration running, only from rollback_pending,
+      // in_progress or interrupted (a repeat is a no-op 200); this one completed.
       expectConflict(statusPath, rollbackCompleted, "completed");
       check(
           "completed".equals(storedStatus(migrationId)),
@@ -279,6 +289,9 @@ public class AuthorizationTest {
 
   private static int migrationCount() throws Exception {
     Response r = send(adminUser, adminPassword, "GET", "/queue-migration/status", null);
+    if (r.status != 200) {
+      throw new RuntimeException("GET /queue-migration/status returned " + r);
+    }
     return mapper.readTree(r.body).path("migrations").size();
   }
 
