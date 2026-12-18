@@ -168,28 +168,44 @@ Node-specific port configuration:
 
 ## Manual Testing
 
+These commands are run from the plugin's root directory.
+
 ### Start Cluster Only
 
+Build the plugin, copy it to the Docker build directory, then start the
+cluster:
+
 ```bash
-make --file integration-test.mk --directory test/integration start-cluster
+make DIST_AS_EZS=true dist
+make --file integration-test.mk rabbitmq-queue-migration-plugin
+make --directory test/integration start-cluster
 ```
+
+The copy step does nothing if `test/integration/docker/rabbitmq_queue_migration.ez`
+already exists, so remove that file after rebuilding the plugin.
 
 ### Run Test Against Existing Cluster
 
+Build the test jar, then run a scenario in a subshell so that your shell
+stays in the root directory:
+
 ```bash
-cd test/integration &&
-  java -jar target/migration-test-setup-1.0.0.jar end-to-end \
-    --queue-count=10 \
-    --total-messages=1000 \
-    --migration-timeout=300 \
-    --hostname=localhost \
-    --port=15672
+make --directory test/integration package
+(
+  cd test/integration &&
+    java -jar target/migration-test-setup-1.0.0.jar end-to-end \
+      --queue-count=10 \
+      --total-messages=1000 \
+      --migration-timeout=300 \
+      --hostname=localhost \
+      --port=15672
+)
 ```
 
 ### Stop Cluster
 
 ```bash
-make --file integration-test.mk --directory test/integration stop-cluster
+make --directory test/integration stop-cluster
 ```
 
 ## Test Configuration Options
