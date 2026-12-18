@@ -15,13 +15,6 @@
 %% briefly before deciding that a migration holds it; global backs off for up
 %% to a quarter, half and one second.
 -define(START_LOCK_RETRIES, 3).
-%% How long preparation waits for client connections of every protocol to
-%% close before it logs that some are still open (#300).
--ifdef(TEST).
--define(CONNECTIONS_CLOSED_TIMEOUT_MS, 300).
--else.
--define(CONNECTIONS_CLOSED_TIMEOUT_MS, 10000).
--endif.
 %% The migration lock's requester id for status reads.
 -define(STATUS_LOCK_ID, {?MODULE, status}).
 %% Shovel completion stability check iterations
@@ -80,7 +73,6 @@
     spawn_dispatch/3,
     stop_node_watch/1,
     collect_remaining_preparation/5,
-    ensure_no_local_connections/0,
     restore_connection_listeners/1,
     wait_for_total_queue_count/2,
     wait_for_per_queue_migration_results/2,
@@ -2958,29 +2950,6 @@ get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
             false
     end.
 
-%% Whether every client connection on this node, of every protocol, has
-%% closed. Most protocols close asynchronously, so this waits up to
-%% CONNECTIONS_CLOSED_TIMEOUT_MS for them (#300).
--spec ensure_no_local_connections() -> boolean().
-ensure_no_local_connections() ->
-    ensure_no_local_connections(
-        erlang:monotonic_time(millisecond) + ?CONNECTIONS_CLOSED_TIMEOUT_MS
-    ).
-
-ensure_no_local_connections(Deadline) ->
-    case rqm_util:local_client_connections() of
-        [] ->
-            true;
-        [_ | _] ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true ->
-                    false;
-                false ->
-                    timer:sleep(100),
-                    ensure_no_local_connections(Deadline)
-            end
-    end.
-
 %% @doc Get rollback pending migration as JSON string for HOTW workflow
 %% Returns the most recent rollback_pending migration, which may still be
 %% running, as the JSON binary itself, not wrapped in {ok, _}, and
@@ -3310,7 +3279,7 @@ format_error_reason(Reason) ->
 
 %% @doc Prepare the RabbitMQ node connections for migration
 %% 1. Suspend non-HTTP listeners (blocks AMQP connections, keeps HTTP API available)
-%% 2. Close existing AMQP connections (stub - to be implemented)
+%% 2. Close the client connections of every protocol, and wait for them to go
 %% Returns {ok, ConnectionPreparationState} on success for use in restoration
 -type connection_preparation_state() :: #{
     node := node(),
@@ -3337,11 +3306,10 @@ prepare_node_connections(VHost, Owner) ->
             {error, SuspendError} -> error({listeners_not_suspended, SuspendError})
         end,
 
-    % Step 2: Close existing client connections, of every protocol (#300)
-    {ok, NConnections} = rqm_util:close_all_client_connections(),
-
-    % Step 3: Ensure no connections
-    case ensure_no_local_connections() of
+    % Step 2: Close existing client connections, of every protocol, and wait
+    % for them to close (#300)
+    {NConnections, AllClosed} = rqm_util:close_local_client_connections(),
+    case AllClosed of
         true ->
             ?LOG_DEBUG("rqm: connection preparation: verified no local connections");
         _ ->

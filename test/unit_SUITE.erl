@@ -72,9 +72,13 @@
 
 %% Test cases
 -export([
-    close_connections_of_every_protocol_test/1,
-    open_connections_of_every_protocol_test/1,
-    wait_for_connections_to_close_test/1
+    every_protocol_closed_and_waited_for_test/1,
+    stopped_plugins_not_touched_test/1,
+    closing_connection_supervisor_skipped_test/1,
+    failed_listing_leaves_close_unverified_test/1,
+    late_connection_closed_test/1,
+    lingering_amqp10_reader_killed_test/1,
+    failed_amqp091_close_does_not_stop_others_test/1
 ]).
 
 -export([
@@ -425,9 +429,13 @@ groups() ->
     [
         %% Not parallel: meck replaces modules node-wide.
         {client_connections, [], [
-            close_connections_of_every_protocol_test,
-            open_connections_of_every_protocol_test,
-            wait_for_connections_to_close_test
+            every_protocol_closed_and_waited_for_test,
+            stopped_plugins_not_touched_test,
+            closing_connection_supervisor_skipped_test,
+            failed_listing_leaves_close_unverified_test,
+            late_connection_closed_test,
+            lingering_amqp10_reader_killed_test,
+            failed_amqp091_close_does_not_stop_others_test
         ]},
         {lost_node, [], [
             count_wait_reports_lost_node_test,
@@ -2226,118 +2234,262 @@ requires_admin_test(_Config) ->
 
 %% Client connections (#300)
 
-%% A migration closes the client connections of every protocol whose plugin
-%% runs, through each plugin, and only through running plugins. An AMQP 1.0
-%% connection also among the AMQP 0-9-1 connections is closed once.
-close_connections_of_every_protocol_test(_Config) ->
-    Amqp091 = spawn_connection(amqp091),
-    Amqp10 = spawn_connection(amqp10),
-    Stream = spawn_connection(stream),
-    mock_client_connection_plugins(
-        [rabbitmq_amqp1_0, rabbitmq_mqtt, rabbitmq_web_stomp, rabbitmq_stream],
-        #{amqp091 => [Amqp091], amqp10 => [Amqp10, Amqp091], stream => [Stream]}
-    ),
-    try
-        %% 1 AMQP 0-9-1, 1 AMQP 1.0, 2 MQTT, 3 Web STOMP and 1 stream.
-        ?assertEqual({ok, 8}, rqm_util:close_all_client_connections()),
+-define(CLOSE_REASON, "rqm: preparation").
+
+%% Every protocol's connections are closed, each as its plugin closes them,
+%% and waited for. The Web STOMP connection is a TLS one on a listener bound
+%% to an address of its own.
+every_protocol_closed_and_waited_for_test(_Config) ->
+    Conns = #{
+        amqp091 => [connection()],
+        amqp10 => [connection()],
+        mqtt => [connection()],
+        stomp => [connection()],
+        web_stomp => [connection()],
+        stream => [connection()]
+    },
+    with_plugins(all_plugins(), fun() ->
+        mock_connections(Conns, #{web_stomp_child => cowboy_tls, web_stomp_ip => {127, 0, 0, 2}}),
+        ?assertEqual({6, true}, rqm_util:close_local_client_connections()),
+        [?assertEqual(false, is_process_alive(P)) || P <- lists:append(maps:values(Conns))],
         ?assertEqual(
-            1, meck:num_calls(rabbit_networking, close_connections, [[Amqp091], '_'])
+            lists:sort([
+                {amqp091, ?CLOSE_REASON},
+                {amqp10, ?CLOSE_REASON},
+                {mqtt, maintenance},
+                {stomp, ?CLOSE_REASON},
+                {web_stomp, ?CLOSE_REASON},
+                {stream, ?CLOSE_REASON}
+            ]),
+            lists:sort(closed_connections())
         ),
-        ?assertEqual(1, meck:num_calls(rabbit_mqtt, close_local_client_connections, '_')),
-        ?assertEqual(
-            1, meck:num_calls(rabbit_web_stomp_listener, close_all_client_connections, '_')
-        ),
-        %% STOMP is not running.
-        ?assertEqual(0, meck:num_calls(rabbit_stomp, close_all_client_connections, '_')),
-        ?assertEqual({closed, Amqp10}, receive_closed(Amqp10)),
-        ?assertEqual({shutdown_message, Stream}, receive_closed(Stream)),
-        meck:wait(rabbit_amqp1_0_reader, shutdown, '_', 1000),
-        ?assertEqual(1, meck:num_calls(rabbit_amqp1_0_reader, shutdown, '_'))
-    after
-        [exit(P, kill) || P <- [Amqp091, Amqp10, Stream]]
-    end.
+        ?assert(meck:called(ranch, procs, [{acceptor, {127, 0, 0, 2}, 15673}, connections]))
+    end).
 
-%% The connections still open are those of every protocol a migration
-%% closes, from running plugins only.
-open_connections_of_every_protocol_test(_Config) ->
-    [A, B, C, D] = [spawn_connection(N) || N <- [a, b, c, d]],
-    mock_client_connection_plugins(
-        [rabbitmq_amqp1_0, rabbitmq_web_stomp],
-        #{
-            amqp091 => [A],
-            non_amqp => [B],
-            amqp10 => [C, A],
-            stomp => [D],
-            web_stomp => [D]
-        }
-    ),
-    try
-        %% STOMP is not running, but Web STOMP is.
-        ?assertEqual(lists:usort([A, B, C, D]), rqm_util:local_client_connections()),
-        ?assertEqual(0, meck:num_calls(rabbit_stomp, list, '_'))
-    after
-        [exit(P, kill) || P <- [A, B, C, D]]
-    end.
+%% A plugin that is not running is neither listed nor asked to close.
+stopped_plugins_not_touched_test(_Config) ->
+    Conns = #{amqp091 => [connection()]},
+    with_plugins([], fun() ->
+        mock_connections(Conns, #{}),
+        ?assertEqual({1, true}, rqm_util:close_local_client_connections()),
+        ?assertEqual(0, meck:num_calls(rabbit_amqp1_0, list, '_')),
+        ?assertEqual(0, meck:num_calls(rabbit_mqtt, local_connection_pids, '_')),
+        ?assertEqual(0, meck:num_calls(ranch, procs, '_')),
+        ?assertEqual(0, meck:num_calls(pg_local, get_members, '_'))
+    end).
 
-%% Preparation waits for asynchronously closed connections to go, and
-%% reports those that do not.
-wait_for_connections_to_close_test(_Config) ->
-    P = spawn_connection(mqtt),
-    ok = meck:new(rqm_util, [passthrough, no_link]),
-    try
-        ok = meck:expect(rqm_util, local_client_connections, 0, meck:seq([[P], [P], []])),
-        ?assertEqual(true, rqm:ensure_no_local_connections()),
-        ok = meck:expect(rqm_util, local_client_connections, 0, [P]),
-        ?assertEqual(false, rqm:ensure_no_local_connections())
-    after
-        exit(P, kill)
-    end.
+%% A connection supervisor that exits while it is listed is skipped, and the
+%% other connections are still closed.
+closing_connection_supervisor_skipped_test(_Config) ->
+    Conns = #{stomp => [connection(), connection()]},
+    with_plugins([rabbitmq_stomp], fun() ->
+        mock_connections(Conns, #{extra_stomp_sups => [exited_process()]}),
+        ?assertEqual({2, true}, rqm_util:close_local_client_connections()),
+        ?assertEqual([{stomp, ?CLOSE_REASON}, {stomp, ?CLOSE_REASON}], closed_connections())
+    end).
 
-%% A stand-in connection process that reports how it was asked to close.
-spawn_connection(Name) ->
-    Self = self(),
-    spawn(fun() ->
+%% A listing that fails is not read as no connections: the close is not
+%% verified, and the other protocols are still closed.
+failed_listing_leaves_close_unverified_test(_Config) ->
+    Conns = #{amqp091 => [connection()], web_stomp => [connection()]},
+    with_plugins([rabbitmq_web_stomp], fun() ->
+        mock_connections(Conns, #{}),
+        ok = meck:expect(ranch, procs, fun(_, connections) -> error(badarg) end),
+        ?assertEqual({1, false}, rqm_util:close_local_client_connections()),
+        ?assertEqual([{amqp091, ?CLOSE_REASON}], closed_connections())
+    end).
+
+%% A connection that registers after the first pass is closed too.
+late_connection_closed_test(_Config) ->
+    Late = connection(),
+    with_plugins([rabbitmq_mqtt], fun() ->
+        mock_connections(#{}, #{}),
+        Polls = counters:new(1, []),
+        ok = meck:expect(rabbit_mqtt, local_connection_pids, fun() ->
+            ok = counters:add(Polls, 1, 1),
+            case counters:get(Polls, 1) of
+                1 -> [];
+                _ -> alive([Late])
+            end
+        end),
+        ?assertEqual({1, true}, rqm_util:close_local_client_connections()),
+        ?assertEqual([{mqtt, maintenance}], closed_connections())
+    end).
+
+%% An AMQP 1.0 reader leaves the connection list once asked to close but can
+%% outlive it, waiting for its client. It counts as open until it is killed.
+lingering_amqp10_reader_killed_test(_Config) ->
+    Reader = spawn(fun() ->
         receive
-            {shutdown, _Reason} -> Self ! {shutdown_message, self(), Name}
+            {close, amqp10, _} -> timer:sleep(infinity)
+        end
+    end),
+    MRef = monitor(process, Reader),
+    with_plugins([rabbitmq_amqp1_0], fun() ->
+        mock_connections(#{}, #{}),
+        Asked = counters:new(1, []),
+        ok = meck:expect(rabbit_amqp1_0, list, fun() ->
+            case counters:get(Asked, 1) of
+                0 -> [Reader];
+                _ -> []
+            end
+        end),
+        ok = meck:expect(rabbit_amqp1_0_reader, shutdown, fun(Pid, Reason) ->
+            ok = counters:add(Asked, 1, 1),
+            Pid ! {close, amqp10, Reason},
+            ok
+        end),
+        ?assertEqual({1, true}, rqm_util:close_local_client_connections()),
+        receive
+            {'DOWN', MRef, process, Reader, Why} -> ?assertEqual(killed, Why)
+        after 1000 -> ct:fail(reader_not_killed)
         end
     end).
 
-receive_closed(Pid) ->
-    receive
-        {closed, Pid} -> {closed, Pid};
-        {shutdown_message, Pid, _} -> {shutdown_message, Pid}
-    after 1000 -> {not_closed, Pid}
+%% An AMQP 0-9-1 connection that fails its shutdown, as one that has just
+%% gone does, neither fails preparation nor keeps the others open.
+failed_amqp091_close_does_not_stop_others_test(_Config) ->
+    [Gone, Open] = [connection(), connection()],
+    with_plugins([], fun() ->
+        mock_connections(#{amqp091 => [Gone, Open]}, #{}),
+        ok = meck:expect(rabbit_reader, shutdown, fun
+            (Pid, _) when Pid =:= Gone ->
+                exit(Gone, kill),
+                exit({noproc, {gen_server, call, [Gone, shutdown]}});
+            (Pid, Reason) ->
+                close_connection(Pid, amqp091, Reason)
+        end),
+        ?assertEqual({2, true}, rqm_util:close_local_client_connections()),
+        ?assertEqual([{amqp091, ?CLOSE_REASON}], closed_connections())
+    end).
+
+all_plugins() ->
+    [rabbitmq_amqp1_0, rabbitmq_mqtt, rabbitmq_stomp, rabbitmq_web_stomp, rabbitmq_stream].
+
+%% Runs Fun with stand-in applications of these names running.
+with_plugins(Apps, Fun) ->
+    [
+        begin
+            ok = application:load(
+                {application, App, [
+                    {description, "stand-in"},
+                    {vsn, "0"},
+                    {modules, []},
+                    {registered, []},
+                    {applications, [kernel, stdlib]}
+                ]}
+            ),
+            ok = application:start(App)
+        end
+     || App <- Apps
+    ],
+    try
+        Fun()
+    after
+        [
+            begin
+                _ = application:stop(App),
+                _ = application:unload(App)
+            end
+         || App <- Apps
+        ]
     end.
 
-%% Mocks the plugins' connection functions. Running lists the plugin
-%% applications reported running; Pids gives each group's connections.
-mock_client_connection_plugins(Running, Pids) ->
+%% A stand-in connection process. Asked to close, it reports how and exits.
+connection() ->
     Self = self(),
-    Get = fun(Key) -> maps:get(Key, Pids, []) end,
-    ok = meck:new(rabbit_misc, [passthrough, no_link]),
-    ok = meck:expect(rabbit_misc, which_applications, 0, [
-        {App, "", ""}
-     || App <- [rabbit | Running]
-    ]),
+    spawn(fun() ->
+        receive
+            {close, Protocol, Reason} -> Self ! {closed, self(), Protocol, Reason};
+            %% As a stream connection is closed.
+            {shutdown, Reason} -> Self ! {closed, self(), stream, Reason}
+        end
+    end).
+
+close_connection(Pid, Protocol, Reason) ->
+    Pid ! {close, Protocol, Reason},
+    ok.
+
+closed_connections() ->
+    receive
+        {closed, _Pid, Protocol, Reason} -> [{Protocol, Reason} | closed_connections()]
+    after 100 -> []
+    end.
+
+alive(Pids) ->
+    [P || P <- Pids, is_process_alive(P)].
+
+exited_process() ->
+    {Pid, MRef} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> Pid
+    end.
+
+%% A stand-in ranch connection supervisor with one child, which exits with
+%% its child, as a connection's supervisor does.
+connection_sup(ChildId, Child) ->
+    spawn(fun() ->
+        MRef = monitor(process, Child),
+        (fun Loop() ->
+            receive
+                {'$gen_call', From, which_children} ->
+                    gen:reply(From, [{ChildId, Child, worker, []}]),
+                    Loop();
+                {'DOWN', MRef, process, Child, _} ->
+                    ok
+            end
+        end)()
+    end).
+
+%% Mocks each protocol's listing and closing. Conns gives each protocol's
+%% connections; a listing shows those still alive.
+mock_connections(Conns, Opts) ->
+    Get = fun(Protocol) -> alive(maps:get(Protocol, Conns, [])) end,
     ok = meck:new(rabbit_networking, [passthrough, no_link]),
-    ok = meck:expect(rabbit_networking, local_connections, 0, Get(amqp091)),
-    ok = meck:expect(rabbit_networking, local_non_amqp_connections, 0, Get(non_amqp)),
-    ok = meck:expect(rabbit_networking, close_connections, 2, ok),
+    ok = meck:expect(rabbit_networking, local_connections, fun() -> Get(amqp091) end),
+    ok = meck:new(rabbit_reader, [passthrough, no_link]),
+    ok = meck:expect(rabbit_reader, shutdown, fun(Pid, Reason) ->
+        close_connection(Pid, amqp091, Reason)
+    end),
     ok = meck:new(rabbit_amqp1_0, [non_strict, no_link]),
-    ok = meck:expect(rabbit_amqp1_0, list, 0, Get(amqp10)),
+    ok = meck:expect(rabbit_amqp1_0, list, fun() -> Get(amqp10) end),
     ok = meck:new(rabbit_amqp1_0_reader, [non_strict, no_link]),
-    ok = meck:expect(rabbit_amqp1_0_reader, shutdown, fun(Pid, _) ->
-        Self ! {closed, Pid},
-        ok
+    ok = meck:expect(rabbit_amqp1_0_reader, shutdown, fun(Pid, Reason) ->
+        close_connection(Pid, amqp10, Reason)
     end),
     ok = meck:new(rabbit_mqtt, [non_strict, no_link]),
-    ok = meck:expect(rabbit_mqtt, close_local_client_connections, 1, {ok, 2}),
-    ok = meck:new(rabbit_stomp, [non_strict, no_link]),
-    ok = meck:expect(rabbit_stomp, close_all_client_connections, 1, {ok, 5}),
-    ok = meck:expect(rabbit_stomp, list, 0, Get(stomp)),
-    ok = meck:new(rabbit_web_stomp_listener, [non_strict, no_link]),
-    ok = meck:expect(rabbit_web_stomp_listener, close_all_client_connections, 1, {ok, 3}),
-    ok = meck:expect(rabbit_web_stomp_listener, list_connections, 0, Get(web_stomp)),
+    ok = meck:expect(rabbit_mqtt, local_connection_pids, fun() -> Get(mqtt) end),
+    ok = meck:new(rabbit_mqtt_reader, [non_strict, no_link]),
+    ok = meck:expect(rabbit_mqtt_reader, close_connection, fun(Pid, Reason) ->
+        close_connection(Pid, mqtt, Reason)
+    end),
+    ok = meck:new(rabbit_stomp_reader, [non_strict, no_link]),
+    ok = meck:expect(rabbit_stomp_reader, close_connection, fun(Pid, Reason) ->
+        close_connection(Pid, stomp, Reason)
+    end),
+    ok = meck:new(rabbit_web_stomp_handler, [non_strict, no_link]),
+    ok = meck:expect(rabbit_web_stomp_handler, close_connection, fun(Pid, Reason) ->
+        close_connection(Pid, web_stomp, Reason)
+    end),
+    WebStompIp = maps:get(web_stomp_ip, Opts, {0, 0, 0, 0}),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(Node) when Node =:= node() ->
+        [
+            #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+            #listener{
+                node = node(), protocol = 'https/web-stomp', ip_address = WebStompIp, port = 15673
+            }
+        ]
+    end),
+    StompSups =
+        [connection_sup(rabbit_stomp_reader, P) || P <- maps:get(stomp, Conns, [])] ++
+            maps:get(extra_stomp_sups, Opts, []),
+    WebStompChild = maps:get(web_stomp_child, Opts, cowboy_clear),
+    WebStompSups = [connection_sup(WebStompChild, P) || P <- maps:get(web_stomp, Conns, [])],
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun
+        ({acceptor, {0, 0, 0, 0}, 61613}, connections) -> StompSups;
+        ({acceptor, Ip, 15673}, connections) when Ip =:= WebStompIp -> WebStompSups
+    end),
     ok = meck:new(pg_local, [passthrough, no_link]),
     ok = meck:expect(pg_local, get_members, fun(rabbit_stream_connections) -> Get(stream) end),
     ok.
