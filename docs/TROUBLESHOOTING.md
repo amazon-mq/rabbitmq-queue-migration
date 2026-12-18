@@ -304,6 +304,7 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 1. **Cluster recovery from a full cluster reboot.** When peer nodes are not yet up, `rabbit_table:wait/1` blocks until peer Mnesia replicas come online. As nodes come up one at a time, the plugin's tables on this node become reachable and the plugin transitions to `ready`.
 2. **Slow disc IO during peer Mnesia replication.** Large Mnesia datasets take longer to load.
+3. **First start of 2.2.0 or later while a node is down or the cluster is partitioned.** The table that records the one-time fix of records left by an earlier version is created only while every cluster node is running and connected. Each attempt logs `{marker_table_not_created, Reason}` until then.
 
 #### While `unavailable`
 
@@ -386,7 +387,7 @@ The first line is also logged for handled queue failures; the reason after it id
 
 The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
 
-Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Such a record needs no status change, and cannot be marked `rollback_completed` or `rollback_skipped`; the plugin does not know whether it was rolled back, so check only its queues, as in step 4 below.
+Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Such a record needs no status change, and cannot be marked `rollback_completed` or `rollback_skipped` (409); the plugin does not know whether it was rolled back. For each of its queues still `in_progress` or `failed`, do steps 2 to 4 below, skipping step 1 and any marking, and in step 4 use only steps 1 to 3 of [Recovering a Failed Queue](#recovering-a-failed-queue).
 
 **Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.
 

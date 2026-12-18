@@ -249,10 +249,10 @@ For a migrated queue (now `quorum`), redeclaration behaves as follows:
 **Never upgrade the plugin while a migration is running or while a rollback (a restore from snapshots) is pending.** Before an upgrade:
 
 - Wait until `GET /api/queue-migration/status` reports `not_running`.
-- If a migration is left `in_progress`, or `interrupted` without a completion time, work through [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped) first: wait until its queues stop changing, delete any shovels left for them, and check its queues. A version before 2.2.0 cannot mark such a record `rollback_skipped`; the upgrade marks it `failed` (see below).
+- If a migration is left `in_progress`, or `interrupted` without a completion time, work through [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped) steps 2 to 4 first. On versions before 2.2.0, `not_running` only means that no coordinator holds the migration lock: workers on other nodes may still be migrating that migration's queues after its coordinator stopped. Do not upgrade until its queue statuses have stopped changing and no `migration_<queue name>_p1` or `_p2` shovel is left for its queues. A version before 2.2.0 cannot mark such a record `rollback_skipped`; the upgrade marks it `failed` (see below).
 - For each `rollback_pending` migration you restore from its snapshots, do the restore and mark it `rollback_completed` before the upgrade (see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery)). A `rollback_pending` migration you keep as it is is marked `rollback_skipped` after the upgrade: versions before 2.2.0 cannot set `rollback_skipped`, and it refuses starts until it is marked.
 
-Then upgrade every node before starting another migration; migrations in a mixed-version cluster are not supported.
+Do not upgrade while the cluster is partitioned or a node is down. Then upgrade every node before starting another migration; migrations in a mixed-version cluster are not supported.
 
 Downgrading the plugin is never supported. Once a version has started on a cluster, do not go back to an earlier one.
 
@@ -270,11 +270,11 @@ Left in_progress by an earlier plugin version, which did not finish it. Marked f
 
 (`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs.
 
-A record the fix moved to `failed` needs no status change: `failed` is a normal end state and does not refuse a start, and it cannot be marked `rollback_completed` or `rollback_skipped` afterwards. The plugin does not know whether such a migration was rolled back, so only its queues need checking, as for [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery).
+A record the fix moved to `failed` needs no status change: `failed` is a normal end state and does not refuse a start, and it cannot be marked `rollback_completed` or `rollback_skipped` afterwards (the request returns 409). The plugin does not know whether such a migration was rolled back, so only its queues need checking. For every queue of it still `in_progress` or `failed`, follow steps 2 to 4 of [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped), skipping step 1 and any marking: every release creates the migration shovels so that they outlive their worker, so a shovel left by the earlier version can still be moving messages into the queue's `tmp_` queue after the upgrade. In step 4, recover a queue with steps 1 to 3 of [Recovering a Failed Queue](TROUBLESHOOTING.md#recovering-a-failed-queue), not its step 4.
 
 `rollback_pending` records are not changed: each one still needs an operator to decide whether to restore the cluster from its snapshots, and refuses starts until it is marked.
 
-If the fix fails, for example because a table is not available, the plugin logs it as a failed setup attempt (`{earlier_version_fix_failed, ...}`), stays `initializing` and retries, then reports `failed` like any other setup failure (see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization)). The broker keeps running.
+The plugin creates the table holding that record only while every cluster node is running and connected, so that two sides of a partition cannot each create it; until then each setup attempt fails with `{marker_table_not_created, Reason}` and is retried. If the fix fails, for example because a table is not available, the plugin logs it as a failed setup attempt (`{earlier_version_fix_failed, ...}`), stays `initializing` and retries, then reports `failed` like any other setup failure (see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization)). The broker keeps running.
 
 ---
 
