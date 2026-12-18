@@ -31,6 +31,7 @@
     check_plugin_ready_on_all_nodes/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
+    format_data_volume_not_found_error/1,
     format_too_many_queues_error/1,
     format_validation_error/1,
     check_active_alarms/0,
@@ -875,30 +876,82 @@ plugin_status_on(Node) ->
     end.
 
 %% @doc Check, on every running node, that EC2 does not refuse the node's
-%% migration snapshot, using a DryRun of the real request. Catching a refusal
-%% here avoids disconnecting every client first, which migration preparation
-%% does before it takes the snapshots. A node that cannot be checked is logged
-%% and passes, like a dry run that did not complete.
+%% migration snapshot, using a DryRun of the real request, and that the node's
+%% data volume can be found. Catching either here avoids disconnecting every
+%% client first, which migration preparation does before it takes the
+%% snapshots. A refusal is reported before a missing volume, which is then
+%% logged. A node that cannot be checked is logged and passes, like a dry run
+%% that did not complete.
 -spec check_snapshot_permitted_on_all_nodes() ->
-    ok | {error, {snapshot_not_permitted_on_nodes, [node()]}}.
+    ok
+    | {error, {snapshot_not_permitted_on_nodes, [node()]}}
+    | {error, {data_volume_not_found_on_nodes, [{node(), rqm_snapshot:data_volume_not_found()}]}}.
 check_snapshot_permitted_on_all_nodes() ->
     Nodes = rabbit_nodes:list_running(),
     Results = lists:zip(
         Nodes,
         erpc:multicall(Nodes, rqm_snapshot, check_snapshot_permitted, [], ?THIRTY_SECONDS_MS)
     ),
-    case lists:filtermap(fun refused_node/1, Results) of
-        [] -> ok;
-        Refused -> {error, {snapshot_not_permitted_on_nodes, Refused}}
+    Failures = lists:filtermap(fun failed_node/1, Results),
+    case
+        {
+            [Node || {Node, not_permitted} <- Failures],
+            [{Node, Details} || {Node, {data_volume_not_found, Details}} <- Failures]
+        }
+    of
+        {[], []} ->
+            ok;
+        {[], NotFound} ->
+            {error, {data_volume_not_found_on_nodes, NotFound}};
+        {Refused, []} ->
+            {error, {snapshot_not_permitted_on_nodes, Refused}};
+        {Refused, NotFound} ->
+            ?LOG_ERROR("rqm: ~ts", [format_data_volume_not_found_error(NotFound)]),
+            {error, {snapshot_not_permitted_on_nodes, Refused}}
     end.
 
-refused_node({_Node, {ok, ok}}) ->
+failed_node({_Node, {ok, ok}}) ->
     false;
-refused_node({Node, {ok, {error, {snapshot_not_permitted, _}}}}) ->
-    {true, Node};
-refused_node({Node, Result}) ->
+failed_node({Node, {ok, {error, {snapshot_not_permitted, _}}}}) ->
+    {true, {Node, not_permitted}};
+failed_node({Node, {ok, {error, {data_volume_not_found, Details}}}}) ->
+    {true, {Node, {data_volume_not_found, Details}}};
+failed_node({Node, Result}) ->
     ?LOG_WARNING("rqm: snapshot permissions not checked on node ~tp: ~tp", [Node, Result]),
     false.
+
+-spec format_data_volume_not_found_error([{node(), rqm_snapshot:data_volume_not_found()}]) ->
+    binary().
+format_data_volume_not_found_error(NotFound) ->
+    rqm_util:unicode_format(
+        "The EBS data volume to snapshot was not found on ~b node(s): ~ts.",
+        [
+            length(NotFound),
+            lists:join("; ", [
+                rqm_util:unicode_format("~ts (~ts)", [atom_to_list(Node), volume_not_found(Details)])
+             || {Node, Details} <- NotFound
+            ])
+        ]
+    ).
+
+volume_not_found(#{reason := no_rabbitmq_volumes_found, ebs_volume_device := Device}) ->
+    rqm_util:unicode_format(
+        "no attached EBS volume has device ~ts. Set queue_migration.ebs_volume_device to "
+        "the device name EC2 reports for the RabbitMQ data volume's attachment, such as "
+        "/dev/sdh, not the NVMe name the operating system shows, and restart the node",
+        [Device]
+    );
+volume_not_found(#{
+    reason := {multiple_rabbitmq_volumes_found, VolumeIds}, ebs_volume_device := Device
+}) ->
+    rqm_util:unicode_format(
+        "~b attached EBS volumes have device ~ts: ~ts. The plugin snapshots exactly one "
+        "volume; set queue_migration.ebs_volume_device to the RabbitMQ data volume's "
+        "device and restart the node",
+        [length(VolumeIds), Device, lists:join(", ", VolumeIds)]
+    );
+volume_not_found(#{reason := Reason}) ->
+    rqm_util:unicode_format("~tp", [Reason]).
 
 -spec format_snapshot_not_permitted_error([node()]) -> binary().
 format_snapshot_not_permitted_error(RefusedNodes) ->
@@ -1447,6 +1500,8 @@ format_validation_error({error, partitions_detected}) ->
     <<"Cluster partitions detected. Resolve network partitions before migration.">>;
 format_validation_error({error, {snapshot_not_permitted_on_nodes, Nodes}}) ->
     format_snapshot_not_permitted_error(Nodes);
+format_validation_error({error, {data_volume_not_found_on_nodes, NotFound}}) ->
+    format_data_volume_not_found_error(NotFound);
 format_validation_error({error, {plugin_not_ready_on_nodes, BadNodes}}) ->
     rqm_util:unicode_format(
         "The queue migration plugin cannot confirm it is ready on ~b node(s): ~ts. "

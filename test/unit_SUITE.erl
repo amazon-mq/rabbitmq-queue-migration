@@ -260,6 +260,11 @@
     unchecked_node_passes_snapshot_check_test/1,
     migration_error_with_non_latin1_queue_name_test/1,
     missing_data_volume_test/1,
+    recurring_volume_discovery_failures_fail_dry_run_test/1,
+    transient_volume_discovery_failure_passes_dry_run_test/1,
+    data_volume_not_found_on_all_nodes_message_test/1,
+    data_volume_not_found_message_names_each_cause_test/1,
+    snapshot_refusal_reported_before_missing_volume_test/1,
     snapshots_in_progress_checks_data_volume_test/1,
     snapshots_in_progress_skipped_without_data_volume_test/1,
     status_json_converts_latin1_error_test/1,
@@ -659,6 +664,11 @@ groups() ->
             unchecked_node_passes_snapshot_check_test,
             migration_error_with_non_latin1_queue_name_test,
             missing_data_volume_test,
+            recurring_volume_discovery_failures_fail_dry_run_test,
+            transient_volume_discovery_failure_passes_dry_run_test,
+            data_volume_not_found_on_all_nodes_message_test,
+            data_volume_not_found_message_names_each_cause_test,
+            snapshot_refusal_reported_before_missing_volume_test,
             snapshots_in_progress_checks_data_volume_test,
             snapshots_in_progress_skipped_without_data_volume_test,
             status_json_converts_latin1_error_test,
@@ -2128,20 +2138,134 @@ status_json_converts_latin1_error_test(_Config) ->
         ]
     ).
 
-%% With no volume at the configured device, the dry run must pass (the
-%% failure is not about permissions) without sending a CreateSnapshot, and
-%% the real snapshot must fail with volume_discovery_failed.
+%% With no volume at the configured device, the real snapshot would fail
+%% after migration preparation has closed every client connection, so the dry
+%% run must fail too, without sending a CreateSnapshot (#130). The device is
+%% not the default, so the check must read the setting.
 missing_data_volume_test(_Config) ->
     mock_ebs_instance(
-        [describe_volumes_item("vol-root", "/dev/xvda", [{"Name", "root-disk"}])],
+        [describe_volumes_item("vol-data", "/dev/sdh", [{"Name", "my-cluster"}])],
         {error, unexpected}
     ),
-    ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
+    ok = application:set_env(rabbitmq_queue_migration, ebs_volume_device, "/dev/sdf"),
+    ?assertEqual(
+        {error,
+            {data_volume_not_found, #{
+                reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdf"
+            }}},
+        rqm_snapshot:check_snapshot_permitted()
+    ),
     ?assertEqual(
         {error, {volume_discovery_failed, no_rabbitmq_volumes_found}},
         rqm_snapshot:create_snapshot(<<"/">>)
     ),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% More than one volume at the configured device fails the dry run as well.
+recurring_volume_discovery_failures_fail_dry_run_test(_Config) ->
+    Data = fun(Id) -> describe_volumes_item(Id, "/dev/sdh", [{"Name", "my-cluster"}]) end,
+    mock_ebs_instance([Data("vol-a"), Data("vol-b")], {error, unexpected}),
+    ?assertEqual(
+        {error,
+            {data_volume_not_found, #{
+                reason => {multiple_rabbitmq_volumes_found, ["vol-a", "vol-b"]},
+                ebs_volume_device => "/dev/sdh"
+            }}},
+        rqm_snapshot:check_snapshot_permitted()
+    ),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% Discovery failures that may not recur pass: an EC2 API that stays
+%% unavailable, missing credentials, no volumes at all (a DescribeVolumes sent
+%% to the fallback region lists none), and no instance ID (the instance
+%% metadata service can time out).
+transient_volume_discovery_failure_passes_dry_run_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    lists:foreach(
+        fun(Result) ->
+            ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _) -> Result end),
+            ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted())
+        end,
+        [
+            {error, "AWS service is unavailable"},
+            {error, credentials},
+            {ok, describe_volumes_response([])}
+        ]
+    ),
+    ok = meck:expect(rabbitmq_aws_config, instance_id, fun() -> {error, undefined} end),
+    ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% Through the cluster-wide check, against this node only: the error names the
+%% node, the cause and the setting to change.
+data_volume_not_found_on_all_nodes_message_test(_Config) ->
+    mock_ebs_instance(
+        [describe_volumes_item("vol-root", "/dev/xvda", [{"Name", "root-disk"}])],
+        {error, unexpected}
+    ),
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    {error, {data_volume_not_found_on_nodes, NotFound}} =
+        Error =
+        rqm_checks:check_snapshot_permitted_on_all_nodes(),
+    ?assertEqual(
+        [{node(), #{reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdh"}}],
+        NotFound
+    ),
+    ?assertEqual(
+        rqm_util:unicode_format(
+            "The EBS data volume to snapshot was not found on 1 node(s): ~ts "
+            "(no attached EBS volume has device /dev/sdh. Set queue_migration.ebs_volume_device "
+            "to the device name EC2 reports for the RabbitMQ data volume's attachment, such as "
+            "/dev/sdh, not the NVMe name the operating system shows, and restart the node).",
+            [node()]
+        ),
+        rqm_checks:format_validation_error(Error)
+    ).
+
+%% Each cause has its own text; several nodes are listed in order.
+data_volume_not_found_message_names_each_cause_test(_Config) ->
+    Message = rqm_checks:format_data_volume_not_found_error([
+        {a@h, #{reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdf"}},
+        {b@h, #{
+            reason => {multiple_rabbitmq_volumes_found, ["vol-a", "vol-b"]},
+            ebs_volume_device => "/dev/sdh"
+        }}
+    ]),
+    ?assertMatch(
+        <<
+            "The EBS data volume to snapshot was not found on 2 node(s): "
+            "a@h (no attached EBS volume has device /dev/sdf. ",
+            _/binary
+        >>,
+        Message
+    ),
+    ?assertNotEqual(
+        nomatch,
+        binary:match(
+            Message,
+            <<
+                "; b@h (2 attached EBS volumes have device /dev/sdh: vol-a, vol-b. "
+                "The plugin snapshots exactly one volume; set queue_migration.ebs_volume_device "
+                "to the RabbitMQ data volume's device and restart the node)."
+            >>
+        )
+    ).
+
+%% A refusal on one node is reported even when another node's volume is missing.
+snapshot_refusal_reported_before_missing_volume_test(_Config) ->
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), node()] end),
+    ok = meck:new(rqm_snapshot, [passthrough, no_link]),
+    ok = meck:sequence(rqm_snapshot, check_snapshot_permitted, 0, [
+        {error,
+            {data_volume_not_found, #{reason => no_volumes_found, ebs_volume_device => "/dev/sdh"}}},
+        {error, {snapshot_not_permitted, "UnauthorizedOperation"}}
+    ]),
+    ?assertEqual(
+        {error, {snapshot_not_permitted_on_nodes, [node()]}},
+        rqm_checks:check_snapshot_permitted_on_all_nodes()
+    ).
 
 %% The in-progress check must look up the snapshots of the data volume, not
 %% the root volume listed before it, and report a pending one.

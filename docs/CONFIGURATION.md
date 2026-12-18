@@ -215,11 +215,11 @@ queue_migration.cleanup_snapshots_on_success = false
 
 **Type:** String\
 **Default:** "/dev/sdh"\
-**Description:** EBS volume device path for RabbitMQ data
+**Description:** EBS volume device path for RabbitMQ data. This is the device name EC2 reports for the volume's attachment (`DescribeVolumes`), the name the volume was attached with, not the NVMe name the operating system shows, such as `/dev/nvme1n1`. A start is refused if no attached volume, or more than one, has this device name.
 
 **Usage:**
 ```erlang
-queue_migration.ebs_volume_device = "/dev/nvme1n1"
+queue_migration.ebs_volume_device = /dev/sdf
 ```
 
 **Note:** Only used when `snapshot_mode = ebs`

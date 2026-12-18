@@ -366,6 +366,7 @@ Skip mode only applies to queue-level checks. These system-level checks still bl
 - Cluster alarms active
 - Memory pressure
 - EC2 refusing the EBS snapshot dry run (`ebs` snapshot mode)
+- A node's EBS data volume not found at `ebs_volume_device` (`ebs` snapshot mode)
 - Network partitions
 - Unbalanced queue leaders
 - EBS snapshots in progress

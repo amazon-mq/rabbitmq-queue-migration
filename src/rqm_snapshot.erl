@@ -17,9 +17,14 @@
     check_snapshot_permitted/0
 ]).
 
+-export_type([data_volume_not_found/0]).
+
 -ifdef(TEST).
 -export([snapshot_tags/1, create_snapshot/2]).
 -endif.
+
+%% Why a node's data volume was not found, and the device it was looked for at.
+-type data_volume_not_found() :: #{reason := term(), ebs_volume_device := string()}.
 
 -define(PURPOSE_TAG_KEY, "rabbitmq-queue-migration:purpose").
 -define(PURPOSE_TAG_VALUE, "pre-migration").
@@ -103,13 +108,18 @@ create_snapshot(none, _VHost) ->
 
 %% @doc Check that this node's AWS credentials may create its migration snapshot,
 %% by sending the same CreateSnapshot request, tags included, with DryRun set.
-%% Fails only when EC2 refuses the request with UnauthorizedOperation. Any other
-%% outcome (throttling, a transport error, volume discovery) is logged and
-%% passes: it says nothing about permissions, and the real snapshot reports it.
-%% An exception is not caught here: the caller,
+%% Fails when EC2 refuses the request with UnauthorizedOperation, and when no
+%% attached volume, or more than one, has the configured device (see
+%% recurring_discovery_failure/1). Any other outcome (throttling, a transport
+%% error, another volume discovery failure) is logged and passes: it says
+%% nothing about permissions, and the real snapshot reports it. An exception
+%% is not caught here: the caller,
 %% rqm_checks:check_snapshot_permitted_on_all_nodes/0, logs it with the node's
 %% name and lets the node pass. Always ok outside ebs mode.
--spec check_snapshot_permitted() -> ok | {error, {snapshot_not_permitted, string()}}.
+-spec check_snapshot_permitted() ->
+    ok
+    | {error, {snapshot_not_permitted, string()}}
+    | {error, {data_volume_not_found, data_volume_not_found()}}.
 check_snapshot_permitted() ->
     check_snapshot_permitted(rqm_config:snapshot_mode()).
 
@@ -139,8 +149,31 @@ dry_run_result({error, {snapshot_creation_failed, ErrorData}} = Result) ->
         _ ->
             skip_permission_check(Result)
     end;
+dry_run_result({error, {volume_discovery_failed, Reason}} = Result) ->
+    case recurring_discovery_failure(Reason) of
+        true ->
+            ?LOG_ERROR("rqm: snapshot dry run cannot find this node's data volume: ~p", [Result]),
+            {error,
+                {data_volume_not_found, #{
+                    reason => Reason, ebs_volume_device => rqm_config:ebs_volume_device()
+                }}};
+        false ->
+            skip_permission_check(Result)
+    end;
 dry_run_result(Result) ->
     skip_permission_check(Result).
+
+%% Volume discovery failures that the real snapshot would hit again, after
+%% migration preparation has closed every client connection: EC2 listed the
+%% instance's volumes, and none, or more than one, has the configured device.
+%% Other failures may not recur and pass. An instance ID the instance
+%% metadata service did not return (undefined) can be a timeout, and no
+%% volumes at all can be a DescribeVolumes sent to the wrong region, which
+%% rabbitmq_aws_config:region/0 falls back to when the instance metadata
+%% service does not answer.
+recurring_discovery_failure(no_rabbitmq_volumes_found) -> true;
+recurring_discovery_failure({multiple_rabbitmq_volumes_found, _}) -> true;
+recurring_discovery_failure(_) -> false.
 
 skip_permission_check(Result) ->
     ?LOG_WARNING("rqm: snapshot permissions not checked, the dry run did not complete: ~p", [

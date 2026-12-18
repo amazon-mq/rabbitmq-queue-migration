@@ -322,7 +322,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `check_memory_usage/0` - Verify memory usage acceptable
 - `check_snapshot_not_in_progress/0` - Verify no concurrent snapshots
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
-- `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a `CreateSnapshot` DryRun of any running node's tagged snapshot request with `UnauthorizedOperation`
+- `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a `CreateSnapshot` DryRun of any running node's tagged snapshot request with `UnauthorizedOperation`, or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); a refusal is reported first
 - `check_cluster_partitions/0` - Verify no network partitions
 
 **Queue Checks:**
@@ -385,7 +385,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `create_snapshot/1` - Create snapshot using configured mode (tar or ebs)
 - `create_snapshot/2` - Create snapshot with specific mode
 - `check_no_snapshots_in_progress/0` - Validate no concurrent EBS snapshots (used by validation chain)
-- `check_snapshot_permitted/0` - DryRun this node's tagged `CreateSnapshot` request; errors only on `UnauthorizedOperation` (used by validation chain via `rqm_checks`)
+- `check_snapshot_permitted/0` - DryRun this node's tagged `CreateSnapshot` request; errors on `UnauthorizedOperation` and when no attached volume, or more than one, has the configured device (used by validation chain via `rqm_checks`)
 - `check_no_snapshots_in_progress/1` - Pattern match on snapshot mode (tar skips, ebs checks)
 - `find_rabbitmq_volume/1` - Discover EBS volume for RabbitMQ data
 - `create_ebs_snapshot/3` - Create EBS snapshot for discovered volume, tagged from the volume
