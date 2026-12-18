@@ -12,17 +12,26 @@
 %% so this module never blocks on broker boot.
 %%
 %% If any of that fails (rqm_sup:start_link/0 returns `ignore` or
-%% `{error, _}`, or the body raises), the failure is logged and start/2
-%% starts a supervisor with no children instead, from this module's
-%% supervisor init/1, and returns `{ok, Pid}` for it. The application then
+%% `{error, _}`, or the body raises) while the broker is booting, the
+%% failure is logged and start/2 starts a supervisor with no children
+%% instead, from this module's supervisor init/1, and returns `{ok, Pid}`
+%% for it. The application then
 %% counts as started, so the broker keeps running, but rqm_init_state is not,
 %% so every HTTP route returns 503 with status `unavailable`
 %% (rqm_mgmt:service_available/2) and a migration start on another node is
-%% refused by its plugin readiness check. `ignore` is not a valid return
-%% from an application's start/2: the application master reports it as
-%% `bad_return`, the application fails to start and RabbitMQ stops the
-%% node. Recovery is `rabbitmq-plugins disable rabbitmq_queue_migration`
-%% followed by `rabbitmq-plugins enable rabbitmq_queue_migration`.
+%% refused by its plugin readiness check. Recovery is `rabbitmq-plugins
+%% disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable
+%% rabbitmq_queue_migration`.
+%%
+%% Once the broker has booted, for example on `rabbitmq-plugins enable`,
+%% start/2 returns `{error, Reason}` instead: the command then fails with
+%% `could_not_start` and the node keeps running, so the operator sees the
+%% failure and can enable the plugin again once its cause is fixed.
+%%
+%% `ignore` is not a valid return from an application's start/2: the
+%% application master reports it as `bad_return` and the application fails
+%% to start. At broker boot RabbitMQ then stops the node; on
+%% `rabbitmq-plugins enable` the command fails with `could_not_start`.
 
 -module(rqm_app).
 
@@ -41,8 +50,11 @@ start(_Type, _StartArgs) ->
     case start_plugin() of
         {ok, Pid} ->
             {ok, Pid};
-        failed ->
-            start_unavailable()
+        {failed, Reason} ->
+            case broker_booting() of
+                true -> start_unavailable();
+                false -> {error, Reason}
+            end
     end.
 
 -spec stop(term()) -> ok.
@@ -65,13 +77,13 @@ start_plugin() ->
                 {ok, Pid};
             ignore ->
                 ?LOG_ERROR("rqm: rqm_sup:start_link/0 returned `ignore`"),
-                failed;
+                {failed, rqm_sup_ignored};
             {error, Reason} ->
                 ?LOG_ERROR(
                     "rqm: rqm_sup:start_link/0 returned {error, ~tp}",
                     [Reason]
                 ),
-                failed
+                {failed, Reason}
         end
     catch
         Class:CaughtReason:Stack ->
@@ -79,7 +91,17 @@ start_plugin() ->
                 "rqm: application start raised ~tp:~tp~n~tp",
                 [Class, CaughtReason, Stack]
             ),
-            failed
+            {failed, {Class, CaughtReason}}
+    end.
+
+%% Whether the broker is still booting: plugins are started in its
+%% postlaunch phase, before it reports ready. If that cannot be told,
+%% assume it is, so that the node keeps running.
+broker_booting() ->
+    try
+        rabbit:is_booting()
+    catch
+        _:_ -> true
     end.
 
 start_unavailable() ->

@@ -207,6 +207,7 @@
     app_start_survives_sup_error_test/1,
     app_start_survives_sup_ignore_test/1,
     app_start_survives_raise_test/1,
+    app_start_fails_after_boot_test/1,
     application_starts_when_sup_fails_test/1,
     rollback_hint_only_after_queue_migration_failure_test/1,
     kept_preparation_snapshots_are_named_test/1,
@@ -663,6 +664,7 @@ groups() ->
             app_start_survives_sup_error_test,
             app_start_survives_sup_ignore_test,
             app_start_survives_raise_test,
+            app_start_fails_after_boot_test,
             application_starts_when_sup_fails_test
         ]},
         {ebs_snapshot_tags, [parallel], [
@@ -8656,37 +8658,67 @@ service_available_init_state_timeout_test(_Config) ->
 %% Application start
 %% =============================================================================
 
-%% When rqm_sup fails to start, the application still starts, with a
-%% supervisor that has no children, and the plugin reports itself
-%% unavailable (#341).
+%% When rqm_sup fails to start during broker boot, the application still
+%% starts, with a supervisor that has no children, and the plugin reports
+%% itself unavailable (#341).
 app_start_survives_sup_error_test(_Config) ->
+    ok = mock_broker_booting(true),
     ok = meck:new(rqm_sup, [no_link]),
     ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
-    assert_started_unavailable(rqm_app:start(normal, [])).
+    assert_started_unavailable("rqm_sup:start_link/0 returned {error, boom}").
 
 app_start_survives_sup_ignore_test(_Config) ->
+    ok = mock_broker_booting(true),
     ok = meck:new(rqm_sup, [no_link]),
     ok = meck:expect(rqm_sup, start_link, fun() -> ignore end),
-    assert_started_unavailable(rqm_app:start(normal, [])).
+    assert_started_unavailable("rqm_sup:start_link/0 returned `ignore`").
 
 app_start_survives_raise_test(_Config) ->
+    ok = mock_broker_booting(true),
     ok = meck:new(rqm_sup, [no_link]),
     ok = meck:expect(rqm_sup, start_link, fun() -> error(boom) end),
-    assert_started_unavailable(rqm_app:start(normal, [])).
+    assert_started_unavailable("application start raised error:boom").
 
-%% The application master accepts what start/2 returns when rqm_sup fails,
-%% so the application starts. The second half shows this test would catch
-%% a start/2 that returned `ignore`.
-application_starts_when_sup_fails_test(_Config) ->
-    App = rqm_app_start_test,
+%% Once the broker has booted, as on `rabbitmq-plugins enable`, a failed
+%% start is returned as an error, so the command reports it.
+app_start_fails_after_boot_test(_Config) ->
+    ok = mock_broker_booting(false),
     ok = meck:new(rqm_sup, [no_link]),
     ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    ?assertEqual({error, boom}, rqm_app:start(normal, [])),
+    ok = meck:expect(rqm_sup, start_link, fun() -> ignore end),
+    ?assertEqual({error, rqm_sup_ignored}, rqm_app:start(normal, [])),
+    ok = meck:expect(rqm_sup, start_link, fun() -> error(boom) end),
+    ?assertEqual({error, {error, boom}}, rqm_app:start(normal, [])).
+
+%% The application master accepts what start/2 returns when rqm_sup fails
+%% at boot, so the application starts. The mock fails like a real rqm_sup,
+%% whose process exits while linked to its caller. Then, after boot, the
+%% start fails. The last part shows this test would catch a start/2 that
+%% returned `ignore`.
+application_starts_when_sup_fails_test(_Config) ->
+    App = rqm_app_start_test,
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() ->
+        proc_lib:start_link(erlang, apply, [
+            fun() ->
+                proc_lib:init_ack({error, boom}),
+                exit({shutdown, boom})
+            end,
+            []
+        ])
+    end),
     ok = load_rqm_app_test_application(App),
     try
         ?assertEqual(ok, application:start(App)),
         ?assert(lists:keymember(App, 1, application:which_applications())),
         ?assertEqual(undefined, whereis(rqm_init_state)),
+        ?assert(meck:called(rqm_sup, start_link, [])),
         ok = application:stop(App),
+        ok = mock_broker_booting(false),
+        ?assertMatch({error, _}, application:start(App)),
+        ?assertNot(lists:keymember(App, 1, application:which_applications())),
         ok = meck:new(rqm_app, [passthrough, no_link]),
         ok = meck:expect(rqm_app, start, fun(_, _) -> ignore end),
         ?assertMatch({error, {bad_return, _}}, application:start(App))
@@ -8694,6 +8726,13 @@ application_starts_when_sup_fails_test(_Config) ->
         _ = application:stop(App),
         _ = application:unload(App)
     end.
+
+mock_broker_booting(Booting) ->
+    case lists:member(rabbit, meck:mocked()) of
+        true -> ok;
+        false -> ok = meck:new(rabbit, [passthrough, no_link])
+    end,
+    ok = meck:expect(rabbit, is_booting, fun() -> Booting end).
 
 load_rqm_app_test_application(App) ->
     application:load(
@@ -8707,18 +8746,41 @@ load_rqm_app_test_application(App) ->
         ]}
     ).
 
-assert_started_unavailable(Result) ->
+%% Starts the plugin and checks it started unavailable, logging the cause
+%% before the line that says the plugin is unavailable.
+assert_started_unavailable(Cause) ->
+    Logged = capture_log_messages(fun() ->
+        put(rqm_app_start_result, rqm_app:start(normal, []))
+    end),
+    Result = erase(rqm_app_start_result),
     ?assertMatch({ok, _}, Result),
     {ok, Pid} = Result,
     try
+        ?assert(meck:called(rqm_sup, start_link, [])),
         ?assertEqual([], supervisor:which_children(Pid)),
         ?assertEqual(undefined, whereis(rqm_init_state)),
         {false, Req, {status, context}} =
             rqm_mgmt:service_available(#{}, {status, context}),
         Body = rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
-        ?assertMatch(#{<<"status">> := <<"unavailable">>}, Body)
+        ?assertMatch(#{<<"status">> := <<"unavailable">>}, Body),
+        Indexes = [
+            index_of_first(fun(M) -> string:find(M, Text) =/= nomatch end, Logged)
+         || Text <- [Cause, "the plugin failed to start and is unavailable"]
+        ],
+        ?assertMatch([I, J] when is_integer(I) andalso is_integer(J) andalso I < J, Indexes)
     after
         stop_linked_sup(Pid)
+    end.
+
+index_of_first(Pred, List) ->
+    index_of_first(Pred, List, 1).
+
+index_of_first(_Pred, [], _N) ->
+    undefined;
+index_of_first(Pred, [H | T], N) ->
+    case Pred(H) of
+        true -> N;
+        false -> index_of_first(Pred, T, N + 1)
     end.
 
 stop_linked_sup(Pid) ->
