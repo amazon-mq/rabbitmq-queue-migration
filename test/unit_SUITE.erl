@@ -264,6 +264,13 @@
     missing_data_volume_test/1,
     recurring_volume_discovery_failures_fail_dry_run_test/1,
     transient_volume_discovery_failure_passes_dry_run_test/1,
+    describe_volumes_refused_fails_dry_run_test/1,
+    describe_volumes_refused_before_credentials_loaded_test/1,
+    describe_volumes_after_credentials_loaded_test/1,
+    throttled_describe_volumes_is_retried_test/1,
+    no_aws_credentials_fails_dry_run_test/1,
+    aws_credentials_loaded_on_retry_test/1,
+    snapshot_check_failure_precedence_test/1,
     data_volume_not_found_on_all_nodes_message_test/1,
     data_volume_not_found_message_names_each_cause_test/1,
     snapshot_refusal_reported_before_missing_volume_test/1,
@@ -668,6 +675,13 @@ groups() ->
             missing_data_volume_test,
             recurring_volume_discovery_failures_fail_dry_run_test,
             transient_volume_discovery_failure_passes_dry_run_test,
+            describe_volumes_refused_fails_dry_run_test,
+            describe_volumes_refused_before_credentials_loaded_test,
+            describe_volumes_after_credentials_loaded_test,
+            throttled_describe_volumes_is_retried_test,
+            no_aws_credentials_fails_dry_run_test,
+            aws_credentials_loaded_on_retry_test,
+            snapshot_check_failure_precedence_test,
             data_volume_not_found_on_all_nodes_message_test,
             data_volume_not_found_message_names_each_cause_test,
             snapshot_refusal_reported_before_missing_volume_test,
@@ -2036,7 +2050,7 @@ snapshot_not_permitted_on_all_nodes_message_test(_Config) ->
         rqm_util:unicode_format(
             "EC2 refused the EBS snapshot dry run (UnauthorizedOperation) on 1 node(s): ~ts. "
             "The AWS credentials the plugin uses (normally the EC2 instance role) must allow "
-            "ec2:CreateSnapshot and ec2:CreateTags; "
+            "ec2:DescribeVolumes, ec2:CreateSnapshot and ec2:CreateTags; "
             "credentials set up for 1.x lack ec2:CreateTags; the required permissions are in "
             "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
             [node()]
@@ -2179,26 +2193,149 @@ recurring_volume_discovery_failures_fail_dry_run_test(_Config) ->
     ),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
 
-%% Discovery failures that may not recur pass: an EC2 API that stays
-%% unavailable, missing credentials, no volumes at all (a DescribeVolumes sent
-%% to the fallback region lists none), and no instance ID (the instance
-%% metadata service can time out).
+%% Discovery failures that may not recur pass: an EC2 error other than a
+%% refusal that outlasts the retries, a transport error, no volumes at all (a
+%% DescribeVolumes sent to the fallback region lists none), and no instance
+%% ID (the instance metadata service can time out).
 transient_volume_discovery_failure_passes_dry_run_test(_Config) ->
     mock_ebs_instance({error, unexpected}),
     lists:foreach(
         fun(Result) ->
-            ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _) -> Result end),
+            ok = meck:expect(rabbitmq_aws, get, fun("ec2", _) -> Result end),
             ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted())
         end,
         [
-            {error, "AWS service is unavailable"},
-            {error, credentials},
-            {ok, describe_volumes_response([])}
+            ec2_error_response("RequestLimitExceeded", "Request limit exceeded."),
+            {error, timeout, undefined},
+            {ok, {[], describe_volumes_response([])}}
         ]
     ),
     ok = meck:expect(rabbitmq_aws_config, instance_id, fun() -> {error, undefined} end),
     ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+
+%% A throttled DescribeVolumes is retried, so the CreateSnapshot dry run still
+%% runs and can catch a missing ec2:CreateTags.
+throttled_describe_volumes_is_retried_test(_Config) ->
+    mock_ebs_instance(ec2_error_response("UnauthorizedOperation", "You are not authorized")),
+    {ok, {[], DescribeVolumes}} = rabbitmq_aws:get("ec2", "/?Action=DescribeVolumes"),
+    ok = meck:reset(rabbitmq_aws),
+    Throttled = ec2_error_response("RequestLimitExceeded", "Request limit exceeded."),
+    ok = meck:expect(
+        rabbitmq_aws, get, 2, meck:seq([Throttled, Throttled, {ok, {[], DescribeVolumes}}])
+    ),
+    ?assertEqual(
+        {error, {snapshot_not_permitted, "UnauthorizedOperation"}},
+        rqm_snapshot:check_snapshot_permitted()
+    ),
+    ?assertEqual(3, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% A role that may not describe volumes cannot take the snapshot either. The
+%% dry run must report the refusal without retrying it, and send no
+%% CreateSnapshot (#134).
+describe_volumes_refused_fails_dry_run_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    Refused = ec2_error_response("UnauthorizedOperation", "You are not authorized"),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", "/?Action=DescribeVolumes" ++ _) -> Refused end),
+    ?assertEqual(
+        {error, {snapshot_not_permitted, "UnauthorizedOperation"}},
+        rqm_snapshot:check_snapshot_permitted()
+    ),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% On a node where nothing has loaded credentials yet, get/2 cannot sign the
+%% request. The lookup loads them with api_get_request/2, in this process,
+%% whose retries end in "AWS service is unavailable" for a refusal, then asks
+%% again and gets EC2's error code.
+describe_volumes_refused_before_credentials_loaded_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    Refused = ec2_error_response("UnauthorizedOperation", "You are not authorized"),
+    ok = meck:expect(
+        rabbitmq_aws, get, 2, meck:seq([{error, {credentials, undefined}}, Refused])
+    ),
+    ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", "/?Action=DescribeVolumes" ++ _) ->
+        {error, "AWS service is unavailable"}
+    end),
+    ?assertEqual(
+        {error, {snapshot_not_permitted, "UnauthorizedOperation"}},
+        rqm_snapshot:check_snapshot_permitted()
+    ),
+    ?assertEqual(2, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, api_get_request, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% When the refresh's own DescribeVolumes succeeds, its answer is used: the
+%% lookup does not ask again, and goes on to the CreateSnapshot dry run.
+describe_volumes_after_credentials_loaded_test(_Config) ->
+    mock_ebs_instance(ec2_error_response("DryRunOperation", "Request would have succeeded")),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _) -> {error, {credentials, undefined}} end),
+    ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, api_get_request, '_')),
+    ?assertMatch(
+        "Action=CreateSnapshot&VolumeId=vol-data&" ++ _,
+        meck:capture(first, rabbitmq_aws, post, '_', 3)
+    ).
+
+%% No credentials at all, for example without an instance profile: the real
+%% snapshot could not be signed either, so the dry run fails, after loading
+%% them has been tried more than once (#134).
+no_aws_credentials_fails_dry_run_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _) -> {error, {credentials, undefined}} end),
+    ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _) -> {error, credentials} end),
+    ?assertEqual({error, no_aws_credentials}, rqm_snapshot:check_snapshot_permitted()),
+    ?assertEqual(3, meck:num_calls(rabbitmq_aws, api_get_request, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, post, '_')).
+
+%% Credentials that load on a later attempt let the check go on.
+aws_credentials_loaded_on_retry_test(_Config) ->
+    mock_ebs_instance(ec2_error_response("DryRunOperation", "Request would have succeeded")),
+    {ok, Volumes} = rabbitmq_aws:api_get_request("ec2", "/?Action=DescribeVolumes"),
+    ok = meck:reset(rabbitmq_aws),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _) -> {error, {credentials, undefined}} end),
+    ok = meck:expect(
+        rabbitmq_aws, api_get_request, 2, meck:seq([{error, credentials}, {ok, Volumes}])
+    ),
+    ?assertEqual(ok, rqm_snapshot:check_snapshot_permitted()),
+    ?assertEqual(2, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+
+%% The cluster-wide check reports a refusal first, then missing credentials,
+%% then a missing volume, and names the nodes without credentials.
+snapshot_check_failure_precedence_test(_Config) ->
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:new(rqm_snapshot, [passthrough, no_link]),
+    NotFound =
+        {error,
+            {data_volume_not_found, #{
+                reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdh"
+            }}},
+    Check = fun(NodeResults) ->
+        ok = meck:expect(rabbit_nodes, list_running, fun() -> [node() || _ <- NodeResults] end),
+        ok = meck:expect(rqm_snapshot, check_snapshot_permitted, 0, meck:seq(NodeResults)),
+        rqm_checks:check_snapshot_permitted_on_all_nodes()
+    end,
+    ?assertEqual(
+        {error, {snapshot_not_permitted_on_nodes, [node()]}},
+        Check([NotFound, {error, no_aws_credentials}, {error, {snapshot_not_permitted, "x"}}])
+    ),
+    {error, {no_aws_credentials_on_nodes, [_]}} =
+        Error =
+        Check([NotFound, {error, no_aws_credentials}]),
+    ?assertEqual(
+        rqm_util:unicode_format(
+            "No AWS credentials could be loaded on 1 node(s): ~ts. In ebs snapshot mode the "
+            "plugin needs credentials, normally from the EC2 instance role, that allow the "
+            "permissions in "
+            "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
+            [node()]
+        ),
+        rqm_checks:format_validation_error(Error)
+    ).
 
 %% Through the cluster-wide check, against this node only: the error names the
 %% node, the cause and the setting to change.
@@ -2338,6 +2475,10 @@ mock_ebs_instance(VolumeItems, PostResult) ->
     ok = meck:new(rabbitmq_aws, [no_link]),
     ok = meck:expect(rabbitmq_aws, set_region, fun("us-east-1") -> ok end),
     ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _Path) -> {ok, DescribeVolumes} end),
+    %% The dry run's DescribeVolumes, which keeps EC2's error (#134).
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", "/?Action=DescribeVolumes" ++ _) ->
+        {ok, {[], DescribeVolumes}}
+    end),
     ok = meck:expect(rabbitmq_aws, post, fun("ec2", "/", _Body, _Headers) -> PostResult end).
 
 %% An EC2 4xx error response as rabbitmq_aws:post/4 returns it.

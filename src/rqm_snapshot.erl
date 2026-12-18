@@ -106,19 +106,21 @@ create_snapshot(none, _VHost) ->
     ?LOG_DEBUG("rqm: snapshot mode is none, skipping snapshot creation"),
     {ok, <<"none">>}.
 
-%% @doc Check that this node's AWS credentials may create its migration snapshot,
-%% by sending the same CreateSnapshot request, tags included, with DryRun set.
-%% Fails when EC2 refuses the request with UnauthorizedOperation, and when no
-%% attached volume, or more than one, has the configured device (see
-%% recurring_discovery_failure/1). Any other outcome (throttling, a transport
-%% error, another volume discovery failure) is logged and passes: it says
-%% nothing about permissions, and the real snapshot reports it. An exception
-%% is not caught here: the caller,
-%% rqm_checks:check_snapshot_permitted_on_all_nodes/0, logs it with the node's
-%% name and lets the node pass. Always ok outside ebs mode.
+%% @doc Check that this node's AWS credentials may create its migration snapshot:
+%% find its data volume with DescribeVolumes, then send the same CreateSnapshot
+%% request, tags included, with DryRun set. Fails when EC2 refuses either
+%% request with UnauthorizedOperation, when no AWS credentials can be loaded,
+%% and when no attached volume, or more than one, has the configured device
+%% (see recurring_discovery_failure/1). Any other outcome, such as throttling
+%% or a transport error that outlasts the retries, is logged and passes: it
+%% says nothing about permissions, and the real snapshot reports it. An
+%% exception is not caught here: the caller,
+%% rqm_checks:check_snapshot_permitted_on_all_nodes/0, logs it with the
+%% node's name and lets the node pass. Always ok outside ebs mode.
 -spec check_snapshot_permitted() ->
     ok
     | {error, {snapshot_not_permitted, string()}}
+    | {error, no_aws_credentials}
     | {error, {data_volume_not_found, data_volume_not_found()}}.
 check_snapshot_permitted() ->
     check_snapshot_permitted(rqm_config:snapshot_mode()).
@@ -129,7 +131,7 @@ check_snapshot_permitted(_SnapshotMode) ->
     ok.
 
 dry_run_snapshot() ->
-    case discover_data_volume() of
+    case discover_data_volume(fun rqm_ebs:checked_instance_volumes/0) of
         {ok, _InstanceId, Volume} ->
             VolumeId = proplists:get_value(volume_id, Volume),
             Options = snapshot_options(proplists:get_value(tags, Volume, [])),
@@ -149,6 +151,21 @@ dry_run_result({error, {snapshot_creation_failed, ErrorData}} = Result) ->
         _ ->
             skip_permission_check(Result)
     end;
+%% A DescribeVolumes refusal would stop the real snapshot as surely as a
+%% CreateSnapshot one (#134).
+dry_run_result({error, {volume_discovery_failed, {ec2_error, ErrorData}}} = Result) ->
+    case rqm_ebs:error_code(ErrorData) of
+        {ok, "UnauthorizedOperation" = Code} ->
+            ?LOG_ERROR("rqm: snapshot dry run refused: ~p", [Result]),
+            {error, {snapshot_not_permitted, Code}};
+        _ ->
+            skip_permission_check(Result)
+    end;
+%% Without credentials the real snapshot cannot be signed either (#134).
+%% rqm_ebs:checked_instance_volumes/0 has already tried more than once.
+dry_run_result({error, {volume_discovery_failed, credentials}} = Result) ->
+    ?LOG_ERROR("rqm: snapshot dry run has no AWS credentials: ~p", [Result]),
+    {error, no_aws_credentials};
 dry_run_result({error, {volume_discovery_failed, Reason}} = Result) ->
     case recurring_discovery_failure(Reason) of
         true ->
@@ -275,9 +292,12 @@ is_snapshot_in_progress(Snapshot) ->
 -spec discover_data_volume() ->
     {ok, string(), proplists:proplist()} | {error, {volume_discovery_failed, term()}}.
 discover_data_volume() ->
+    discover_data_volume(fun rqm_ebs:instance_volumes/0).
+
+discover_data_volume(InstanceVolumes) ->
     {ok, Region} = rabbitmq_aws_config:region(),
     ok = rabbitmq_aws:set_region(Region),
-    case rqm_ebs:instance_volumes() of
+    case InstanceVolumes() of
         {ok, {InstanceId, Volumes}} ->
             case find_rabbitmq_volume(Volumes) of
                 {ok, Volume} ->

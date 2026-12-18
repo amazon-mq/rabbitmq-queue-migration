@@ -32,6 +32,7 @@
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
     format_data_volume_not_found_error/1,
+    format_no_aws_credentials_error/1,
     format_too_many_queues_error/1,
     format_validation_error/1,
     check_active_alarms/0,
@@ -876,15 +877,17 @@ plugin_status_on(Node) ->
     end.
 
 %% @doc Check, on every running node, that EC2 does not refuse the node's
-%% migration snapshot, using a DryRun of the real request, and that the node's
-%% data volume can be found. Catching either here avoids disconnecting every
-%% client first, which migration preparation does before it takes the
-%% snapshots. A refusal is reported before a missing volume, which is then
-%% logged. A node that cannot be checked is logged and passes, like a dry run
-%% that did not complete.
+%% migration snapshot, using a DryRun of the real request, that the node has
+%% AWS credentials, and that its data volume can be found. Catching any of
+%% these here avoids disconnecting every client first, which migration
+%% preparation does before it takes the snapshots. A refusal is reported
+%% first, then missing credentials, then a missing volume; the others found
+%% are logged. A node that cannot be checked is logged and passes, like a dry
+%% run that did not complete.
 -spec check_snapshot_permitted_on_all_nodes() ->
     ok
     | {error, {snapshot_not_permitted_on_nodes, [node()]}}
+    | {error, {no_aws_credentials_on_nodes, [node()]}}
     | {error, {data_volume_not_found_on_nodes, [{node(), rqm_snapshot:data_volume_not_found()}]}}.
 check_snapshot_permitted_on_all_nodes() ->
     Nodes = rabbit_nodes:list_running(),
@@ -893,32 +896,47 @@ check_snapshot_permitted_on_all_nodes() ->
         erpc:multicall(Nodes, rqm_snapshot, check_snapshot_permitted, [], ?THIRTY_SECONDS_MS)
     ),
     Failures = lists:filtermap(fun failed_node/1, Results),
-    case
-        {
-            [Node || {Node, not_permitted} <- Failures],
-            [{Node, Details} || {Node, {data_volume_not_found, Details}} <- Failures]
-        }
-    of
-        {[], []} ->
+    Errors = [
+        {error, {Kind, Items}}
+     || {Kind, Items} <- [
+            {snapshot_not_permitted_on_nodes, [N || {N, not_permitted} <- Failures]},
+            {no_aws_credentials_on_nodes, [N || {N, no_aws_credentials} <- Failures]},
+            {data_volume_not_found_on_nodes, [
+                {N, Details}
+             || {N, {data_volume_not_found, Details}} <- Failures
+            ]}
+        ],
+        Items =/= []
+    ],
+    case Errors of
+        [] ->
             ok;
-        {[], NotFound} ->
-            {error, {data_volume_not_found_on_nodes, NotFound}};
-        {Refused, []} ->
-            {error, {snapshot_not_permitted_on_nodes, Refused}};
-        {Refused, NotFound} ->
-            ?LOG_ERROR("rqm: ~ts", [format_data_volume_not_found_error(NotFound)]),
-            {error, {snapshot_not_permitted_on_nodes, Refused}}
+        [First | Others] ->
+            _ = [?LOG_ERROR("rqm: ~ts", [format_validation_error(E)]) || E <- Others],
+            First
     end.
 
 failed_node({_Node, {ok, ok}}) ->
     false;
 failed_node({Node, {ok, {error, {snapshot_not_permitted, _}}}}) ->
     {true, {Node, not_permitted}};
+failed_node({Node, {ok, {error, no_aws_credentials}}}) ->
+    {true, {Node, no_aws_credentials}};
 failed_node({Node, {ok, {error, {data_volume_not_found, Details}}}}) ->
     {true, {Node, {data_volume_not_found, Details}}};
 failed_node({Node, Result}) ->
     ?LOG_WARNING("rqm: snapshot permissions not checked on node ~tp: ~tp", [Node, Result]),
     false.
+
+-spec format_no_aws_credentials_error([node()]) -> binary().
+format_no_aws_credentials_error(Nodes) ->
+    rqm_util:unicode_format(
+        "No AWS credentials could be loaded on ~b node(s): ~ts. In ebs snapshot mode the "
+        "plugin needs credentials, normally from the EC2 instance role, that allow the "
+        "permissions in "
+        "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
+        [length(Nodes), lists:join(", ", [atom_to_list(N) || N <- Nodes])]
+    ).
 
 -spec format_data_volume_not_found_error([{node(), rqm_snapshot:data_volume_not_found()}]) ->
     binary().
@@ -958,7 +976,7 @@ format_snapshot_not_permitted_error(RefusedNodes) ->
     rqm_util:unicode_format(
         "EC2 refused the EBS snapshot dry run (UnauthorizedOperation) on ~b node(s): ~ts. "
         "The AWS credentials the plugin uses (normally the EC2 instance role) must allow "
-        "ec2:CreateSnapshot and ec2:CreateTags; "
+        "ec2:DescribeVolumes, ec2:CreateSnapshot and ec2:CreateTags; "
         ?MISSING_CREATE_TAGS_HINT,
         [length(RefusedNodes), lists:join(", ", [atom_to_list(N) || N <- RefusedNodes])]
     ).
@@ -1503,6 +1521,8 @@ format_validation_error({error, {snapshot_not_permitted_on_nodes, Nodes}}) ->
     format_snapshot_not_permitted_error(Nodes);
 format_validation_error({error, {data_volume_not_found_on_nodes, NotFound}}) ->
     format_data_volume_not_found_error(NotFound);
+format_validation_error({error, {no_aws_credentials_on_nodes, Nodes}}) ->
+    format_no_aws_credentials_error(Nodes);
 format_validation_error({error, {plugin_not_ready_on_nodes, BadNodes}}) ->
     rqm_util:unicode_format(
         "The queue migration plugin cannot confirm it is ready on ~b node(s): ~ts. "

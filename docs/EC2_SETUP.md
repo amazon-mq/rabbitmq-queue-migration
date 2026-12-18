@@ -15,7 +15,7 @@ The RabbitMQ queue migration plugin requires EC2 API access to:
 - Tag snapshots as they are created (`ec2:CreateTags`)
 
 > [!IMPORTANT]
-> **Upgrading from 1.x:** starting with 2.0.0, the plugin tags every snapshot it creates, and EC2 refuses a tagged `CreateSnapshot` request from a role without `ec2:CreateTags`. A role set up for 1.x, which did not need that permission, cannot run a migration until you add the `ec2:CreateTags` statement shown in [Step 3](#step-3-attach-permissions-policy). Add it before upgrading. Before a migration starts, the plugin sends each node's `CreateSnapshot` request with `DryRun` set, and refuses to start, before any client is disconnected, if EC2 answers `UnauthorizedOperation` on any node.
+> **Upgrading from 1.x:** starting with 2.0.0, the plugin tags every snapshot it creates, and EC2 refuses a tagged `CreateSnapshot` request from a role without `ec2:CreateTags`. A role set up for 1.x, which did not need that permission, cannot run a migration until you add the `ec2:CreateTags` statement shown in [Step 3](#step-3-attach-permissions-policy). Add it before upgrading. Before a migration starts, the plugin sends each node's `CreateSnapshot` request with `DryRun` set, and refuses to start, before any client is disconnected, if EC2 answers `UnauthorizedOperation` to it, or to the node's `DescribeVolumes`, on any node.
 
 When running on EC2 instances, the `rabbitmq_aws` SDK automatically retrieves temporary credentials (including session tokens) from the
 EC2 instance metadata service. This requires an IAM instance profile to be attached to each RabbitMQ node.
