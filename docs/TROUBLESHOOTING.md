@@ -320,9 +320,11 @@ rabbitmq-plugins enable rabbitmq_shovel
 
 #### 2. Worker Process Crashed
 
-**Log Message:** `Worker process terminated`
+**Log Message:** `rqm: exception in queue '<name>' in vhost '<vhost>' (migration <start time in ms>): ...` or `rqm: worker for queue '<name>' in vhost '<vhost>' (migration <start time in ms>) exited without reporting: ...`
 
-**Solution:** Check the logs for the crash reason, then interrupt and restart the migration if needed. Report the issue if it reproduces.
+The first line is also logged for handled queue failures; the reason after it identifies the cause, and failures such as `message_count_mismatch` are covered under [Queue Migration Failed](#queue-migration-failed).
+
+**Solution:** The queue is marked failed and the migration ends `rollback_pending`, so interrupting it changes nothing. Check the logs for the reason, then follow [Rollback and Recovery](#rollback-and-recovery). Report the issue if it reproduces.
 
 #### 3. Coordinator Stopped
 

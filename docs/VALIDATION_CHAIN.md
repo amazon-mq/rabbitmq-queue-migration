@@ -197,10 +197,14 @@ run_validation_chain([{CheckName, CheckFun} | Rest], Opts, Nodes) ->
     case apply_check(CheckFun, Opts) of
         ok ->
             run_validation_chain(Rest, Opts, Nodes);
-        {ok, UpdatedOpts} ->
+        {ok, ClusterNodes} when CheckName =:= cluster_partitions ->
+            % Terminal: cluster_partitions returns nodes, proceed to final check.
+            % This clause must come before the other {ok, _} clauses.
+            run_validation_chain(Rest, Opts, ClusterNodes);
+        {ok, #migration_opts{} = UpdatedOpts} ->
             run_validation_chain(Rest, UpdatedOpts, Nodes);
-        {ok, Nodes} when CheckName =:= cluster_partitions ->
-            % Terminal: cluster_partitions returns nodes, proceed to final check
+        {ok, _Detail} ->
+            % A passing check that returns a detail, such as {ok, enabled}
             run_validation_chain(Rest, Opts, Nodes);
         {error, _} = Error ->
             Error

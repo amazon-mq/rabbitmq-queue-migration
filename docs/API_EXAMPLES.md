@@ -35,7 +35,7 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
 
-Skip reasons in the response (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `interrupted`) are documented in [Skip Unsuitable Queues](SKIP_UNSUITABLE_QUEUES.md).
+Skip reasons in the response (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`) are documented in [Skip Unsuitable Queues](SKIP_UNSUITABLE_QUEUES.md). A migration's status can also show `interrupted`, for the queues an interrupt left unmigrated; `/check` never reports it.
 
 ---
 
@@ -156,14 +156,22 @@ Repeat until all queues are migrated. If a batch fails and ends `rollback_pendin
 
 ### Workflow 3: Resume After Interruption
 
-Check what completed, then start a new migration; idempotency ensures completed queues are skipped:
+Wait for the interrupted migration to finish, check how it ended, then start a new migration; idempotency ensures completed queues are skipped:
 
 ```bash
-# Step 1: Check what was completed
+# Step 1: Wait until the overall status reports "not_running". An interrupted
+# migration holds the migration lock until it has fully finished, and a start
+# before then is refused with 400.
+curl -u guest:guest \
+  http://localhost:15672/api/queue-migration/status
+
+# Step 2: Check what was completed. Continue only if the migration ended
+# "interrupted": a queue that was in flight can still fail, which leaves the
+# migration "rollback_pending" (see TROUBLESHOOTING.md, Rollback and Recovery).
 curl -u guest:guest \
   http://localhost:15672/api/queue-migration/status/<migration_id>
 
-# Step 2: Start a new migration to pick up the rest
+# Step 3: Start a new migration to pick up the rest
 curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
 ```
