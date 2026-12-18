@@ -246,7 +246,7 @@ For a migrated queue (now `quorum`), redeclaration behaves as follows:
 
 ## Upgrading the Plugin
 
-**Never upgrade the plugin while a migration is running or while a rollback (a restore from snapshots) is pending.** Before an upgrade:
+**Never upgrade the plugin while a migration is running or while a rollback (a restore from snapshots) is pending.** The one-time fix described below relies on this: when the upgraded plugin first starts, no migration may be in progress, every migration's queue statuses must have stopped changing, and no `migration_<queue name>_p1` or `_p2` shovel may be left. Before an upgrade:
 
 - Wait until `GET /api/queue-migration/status` reports `not_running`.
 - If a migration is left `in_progress`, or `interrupted` without a completion time, work through [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped) steps 2 to 4 first. On versions before 2.2.0, `not_running` only means that no coordinator holds the migration lock: workers on other nodes may still be migrating that migration's queues after its coordinator stopped. Do not upgrade until its queue statuses have stopped changing and no `migration_<queue name>_p1` or `_p2` shovel is left for its queues. A version before 2.2.0 cannot mark such a record `rollback_skipped`; the upgrade marks it `failed` (see below).
@@ -270,7 +270,9 @@ Left in_progress by an earlier plugin version, which did not finish it. Marked f
 
 (`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs.
 
-A record the fix moved to `failed` needs no status change: `failed` is a normal end state and does not refuse a start, and it cannot be marked `rollback_completed` or `rollback_skipped` afterwards (the request returns 409). The plugin does not know whether such a migration was rolled back, so only its queues need checking. For every queue of it still `in_progress` or `failed`, follow steps 2 to 4 of [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped), skipping step 1 and any marking: every release creates the migration shovels so that they outlive their worker, so a shovel left by the earlier version can still be moving messages into the queue's `tmp_` queue after the upgrade. In step 4, recover a queue with steps 1 to 3 of [Recovering a Failed Queue](TROUBLESHOOTING.md#recovering-a-failed-queue), not its step 4.
+A record the fix moved to `failed` needs no status change: `failed` is a normal end state and does not refuse a start. Unlike any other `failed` migration, it can still be marked: `rollback_completed` after a restore from its snapshots, or `rollback_skipped` to record that the cluster is kept as it is. The plugin does not know whether it was rolled back, so it leaves that to you. Its details page in the management UI shows a **Keep Cluster As Is (Skip Rollback)** button, and the status detail has `"failed_by_earlier_version_fix": true`. Check each of its queues still `in_progress` or `failed` with steps 2 to 4 of [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped), skipping step 1. In step 4, recover a queue with steps 1 to 3 of [Recovering a Failed Queue](TROUBLESHOOTING.md#recovering-a-failed-queue); marking the migration is optional.
+
+Restoring the cluster from snapshots taken by a version before 2.2.0 brings back that migration's record `in_progress`, and no record that the fix has run. The fix then runs again on the restored cluster and marks the record `failed`; mark it `rollback_completed` as usual.
 
 `rollback_pending` records are not changed: each one still needs an operator to decide whether to restore the cluster from its snapshots, and refuses starts until it is marked.
 

@@ -32,19 +32,19 @@ Reading migration state and running the compatibility check need a user with the
 `POST /api/queue-migration/status/:migration_id` ends a failed migration's pending rollback. It accepts two bodies; any other status gets `400`:
 
 - `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots.
-- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration, or one left `in_progress` or `interrupted` because its coordinator stopped, as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
+- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration, or one left `in_progress` or `interrupted` because its coordinator stopped, or one an earlier plugin version left unfinished and this version marked `failed`, as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
 
 While any migration is `rollback_pending`, no other migration can start (see [Rollback Pending](#error-handling)), so one of the two must be set first. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`. For `rollback_completed`:
 
 - A migration that is `rollback_pending` becomes `rollback_completed`, and the response is `200` with `"updated": true`. So does one that is `in_progress` or `interrupted`: the snapshots are taken after the migration's record is written, so a cluster restored from them has that record as it was then, usually `in_progress`.
 - A migration that is already `rollback_completed` is left unchanged, and the response is `200` with `"updated": false`, so automation can safely repeat the request.
-- A migration that is `completed` or `failed` is left unchanged, and the response is `409 Conflict`.
+- A migration that is `completed` or `failed` is left unchanged, and the response is `409 Conflict`, except a `failed` one that the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) marked failed, which becomes `rollback_completed` (`200`, `"updated": true`). The status detail (`GET /api/queue-migration/status/:migration_id`) shows such a migration with `"failed_by_earlier_version_fix": true`.
 - While a migration is running, the migration is left unchanged and the response is `409 Conflict`. A failed migration shows `rollback_pending` before it has finished, and it would overwrite the mark when it does, so wait for `not_running` and repeat the request.
 
 ```json
 {
   "error": "conflict",
-  "reason": "The migration is completed. Only a migration that is rollback_pending, or one left in_progress or interrupted by a snapshot restore, can be marked rollback_completed.",
+  "reason": "The migration is completed. Only a migration that is rollback_pending, or one left in_progress or interrupted by a snapshot restore, or one an earlier plugin version left unfinished and this version marked failed, can be marked rollback_completed.",
   "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
   "status": "completed"
 }
@@ -64,7 +64,7 @@ rabbitmqctl eval 'rqm:mark_rollback_completed(<<"ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0p
 | `{error,not_found}` | No migration has this id (`404`) |
 | `{error,invalid_migration_id}` | The id is not a migration id |
 
-`rollback_skipped` follows the same rules: a migration that is `rollback_pending`, `in_progress` or `interrupted` can be marked, and any other status, apart from a repeat, gets `409 Conflict`. A migration that is `in_progress`, or `interrupted` without a completion time, while no migration is running did not finish, for example because its coordinating node was restarted, and no other migration can start until it is marked. Its other nodes may still be migrating the queues they were given; see Coordinator Stopped in the troubleshooting guide for what to do after marking it. While a cluster node is down or partitioned, such a migration's coordinator may still be running on the other side, so it can't be marked `rollback_skipped` and the response is `409 Conflict`.
+`rollback_skipped` follows the same rules: a migration that is `rollback_pending`, `in_progress` or `interrupted`, or `failed` by the one-time fix, can be marked, and any other status, apart from a repeat, gets `409 Conflict`. A migration that is `in_progress`, or `interrupted` without a completion time, while no migration is running did not finish, for example because its coordinating node was restarted, and no other migration can start until it is marked. Its other nodes may still be migrating the queues they were given; see Coordinator Stopped in the troubleshooting guide for what to do after marking it. While a cluster node is down or partitioned, such a migration's coordinator may still be running on the other side, so it can't be marked `rollback_skipped` and the response is `409 Conflict`.
 
 **Example:**
 ```bash
