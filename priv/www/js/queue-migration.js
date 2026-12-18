@@ -124,13 +124,15 @@ function rqm_render_init_status_if_applicable(req) {
             var html = format('queue-migration-init-status', data);
             replace_content('main', html);
             if (data.status === 'initializing') {
-                // Re-fire the route every 5 seconds while the plugin is
+                // Re-run the route every 5 seconds while the plugin is
                 // initialising. Skip the refresh if the user has navigated
-                // away to a different page.
+                // away to a different page. Setting the same hash again
+                // would not re-run it.
+                var hash = window.location.hash;
                 setTimeout(function() {
-                    if (typeof go === 'function' &&
-                        window.location.hash === '#/queue-migration/status') {
-                        go('#/queue-migration/status');
+                    if (window.location.hash === hash &&
+                        hash.indexOf('#/queue-migration/status') === 0) {
+                        app.refresh();
                     }
                 }, 5000);
             }
@@ -243,17 +245,26 @@ $(document).on('click', '#start-migration-btn', function() {
     var vhost = $('#migration-vhost').val() || '/';
     var requestBody = rqm_migration_options();
 
-    rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
-        if (resp && resp.migration_id) {
-            go('#/queue-migration/status/' + encodeURIComponent(resp.migration_id));
-        } else {
-            $('#migration-started-message').show();
-            $('#migration-controls').hide();
-            $('#migration-in-progress').show();
-            setTimeout(function() {
-                update();
-            }, 3000);
+    rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(req) {
+        var data = null;
+        try {
+            data = JSON.parse(req.responseText);
+        } catch (e) {
+            data = null;
         }
+        $('#migration-started-message').show();
+        $('#migration-controls').hide();
+        $('#migration-in-progress').show();
+        // Give the migration time to write its record before reading it, and
+        // open it only if the user is still on the migration list.
+        setTimeout(function() {
+            if (data && data.migration_id &&
+                window.location.hash === '#/queue-migration/status') {
+                window.location.hash = '#/queue-migration/status/' + encodeURIComponent(data.migration_id);
+            } else {
+                update();
+            }
+        }, 3000);
     });
 });
 
@@ -427,7 +438,10 @@ function fmt_issue_type(type) {
         'overflow_behavior': 'Overflow Behavior',
         'unsuitable_overflow': 'Unsuitable Overflow',
         'unsynchronized': 'Unsynchronized Mirrors',
-        'too_many_queues': 'Too Many Queues'
+        'queue_expires': 'Queue Expiry',
+        'message_ttl': 'Message TTL',
+        'too_many_queues': 'Too Many Queues',
+        'interrupted': 'Interrupted'
     };
     return typeMap[type] || type;
 }
