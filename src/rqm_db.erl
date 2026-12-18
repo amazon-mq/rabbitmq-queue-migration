@@ -61,7 +61,7 @@
 ]).
 
 %% One-time fix of records left by an earlier plugin version
--export([fail_unfinished_from_earlier_version/0]).
+-export([fail_unfinished_from_earlier_version/0, failed_by_earlier_version_fix/1]).
 
 %% General queue operations
 
@@ -719,6 +719,20 @@ fail_unfinished_from_earlier_version() ->
     case mnesia:transaction(F) of
         {atomic, Result} -> {ok, Result};
         {aborted, Reason} -> {error, Reason}
+    end.
+
+%% @doc Whether the one-time fix marked this migration failed. Only such a
+%% failed migration may later be marked rollback_completed or
+%% rollback_skipped: the fix cannot tell whether it was rolled back, and a
+%% restore of snapshots taken before the upgrade brings its record back
+%% in_progress, for the fix to mark failed again.
+-spec failed_by_earlier_version_fix(term()) -> boolean().
+failed_by_earlier_version_fix(MigrationId) ->
+    try mnesia:dirty_read(queue_migration_meta, earlier_version_fix) of
+        [#queue_migration_meta{value = #{failed := Ids}}] -> lists:member(MigrationId, Ids);
+        _ -> false
+    catch
+        exit:{aborted, _} -> false
     end.
 
 fail_left_by_earlier_version(

@@ -3096,7 +3096,8 @@ mark_rollback_completed(MigrationIdUrlEncoded) ->
     | {error, {conflict, migration_status(), Running :: boolean()}}.
 end_rollback(MigrationId, To) ->
     Running = rqm:migration_running(),
-    case rqm_db:transition_migration_status(MigrationId, rollback_end_from(To, Running), To) of
+    From = rollback_end_from(To, Running) ++ earlier_version_fix_from(MigrationId, Running),
+    case rqm_db:transition_migration_status(MigrationId, From, To) of
         {error, {conflict, Status}} ->
             {error, {conflict, Status, Running}};
         Result ->
@@ -3123,6 +3124,18 @@ rollback_end_from(rollback_skipped, false) ->
     case rqm_checks:orphans_detectable(true) of
         true -> [rollback_pending, in_progress, interrupted];
         false -> [rollback_pending]
+    end.
+
+%% A migration the one-time fix of records left by an earlier plugin version
+%% marked failed can also be marked either way, since the fix cannot tell
+%% whether it was rolled back (#365). Every other failed migration is
+%% finished.
+earlier_version_fix_from(_MigrationId, true) ->
+    [];
+earlier_version_fix_from(MigrationId, false) ->
+    case rqm_db:failed_by_earlier_version_fix(MigrationId) of
+        true -> [failed];
+        false -> []
     end.
 
 %% Helper function to format migration ID for logging
