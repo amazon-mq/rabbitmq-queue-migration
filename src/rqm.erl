@@ -3078,7 +3078,7 @@ mark_rollback_completed(MigrationIdUrlEncoded) ->
     | {error, not_found}
     | {error, {conflict, migration_status(), Running :: boolean()}}.
 end_rollback(MigrationId, To) ->
-    Running = rqm:status() =:= {ok, in_progress},
+    Running = rqm:migration_running(),
     case rqm_db:transition_migration_status(MigrationId, rollback_end_from(To, Running), To) of
         {error, {conflict, Status}} ->
             {error, {conflict, Status, Running}};

@@ -5939,7 +5939,7 @@ status_endpoint_marks_rollback_test(_Config) ->
     ok = meck:expect(cowboy_req, set_resp_body, fun(B, R) -> R#{resp => B} end),
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
     ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:expect(rqm, migration_running, 0, false),
     cluster_healthy(true),
     Post = fun(Id, Status) ->
         Req = #{body => rabbit_json:encode(#{status => Status})},
@@ -6003,7 +6003,7 @@ status_endpoint_marks_rollback_test(_Config) ->
         CompletedReason
     ),
     %% While a migration runs, nothing is marked.
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm, migration_running, 0, true),
     Running = Pending("running"),
     {409, #{<<"reason">> := Reason}} = Post(Running, <<"rollback_skipped">>),
     ?assertNotEqual(nomatch, binary:match(Reason, <<"A migration is running">>)),
@@ -6015,7 +6015,7 @@ status_endpoint_marks_rollback_test(_Config) ->
 %% as the status endpoint and takes the id as the HTTP API returns it.
 mark_rollback_completed_test(_Config) ->
     ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:expect(rqm, migration_running, 0, false),
     Mark = fun(Id) -> rqm:mark_rollback_completed(rqm_util:format_migration_id(Id)) end,
     Pending = real_id_migration('mark_pending@host'),
     {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
@@ -6043,7 +6043,7 @@ mark_rollback_completed_test(_Config) ->
     ?assertEqual({error, not_found}, Mark(Unknown)),
     ?assertEqual({error, invalid_migration_id}, rqm:mark_rollback_completed(<<"not-an-id">>)),
     %% While a migration runs, nothing is marked.
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm, migration_running, 0, true),
     Running = real_id_migration('mark_running@host'),
     {ok, _} = rqm_db:update_migration_rollback_pending(Running, <<"q1 failed">>),
     ?assertEqual({error, {conflict, rollback_pending}}, Mark(Running)),
