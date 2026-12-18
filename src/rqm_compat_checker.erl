@@ -39,15 +39,17 @@ check_vhost(VHost, FilterMode) ->
 
 %% The same queues and the same rules as a migration start: the migration
 %% set, limited to queue_names when given, and the reasons the suitability
-%% and synchronization checks give for each queue.
+%% and synchronization checks give for each queue. The queues are read once,
+%% so the rows and the checks' reasons agree (#278).
 check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
-    rqm_checks:with_queue_snapshot(VHost, fun() ->
-        Queues = rqm_checks:migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
-        Records =
-            suitability_records(rqm_checks:check_queue_suitability(VHost, Opts)) ++
-                rqm_checks:unsynchronized_queues(Queues),
-        check_vhost_internal(VHost, Queues, FilterMode, Records)
-    end).
+    VHostQueues = rqm_checks:vhost_queues(VHost),
+    Queues = rqm_checks:select_migration_queues(
+        VHostQueues, maps:get(queue_names, Opts, undefined)
+    ),
+    Records =
+        suitability_records(rqm_checks:check_queue_suitability(VHost, Opts, VHostQueues)) ++
+            rqm_checks:unsynchronized_queues(Queues),
+    check_vhost_internal(VHost, Queues, FilterMode, Records).
 
 %% Private functions
 
@@ -156,24 +158,20 @@ check_migration_readiness(VHost, OptsMap) ->
 %% several vhosts runs the cluster-wide checks once.
 -spec check_migration_readiness(rabbit_types:vhost(), map(), #{atom() => map()}) -> map().
 check_migration_readiness(VHost, OptsMap, ClusterResults) ->
-    %% The per-queue rows and every system check see one read of the queues.
-    rqm_checks:with_queue_snapshot(VHost, fun() ->
-        migration_readiness(VHost, OptsMap, ClusterResults)
-    end).
-
-migration_readiness(VHost, OptsMap, ClusterResults) ->
     SkipUnsuitableQueues = maps:get(skip_unsuitable_queues, OptsMap, false),
 
-    % Read the queues' synchronization and suitability once, for the system
-    % checks and the per-queue results alike, so their reasons agree.
+    % Read the queues once, and their synchronization and suitability once,
+    % for the system checks and the per-queue results alike, so they agree on
+    % the queues and on their reasons (#278).
+    VHostQueues = rqm_checks:vhost_queues(VHost),
     QueueNames = maps:get(queue_names, OptsMap, undefined),
-    Queues = rqm_checks:migration_queues(VHost, QueueNames),
-    QueueCheckResults = rqm_checks:queue_check_results(VHost, OptsMap),
+    Queues = rqm_checks:select_migration_queues(VHostQueues, QueueNames),
+    QueueCheckResults = rqm_checks:queue_check_results(VHost, OptsMap, VHostQueues),
     {Synchronization, Suitability} = QueueCheckResults,
 
     % Run all system checks (never stops early)
     AllChecks = rqm_checks:check_system_migration_readiness(
-        VHost, OptsMap, ClusterResults, QueueCheckResults
+        VHost, OptsMap, ClusterResults, QueueCheckResults, VHostQueues
     ),
 
     % Separate true system checks from queue-level checks

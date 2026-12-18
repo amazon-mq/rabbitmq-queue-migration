@@ -17,12 +17,13 @@
     check_queue_synchronization/2,
     unsynchronized_queues/1,
     check_queue_suitability/2,
+    check_queue_suitability/3,
     check_eligible_queue_count/1,
     check_disk_space/3,
     check_system_migration_readiness/2,
     check_system_migration_readiness/3,
-    check_system_migration_readiness/4,
-    queue_check_results/2,
+    check_system_migration_readiness/5,
+    queue_check_results/3,
     cluster_check_results/0,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
@@ -34,8 +35,9 @@
     format_validation_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
+    vhost_queues/1,
     migration_queues/2,
-    with_queue_snapshot/2,
+    select_migration_queues/2,
     select_migration_queues/3,
     exclude_skipped/2,
     batch_limit/2,
@@ -50,7 +52,7 @@
     estimate_queues_disk_usage/1,
     check_balance/3,
     determine_insufficient_space_reason/4,
-    check_queue_count_result/3,
+    check_queue_count_result/4,
     check_queue_synchronization_result/1,
     skipped_queues/3,
     check_migration_not_running_result/0,
@@ -241,7 +243,10 @@ check_leader_balance(VHost, QueueNames) ->
 -spec check_leader_balance(rabbit_types:vhost(), undefined | [binary()], float()) ->
     {ok, balanced} | {error, {imbalanced, map()}}.
 check_leader_balance(VHost, QueueNames, MaxImbalanceRatio) ->
-    ClassicQueues = migration_queues(VHost, QueueNames),
+    leader_balance(migration_queues(VHost, QueueNames), MaxImbalanceRatio).
+
+%% The leader balance check over the queues a migration would move.
+leader_balance(ClassicQueues, MaxImbalanceRatio) ->
     QueueCount = length(ClassicQueues),
     case QueueCount < rqm_config:min_queues_for_balance_check() of
         true ->
@@ -263,7 +268,10 @@ check_leader_balance(VHost, QueueNames, MaxImbalanceRatio) ->
 -spec check_queue_synchronization(rabbit_types:vhost(), undefined | [binary()]) ->
     ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}}.
 check_queue_synchronization(VHost, QueueNames) ->
-    MigratableQueues = migration_queues(VHost, QueueNames),
+    queue_synchronization(migration_queues(VHost, QueueNames)).
+
+%% The synchronization check over the queues a migration would move.
+queue_synchronization(MigratableQueues) ->
     case unsynchronized_queues(MigratableQueues) of
         [] ->
             ?LOG_DEBUG(
@@ -311,38 +319,22 @@ unsynchronized_queues(Queues) ->
 %% never block it or get skipped records.
 -spec migration_queues(rabbit_types:vhost(), undefined | [binary()]) -> [amqqueue:amqqueue()].
 migration_queues(VHost, QueueNames) ->
-    select_migration_queues(classic_queues(VHost), QueueNames, fun(_Q, _Reason) -> ok end).
+    select_migration_queues(vhost_queues(VHost), QueueNames).
 
-%% @doc Run Fun with VHost's classic queues read once. Every
-%% migration_queues/2 call for VHost that Fun makes in this process uses that
-%% read, so the per-queue rows and the system checks of one /check response
-%% agree on the queue set, however queues change meanwhile (#278). The checks
-%% are shared with a start's validation chain, which reads the queues itself,
-%% so the read is kept in the process dictionary for the duration of Fun
-%% rather than passed through every check.
--spec with_queue_snapshot(rabbit_types:vhost(), fun(() -> T)) -> T.
-with_queue_snapshot(VHost, Fun) ->
-    Key = queue_snapshot_key(VHost),
-    case get(Key) of
-        undefined ->
-            _ = put(Key, rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue)),
-            try
-                Fun()
-            after
-                erase(Key)
-            end;
-        _Snapshot ->
-            Fun()
-    end.
+%% @doc VHost's classic queues, read once. The checks that take this list,
+%% as VHostQueues, select from it as migration_queues/2 selects from its own
+%% read, so /check reads it once and every per-queue row and system check of
+%% its response sees the same queues, however queues change meanwhile (#278).
+-spec vhost_queues(rabbit_types:vhost()) -> [amqqueue:amqqueue()].
+vhost_queues(VHost) ->
+    rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue).
 
-classic_queues(VHost) ->
-    case get(queue_snapshot_key(VHost)) of
-        undefined -> rqm_db_queue:get_all_by_vhost_and_type(VHost, rabbit_classic_queue);
-        Queues -> Queues
-    end.
-
-queue_snapshot_key(VHost) ->
-    {?MODULE, queue_snapshot, VHost}.
+%% @doc The queues in VHostQueues, from vhost_queues/1, that a migration
+%% would move, limited to QueueNames when given.
+-spec select_migration_queues([amqqueue:amqqueue()], undefined | [binary()]) ->
+    [amqqueue:amqqueue()].
+select_migration_queues(VHostQueues, QueueNames) ->
+    select_migration_queues(VHostQueues, QueueNames, fun(_Q, _Reason) -> ok end).
 
 %% @doc The queues in Queues that a migration would move, limited to
 %% QueueNames when given. OnIneligible is called with each queue that cannot
@@ -495,6 +487,10 @@ within_ratio(NonZeroCounts, MaxImbalanceRatio) ->
 -spec check_disk_space(rabbit_types:vhost(), undefined | [binary()], list()) ->
     {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
 check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
+    check_disk_space(VHost, QueueNames, UnsuitableQueues, vhost_queues(VHost)).
+
+%% As check_disk_space/3, over VHostQueues from vhost_queues/1.
+check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
     %% A start holds the migration lock while it is checked, so every call
     %% here has a finite timeout (#213).
@@ -525,7 +521,7 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
                     message => "Unable to determine current free disk space"
                 }}};
         {CurrentFree, DiskFreeLimit} ->
-            case estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) of
+            case estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) of
                 {ok, EstimatedUsage} ->
                     RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
                     check_disk_space_sufficiency(
@@ -586,10 +582,14 @@ find_most_constrained_node(NodeResults) ->
 
 %% @doc Estimate the disk space required for migration
 %% Refused if a queue does not report its size in time.
--spec estimate_migration_disk_usage(rabbit_types:vhost(), undefined | [binary()], list()) ->
+-spec estimate_migration_disk_usage(
+    rabbit_types:vhost(), undefined | [binary()], list(), [amqqueue:amqqueue()]
+) ->
     {ok, non_neg_integer()} | {error, {queue_size_unknown, [rabbit_types:r(queue)]}}.
-estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues) ->
-    MigratableQueues = exclude_skipped(migration_queues(VHost, QueueNames), UnsuitableQueues),
+estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
+    MigratableQueues = exclude_skipped(
+        select_migration_queues(VHostQueues, QueueNames), UnsuitableQueues
+    ),
 
     QueueCount = length(MigratableQueues),
 
@@ -999,17 +999,21 @@ determine_insufficient_space_reason(
     | {error, {
         no_eligible_queues | no_matching_queues | unsuitable_named_queues | too_many_queues, map()
     }}.
+check_eligible_queue_count(#migration_opts{vhost = VHost} = Opts) ->
+    check_eligible_queue_count(Opts, vhost_queues(VHost)).
+
+%% As check_eligible_queue_count/1, over VHostQueues from vhost_queues/1.
 check_eligible_queue_count(
     #migration_opts{
-        vhost = VHost,
         mode = Mode,
         unsuitable_queues = UnsuitableQueues,
         skip_unsuitable_queues = Skipped,
         queue_names = QueueNames,
         batch_size = BatchSize
-    } = Opts
+    } = Opts,
+    VHostQueues
 ) ->
-    AllQueues = migration_queues(VHost, undefined),
+    AllQueues = select_migration_queues(VHostQueues, undefined),
     FilteredQueues =
         case QueueNames of
             undefined ->
@@ -1116,7 +1120,13 @@ unmatched_queue_names(FoundNames, QueueNames) ->
 -spec check_queue_suitability(rabbit_types:vhost(), map()) ->
     ok | {error, {unsuitable_queues, map()}}.
 check_queue_suitability(VHost, Opts) ->
-    Queues = migration_queues(VHost, maps:get(queue_names, Opts, undefined)),
+    check_queue_suitability(VHost, Opts, vhost_queues(VHost)).
+
+%% @doc As check_queue_suitability/2, over VHostQueues from vhost_queues/1.
+-spec check_queue_suitability(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
+    ok | {error, {unsuitable_queues, map()}}.
+check_queue_suitability(VHost, Opts, VHostQueues) ->
+    Queues = select_migration_queues(VHostQueues, maps:get(queue_names, Opts, undefined)),
     QueueCount = length(Queues),
 
     % Handle empty cluster case
@@ -1304,32 +1314,36 @@ cluster_check_results() ->
 -spec check_system_migration_readiness(rabbit_types:vhost(), map(), #{atom() => map()}) ->
     [map()].
 check_system_migration_readiness(VHost, Opts, ClusterResults) ->
+    VHostQueues = vhost_queues(VHost),
     check_system_migration_readiness(
-        VHost, Opts, ClusterResults, queue_check_results(VHost, Opts)
+        VHost, Opts, ClusterResults, queue_check_results(VHost, Opts, VHostQueues), VHostQueues
     ).
 
-%% @doc The synchronization and suitability checks' results, which /check
-%% reads once and passes to check_system_migration_readiness/4 and its
-%% per-queue results.
--spec queue_check_results(rabbit_types:vhost(), map()) ->
+%% @doc The synchronization and suitability checks' results over VHostQueues,
+%% from vhost_queues/1, which /check computes once and passes to
+%% check_system_migration_readiness/5 and its per-queue results.
+-spec queue_check_results(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
     {
         ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}},
         ok | {error, {unsuitable_queues, map()}}
     }.
-queue_check_results(VHost, Opts) ->
+queue_check_results(VHost, Opts, VHostQueues) ->
+    QueueNames = maps:get(queue_names, Opts, undefined),
     {
-        check_queue_synchronization(VHost, maps:get(queue_names, Opts, undefined)),
-        check_queue_suitability(VHost, Opts)
+        queue_synchronization(select_migration_queues(VHostQueues, QueueNames)),
+        check_queue_suitability(VHost, Opts, VHostQueues)
     }.
 
 %% As check_system_migration_readiness/3, with the queue checks' results from
-%% queue_check_results/2. Computed once: the disk and queue count checks need
-%% both to leave out skipped queues, and the synchronization check logs every
-%% unsynchronized queue.
+%% queue_check_results/3 over the same VHostQueues. Computed once: the disk
+%% and queue count checks need both to leave out skipped queues, and the
+%% synchronization check logs every unsynchronized queue.
 -spec check_system_migration_readiness(
-    rabbit_types:vhost(), map(), #{atom() => map()}, {term(), term()}
+    rabbit_types:vhost(), map(), #{atom() => map()}, {term(), term()}, [amqqueue:amqqueue()]
 ) -> [map()].
-check_system_migration_readiness(VHost, Opts, ClusterResults, {Synchronization, Suitability}) ->
+check_system_migration_readiness(
+    VHost, Opts, ClusterResults, {Synchronization, Suitability}, VHostQueues
+) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
     Skipped = skipped_queues(Opts, Synchronization, Suitability),
     #{
@@ -1351,17 +1365,17 @@ check_system_migration_readiness(VHost, Opts, ClusterResults, {Synchronization, 
         KhepriDisabled,
         NoRollbackPending,
         RelaxedChecks,
-        check_leader_balance_result(VHost, QueueNames),
+        check_leader_balance_result(QueueNames, VHostQueues),
         check_queue_synchronization_result(Synchronization),
         check_queue_suitability_result(Suitability),
-        check_disk_space_result(VHost, QueueNames, Skipped),
+        check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues),
         ActiveAlarms,
         MemoryUsage,
         SnapshotNotInProgress,
         PluginReady,
         SnapshotPermitted,
         ClusterPartitions,
-        check_queue_count_result(VHost, Opts, Skipped)
+        check_queue_count_result(VHost, Opts, Skipped, VHostQueues)
     ].
 
 %% A start is refused while a migration runs or another start is being
@@ -1576,8 +1590,12 @@ check_relaxed_checks_result() ->
         end,
     validation_result(relaxed_checks_setting, Result, <<"Relaxed checks setting is enabled">>).
 
-check_leader_balance_result(VHost, QueueNames) ->
-    case check_leader_balance(VHost, QueueNames) of
+check_leader_balance_result(QueueNames, VHostQueues) ->
+    case
+        leader_balance(
+            select_migration_queues(VHostQueues, QueueNames), rqm_config:max_imbalance_ratio()
+        )
+    of
         {ok, balanced} ->
             #{
                 check_type => leader_balance,
@@ -1624,9 +1642,9 @@ check_queue_synchronization_result(Synchronization) ->
 check_queue_suitability_result(Suitability) ->
     validation_result(queue_suitability, Suitability, <<"All queues are suitable for migration">>).
 
-%% The outcome of check_eligible_queue_count/1, the last step of a start:
+%% The outcome of check_eligible_queue_count/2, the last step of a start:
 %% at least one queue to migrate, and no more than max_queues_for_migration.
-check_queue_count_result(VHost, Opts, Skipped) ->
+check_queue_count_result(VHost, Opts, Skipped, VHostQueues) ->
     MigrationOpts = #migration_opts{
         vhost = VHost,
         mode = validation_only,
@@ -1635,7 +1653,7 @@ check_queue_count_result(VHost, Opts, Skipped) ->
         queue_names = maps:get(queue_names, Opts, undefined),
         batch_size = maps:get(batch_size, Opts, all)
     },
-    case check_eligible_queue_count(MigrationOpts) of
+    case check_eligible_queue_count(MigrationOpts, VHostQueues) of
         {ok, _} ->
             #{
                 check_type => queue_count,
@@ -1681,8 +1699,8 @@ format_too_many_queues_error(#{queue_count := QueueCount, max_queues := MaxQueue
         [QueueCount, MaxQueues]
     ).
 
-check_disk_space_result(VHost, QueueNames, Skipped) ->
-    case check_disk_space(VHost, QueueNames, Skipped) of
+check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues) ->
+    case check_disk_space(VHost, QueueNames, Skipped, VHostQueues) of
         {ok, sufficient} ->
             #{
                 check_type => disk_space,
