@@ -77,10 +77,10 @@ du -sh /var/lib/rabbitmq/mnesia/rabbit@*/queues
 **Free up space:**
 ```bash
 # Remove old log files
-find /var/log/rabbitmq -name "*.log.*" -mtime +7 -delete
+find /var/log/rabbitmq -name '*.log.*' -mtime +7 -delete
 
 # Check for unused queues
-rabbitmqctl list_queues name messages consumers | grep " 0 0$"
+rabbitmqctl list_queues name messages consumers | grep ' 0 0$'
 
 # Increase disk capacity if needed
 ```
@@ -134,7 +134,7 @@ rabbitmqctl sync_queue <queue_name>
 **Option B:** Use skip mode
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -160,7 +160,7 @@ Unsynchronized queues will be skipped and can be migrated later after synchroniz
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -179,7 +179,7 @@ curl -u guest:guest -X POST \
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 5000, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -647,7 +647,7 @@ The connection and channel open normally; only the queue declaration fails.
 Use batch migration to control migration scope:
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 50, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -665,7 +665,7 @@ Batching lets you migrate in smaller increments, spread the work across multiple
 Migrate in smaller batches to reduce concurrent resource usage:
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 10}' \
   http://localhost:15672/api/queue-migration/start
 ```

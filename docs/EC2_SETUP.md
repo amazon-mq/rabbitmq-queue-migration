@@ -36,8 +36,8 @@ List your RabbitMQ instances by tag to get their instance IDs:
 ```bash
 aws ec2 describe-instances \
   --region us-east-1 \
-  --filters "Name=tag:Name,Values=RabbitMQ-Node-*" \
-            "Name=instance-state-name,Values=running" \
+  --filters 'Name=tag:Name,Values=RabbitMQ-Node-*' \
+            'Name=instance-state-name,Values=running' \
   --query 'Reservations[].Instances[].[InstanceId,Tags[?Key==`Name`].Value|[0],State.Name]' \
   --output table
 ```
@@ -51,7 +51,7 @@ Create an IAM role that EC2 instances can assume:
 ```bash
 aws iam create-role \
   --role-name RabbitMQ-EC2-Snapshot-Role \
-  --description "IAM role for RabbitMQ instances to create and manage EBS snapshots during queue migration" \
+  --description 'IAM role for RabbitMQ instances to create and manage EBS snapshots during queue migration' \
   --assume-role-policy-document '{
     "Version": "2012-10-17",
     "Statement": [{
@@ -172,7 +172,7 @@ First, get the current association IDs:
 ```bash
 aws ec2 describe-iam-instance-profile-associations \
   --region us-east-1 \
-  --filters "Name=instance-id,Values=i-0736c9abba774b7a0,i-060a61b730577617f,i-005e054feac585e82"
+  --filters 'Name=instance-id,Values=i-0736c9abba774b7a0,i-060a61b730577617f,i-005e054feac585e82'
 ```
 
 Then replace each association:
@@ -195,7 +195,7 @@ Verify that all instances have the correct instance profile:
 ```bash
 aws ec2 describe-iam-instance-profile-associations \
   --region us-east-1 \
-  --filters "Name=instance-id,Values=i-0736c9abba774b7a0,i-060a61b730577617f,i-005e054feac585e82" \
+  --filters 'Name=instance-id,Values=i-0736c9abba774b7a0,i-060a61b730577617f,i-005e054feac585e82' \
   --query 'IamInstanceProfileAssociations[].[InstanceId,IamInstanceProfile.Arn,State]' \
   --output table
 ```
@@ -215,15 +215,14 @@ aws ec2 describe-volumes \
   --filters "Name=attachment.instance-id,Values=$(ec2-metadata --instance-id | cut -d ' ' -f 2)"
 
 # Verify credentials are being retrieved from instance metadata (IMDSv2)
-# First, get a token
-TOKEN=$(curl -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+token=$(curl --fail -X PUT 'http://169.254.169.254/latest/api/token' -H 'X-aws-ec2-metadata-token-ttl-seconds: 21600')
 
 # List available roles
-curl -H "X-aws-ec2-metadata-token: $TOKEN" -s http://169.254.169.254/latest/meta-data/iam/security-credentials/
+curl -H "X-aws-ec2-metadata-token: $token" -s http://169.254.169.254/latest/meta-data/iam/security-credentials/
 
 # Get credentials for the role
-ROLE_NAME=$(curl -H "X-aws-ec2-metadata-token: $TOKEN" -s http://169.254.169.254/latest/meta-data/iam/security-credentials/)
-curl -H "X-aws-ec2-metadata-token: $TOKEN" -s http://169.254.169.254/latest/meta-data/iam/security-credentials/$ROLE_NAME
+role_name=$(curl --fail -H "X-aws-ec2-metadata-token: $token" -s http://169.254.169.254/latest/meta-data/iam/security-credentials/)
+curl -H "X-aws-ec2-metadata-token: $token" -s "http://169.254.169.254/latest/meta-data/iam/security-credentials/$role_name"
 ```
 
 The last command should return temporary credentials including:
@@ -241,18 +240,18 @@ Create a test snapshot to verify full permissions. The plugin always tags its sn
 
 ```bash
 # Get the volume ID of the RabbitMQ data volume
-VOLUME_ID=$(aws ec2 describe-volumes \
+volume_id=$(aws ec2 describe-volumes \
   --region us-east-1 \
   --filters "Name=attachment.instance-id,Values=$(ec2-metadata --instance-id | cut -d ' ' -f 2)" \
-            "Name=attachment.device,Values=/dev/sdh" \
+            'Name=attachment.device,Values=/dev/sdh' \
   --query 'Volumes[0].VolumeId' \
   --output text)
 
 # Create a test snapshot, tagged as the plugin tags its snapshots
 aws ec2 create-snapshot \
   --region us-east-1 \
-  --volume-id "$VOLUME_ID" \
-  --description "Test snapshot for RabbitMQ queue migration" \
+  --volume-id "$volume_id" \
+  --description 'Test snapshot for RabbitMQ queue migration' \
   --tag-specifications 'ResourceType=snapshot,Tags=[{Key=Name,Value=my-cluster},{Key=rabbitmq-queue-migration:purpose,Value=pre-migration}]'
 ```
 

@@ -20,9 +20,9 @@ The integration test suite validates the complete migration workflow by creating
 The test discovers cluster topology from RabbitMQ, which reports internal Docker hostnames (rmq0, rmq1, rmq2). Add aliases to resolve these to localhost:
 
 ```bash
-echo "127.0.0.1 rmq0" | sudo tee -a /etc/hosts
-echo "127.0.0.1 rmq1" | sudo tee -a /etc/hosts
-echo "127.0.0.1 rmq2" | sudo tee -a /etc/hosts
+echo '127.0.0.1 rmq0' | sudo tee -a /etc/hosts
+echo '127.0.0.1 rmq1' | sudo tee -a /etc/hosts
+echo '127.0.0.1 rmq2' | sudo tee -a /etc/hosts
 ```
 
 ### 2. Run Integration Tests
@@ -177,13 +177,13 @@ make --file integration-test.mk --directory test/integration start-cluster
 ### Run Test Against Existing Cluster
 
 ```bash
-cd test/integration
-java -jar target/migration-test-setup-1.0.0.jar end-to-end \
-  --queue-count=10 \
-  --total-messages=1000 \
-  --migration-timeout=300 \
-  --hostname=localhost \
-  --port=15672
+cd test/integration &&
+  java -jar target/migration-test-setup-1.0.0.jar end-to-end \
+    --queue-count=10 \
+    --total-messages=1000 \
+    --migration-timeout=300 \
+    --hostname=localhost \
+    --port=15672
 ```
 
 ### Stop Cluster

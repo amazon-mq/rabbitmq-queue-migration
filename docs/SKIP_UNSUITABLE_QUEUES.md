@@ -42,7 +42,7 @@ The skip unsuitable queues feature allows migrations to proceed by skipping queu
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -57,7 +57,7 @@ curl -u guest:guest -X POST \
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -107,7 +107,7 @@ rabbitmqctl sync_queue <queue_name>
 ```bash
 # Delete and recreate queue with different policy
 # Or use policy to override:
-rabbitmqctl set_policy overflow-policy "^<queue_pattern>$" \
+rabbitmqctl set_policy overflow-policy '^<queue_pattern>$' \
   '{"overflow":"drop-head"}' --apply-to queues
 ```
 
@@ -165,7 +165,7 @@ rabbitmqctl clear_policy <policy_name>
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"allow_message_ttl": true}' \
   http://localhost:15672/api/queue-migration/start/%2F
 ```
@@ -251,7 +251,7 @@ curl -u guest:guest -X POST \
 
 # Or with skip mode to see remaining unsuitable queues
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -262,7 +262,7 @@ Already-migrated queues are skipped automatically. Add `skip_unsuitable_queues` 
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -277,7 +277,7 @@ Always run the compatibility check in skip mode first. It reports which queues w
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -286,7 +286,7 @@ If any business-critical queues would be skipped, fix those first and migrate th
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{
     "skip_unsuitable_queues": true,
     "batch_size": 50,
@@ -307,7 +307,7 @@ After each run, review how many queues were skipped and why, and record which qu
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -321,7 +321,7 @@ curl -u guest:guest -X POST \
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{
     "skip_unsuitable_queues": true,
     "batch_size": 100,
@@ -388,7 +388,7 @@ Skipped queues remain as classic queues and still need to be addressed:
 A: Yes - use the `queue_names` parameter:
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"queue_names": ["queue1", "queue2", "queue3"]}' \
   http://localhost:15672/api/queue-migration/start
 ```
