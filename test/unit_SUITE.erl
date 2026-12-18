@@ -8831,6 +8831,8 @@ assert_started_failed(Cause) ->
             },
             Body
         ),
+        %% The reason is in the log only: the body is sent unauthorised.
+        ?assertEqual(nomatch, binary:match(maps:get(<<"error">>, Body), <<"boom">>)),
         Indexes = [
             index_of_first(fun(M) -> string:find(M, Text) =/= nomatch end, Logged)
          || Text <- [Cause, "the plugin failed to start and is unavailable"]

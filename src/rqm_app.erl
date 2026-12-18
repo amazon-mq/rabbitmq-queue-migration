@@ -111,14 +111,16 @@ broker_booting() ->
         _:_ -> true
     end.
 
+%% The failure is recorded before the supervisor starts, so that no request
+%% in between sees the plugin as only busy.
 start_unavailable(StartedAt, Reason) ->
+    ok = persistent_term:put(?START_FAILURE_KEY, #{
+        started_at => StartedAt,
+        failed_at => erlang:system_time(millisecond),
+        error => Reason
+    }),
     case supervisor:start_link(?MODULE, unavailable) of
         {ok, Pid} ->
-            ok = persistent_term:put(?START_FAILURE_KEY, #{
-                started_at => StartedAt,
-                failed_at => erlang:system_time(millisecond),
-                error => Reason
-            }),
             ?LOG_ERROR(
                 "rqm: the plugin failed to start and is unavailable; the "
                 "broker keeps running. To retry, run `rabbitmq-plugins "
@@ -126,10 +128,11 @@ start_unavailable(StartedAt, Reason) ->
                 "enable rabbitmq_queue_migration`."
             ),
             {ok, Pid};
-        {error, Reason} ->
+        {error, SupReason} ->
+            _ = persistent_term:erase(?START_FAILURE_KEY),
             ?LOG_ERROR(
                 "rqm: could not start the plugin's empty supervisor: ~tp",
-                [Reason]
+                [SupReason]
             ),
-            {error, Reason}
+            {error, SupReason}
     end.
