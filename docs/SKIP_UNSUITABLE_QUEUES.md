@@ -179,7 +179,7 @@ curl -u guest:guest -X POST \
 
 **Cause:** Migration was manually interrupted
 
-**Resolution:** start a new migration with the same vhost and options as the interrupted one, including `skip_unsuitable_queues`: without it, the start is refused while unsuitable queues remain. Already-completed queues are skipped automatically. Use the script in [Migration Interrupted](TROUBLESHOOTING.md#migration-interrupted), with `START_BODY` set to the interrupted migration's full request body; that section says how to recover its options from the broker log, and what a repeated `batch_size` does.
+**Resolution:** start a new migration with the same vhost and options as the interrupted one, including `skip_unsuitable_queues`: without it, the start is refused while unsuitable queues remain. Already-completed queues are skipped automatically. Use the script in [Migration Interrupted](TROUBLESHOOTING.md#migration-interrupted), with `start_body` set to the interrupted migration's full request body; that section says how to recover its options from the broker log, and what a repeated `batch_size` does.
 
 ---
 

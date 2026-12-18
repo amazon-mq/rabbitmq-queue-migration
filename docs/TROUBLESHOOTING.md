@@ -409,15 +409,15 @@ curl -u guest:guest \
 
 **Recovery:** start a new migration with the same vhost and request body as the interrupted one; idempotency skips the queues already migrated. The script below does that. It reads the vhost from the migration record, and it starts nothing unless the migration really ended `interrupted`. Set:
 
-- `MIGRATION_ID`: the `id` the start returned, also listed by `GET /api/queue-migration/status`.
-- `START_BODY`: the interrupted migration's request body, or `'{}'` if it was started without one. The status API keeps only its `skip_unsuitable_queues` and `tolerance`; a `tolerance` of `100.0` can also mean it ran with `allow_message_ttl: true`. Every option it ran with is in the INFO log line `rqm: starting migration <start time in ms> for vhost <vhost> with options: ...`, written on the node named in `display_id` at the time shown in `started_at`. The values there are Erlang terms. To turn them into JSON, write atoms such as `smallest_first` and binaries such as `<<"quorum">>` as strings, `[<<"a">>]` as `["a"]`, and leave out any option logged as `undefined`: never send `null`, which is refused with `400`.
+- `migration_id`: the `id` the start returned, also listed by `GET /api/queue-migration/status`.
+- `start_body`: the interrupted migration's request body, or `'{}'` if it was started without one. The status API keeps only its `skip_unsuitable_queues` and `tolerance`; a `tolerance` of `100.0` can also mean it ran with `allow_message_ttl: true`. Every option it ran with is in the INFO log line `rqm: starting migration <start time in ms> for vhost <vhost> with options: ...`, written on the node named in `display_id` at the time shown in `started_at`. The values there are Erlang terms. To turn them into JSON, write atoms such as `smallest_first` and binaries such as `<<"quorum">>` as strings, `[<<"a">>]` as `["a"]`, and leave out any option logged as `undefined`: never send `null`, which is refused with `400`.
 
 Two things to expect from the new start:
 
 - **With `batch_size`, the same body migrates a new batch.** It picks up to `batch_size` of the queues still to migrate, in `batch_order`, not the rest of the interrupted batch. To migrate exactly the queues the interrupt skipped, send them as `queue_names` instead (with no `batch_size`). This lists them:
 
   ```bash
-  curl -s -u guest:guest http://localhost:15672/api/queue-migration/status/<migration_id> |
+  curl -sS --fail -u guest:guest http://localhost:15672/api/queue-migration/status/<migration_id> |
     jq -c '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted")) | .resource.name]'
   ```
 - **It must pass the leader balance check.** When 10 or more queues remain, the start checks that their leaders are balanced across the nodes, and the queues an interrupt leaves behind often are not. A start refused with `400` and `Queue leaders are imbalanced` needs the leaders re-balanced:
@@ -431,97 +431,130 @@ Two things to expect from the new start:
 #!/usr/bin/env bash
 # Requires bash, curl and jq. Run it as a script (bash resume.sh), not pasted
 # into an interactive shell: it exits on the first error.
-set -euo pipefail
+set -o errexit
+set -o nounset
+set -o pipefail
 
 # Set these first.
-MIGRATION_ID=''   # the interrupted migration's id
-START_BODY=''     # its request body, for example '{"batch_size": 50}'; '{}' if it had none
-AUTH='guest:guest'
-API='http://localhost:15672/api/queue-migration'
-WAIT_MINUTES=60   # longer than max_migration_duration_ms, 45 minutes by default
+declare -r migration_id=''   # the interrupted migration's id
+declare -r start_body=''     # its request body, for example '{"batch_size": 50}'; '{}' if it had none
+declare -r auth='guest:guest'
+declare -r api_url='http://localhost:15672/api/queue-migration'
+declare -ri wait_minutes=60  # longer than max_migration_duration_ms, 45 minutes by default
 
-: "${MIGRATION_ID:?set MIGRATION_ID}" "${START_BODY:?set START_BODY}"
-if ! jq -e 'type == "object"' <<<"$START_BODY" >/dev/null 2>&1; then
-  echo "START_BODY is not a JSON object" >&2
-  exit 1
+if [[ -z "$migration_id" ]]
+then
+    echo 'set migration_id' >&2
+    exit 1
 fi
 
-OUT=$(mktemp)
-trap 'rm -f "$OUT"' EXIT
+if [[ -z "$start_body" ]]
+then
+    echo 'set start_body' >&2
+    exit 1
+fi
 
-# Calls the API and prints the response body. On an HTTP status of 400 or more
-# it prints the body to stderr and fails. Works with any curl version.
+if ! jq -e 'type == "object"' <<< "$start_body" > /dev/null 2>&1
+then
+    echo 'start_body is not a JSON object' >&2
+    exit 1
+fi
+
+out=$(mktemp)
+readonly out
+trap 'rm -f "$out"' EXIT
+
+# Calls the API and prints the response body. On a connection error, or an
+# HTTP status of 400 or more, it prints the error to stderr and fails. The
+# explicit checks matter because errexit does not apply inside the command
+# substitutions this is called from. Works with any curl version.
 api() {
-  local code
-  code=$(curl -sS -o "$OUT" -w '%{http_code}' -u "$AUTH" "$@")
-  if [ "$code" -ge 400 ]; then
-    echo "HTTP $code: $(cat "$OUT")" >&2
-    return 1
-  fi
-  cat "$OUT"
+    local -i code
+    code=$(curl -sS -o "$out" -w '%{http_code}' -u "$auth" "$@") || return
+
+    if (( code >= 400 ))
+    then
+        echo "HTTP $code: $(< "$out")" >&2
+        return 1
+    fi
+
+    cat "$out"
 }
 
 # Fail at once on a wrong id.
-api "$API/status/$MIGRATION_ID" >/dev/null
+api "$api_url/status/$migration_id" > /dev/null
 
 # Wait until the overall status reports "not_running". An interrupted
 # migration holds the migration lock until it has fully finished, and a start
 # before then is refused with 400.
-DEADLINE=$((SECONDS + WAIT_MINUTES * 60))
-while :; do
-  OVERALL=$(api "$API/status" | jq -r .status)
-  echo "overall status: $OVERALL"
-  [ "$OVERALL" = not_running ] && break
-  if [ "$SECONDS" -ge "$DEADLINE" ]; then
-    echo "A migration is still running after $WAIT_MINUTES minutes: run this again later" >&2
-    exit 1
-  fi
-  sleep 5
+declare -ri deadline=$((SECONDS + wait_minutes * 60))
+while true
+do
+    overall=$(api "$api_url/status" | jq -r .status)
+    echo "overall status: $overall"
+    if [[ "$overall" == not_running ]]
+    then
+        break
+    fi
+
+    if (( SECONDS >= deadline ))
+    then
+        echo "A migration is still running after $wait_minutes minutes: run this again later" >&2
+        exit 1
+    fi
+
+    sleep 5
 done
 
-DETAILS=$(api "$API/status/$MIGRATION_ID")
-STATUS=$(jq -r .migration.status <<<"$DETAILS")
-COMPLETED_AT=$(jq -r .migration.completed_at <<<"$DETAILS")
-ERROR=$(jq -c .migration.error <<<"$DETAILS")
-DISPLAY_ID=$(jq -r .migration.display_id <<<"$DETAILS")
-VHOST=$(jq -r '.migration.vhost | @uri' <<<"$DETAILS")   # %2F for "/"
-SKIPPED_BY_INTERRUPT=$(jq \
-  '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted"))] | length' \
-  <<<"$DETAILS")
+details=$(api "$api_url/status/$migration_id")
+status=$(jq -r .migration.status <<< "$details")
+completed_at=$(jq -r .migration.completed_at <<< "$details")
+error=$(jq -c .migration.error <<< "$details")
+display_id=$(jq -r .migration.display_id <<< "$details")
+vhost=$(jq -r '.migration.vhost | @uri' <<< "$details")   # %2F for "/"
+declare -i skipped_by_interrupt
+skipped_by_interrupt=$(jq \
+    '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted"))] | length' \
+    <<< "$details")
+readonly details status completed_at error display_id vhost skipped_by_interrupt
 
-case "$STATUS" in
-  interrupted)
-    if [ "$COMPLETED_AT" = null ]; then
-      echo "Migration $DISPLAY_ID stopped without finishing. Check the logs of the" \
-        "node named in it, that the listeners are back, and its snapshots" >&2
-      exit 1
-    fi
-    # A migration that ends interrupted has an error-free record and at least
-    # one queue skipped by the interrupt.
-    if [ "$ERROR" != null ] || [ "$SKIPPED_BY_INTERRUPT" -eq 0 ]; then
-      echo "Migration $DISPLAY_ID reads interrupted but did not end that way" \
-        "(error: $ERROR). Check how it ended before starting again" >&2
-      exit 1
-    fi
-    echo "Resuming $DISPLAY_ID with $START_BODY"
-    api -X POST -H 'Content-Type: application/json' -d "$START_BODY" "$API/start/$VHOST"
-    echo
-    ;;
-  completed)
-    echo "Migration completed: every remaining queue was already in flight, so nothing from it is left to resume"
-    ;;
-  rollback_pending)
-    echo "Migration ended rollback_pending: recover each failed queue first (see Rollback and Recovery)" >&2
-    exit 1
-    ;;
-  failed)
-    echo "Migration failed (error: $ERROR): see Migration Failures" >&2
-    exit 1
-    ;;
-  *)
-    echo "Unexpected status '$STATUS' for migration $MIGRATION_ID" >&2
-    exit 1
-    ;;
+case "$status" in
+    interrupted)
+        if [[ "$completed_at" == null ]]
+        then
+            echo "Migration $display_id stopped without finishing. Check the logs of the" \
+                "node named in it, that the listeners are back, and its snapshots" >&2
+            exit 1
+        fi
+
+        # A migration that ends interrupted has an error-free record and at least
+        # one queue skipped by the interrupt.
+        if [[ "$error" != null ]] || (( skipped_by_interrupt == 0 ))
+        then
+            echo "Migration $display_id reads interrupted but did not end that way" \
+                "(error: $error). Check how it ended before starting again" >&2
+            exit 1
+        fi
+
+        echo "Resuming $display_id with $start_body"
+        api -X POST -H 'Content-Type: application/json' -d "$start_body" "$api_url/start/$vhost"
+        echo
+        ;;
+    completed)
+        echo 'Migration completed: every remaining queue was already in flight, so nothing from it is left to resume'
+        ;;
+    rollback_pending)
+        echo 'Migration ended rollback_pending: recover each failed queue first (see Rollback and Recovery)' >&2
+        exit 1
+        ;;
+    failed)
+        echo "Migration failed (error: $error): see Migration Failures" >&2
+        exit 1
+        ;;
+    *)
+        echo "Unexpected status '$status' for migration $migration_id" >&2
+        exit 1
+        ;;
 esac
 ```
 
@@ -639,7 +672,7 @@ A restore returns the cluster to the moment this migration run started, after it
 3. **Restart RabbitMQ cluster**
 4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
    ```bash
-   curl -u guest:guest -X POST -H "Content-Type: application/json" \
+   curl -u guest:guest -X POST -H 'Content-Type: application/json' \
      -d '{"status":"rollback_completed"}' \
      http://localhost:15672/api/queue-migration/status/<migration_id>
    ```
@@ -677,7 +710,7 @@ Then:
    - **No queue under the original name.** Declare it as a quorum queue with the original queue's arguments, `x-queue-type` set to `quorum` and the classic-only ones left out (see [Automatic Argument Conversion](MIGRATION_GUIDE.md#automatic-argument-conversion)). Take the arguments from a definitions export made before the migration: the API does not return the plugin's stored copy. Recreate its bindings from those saved in step 2, or from the export if there is no temporary queue. Then move any messages in the temporary queue into it, and delete the temporary queue.
 4. **Close the migration record.** Once every failed queue is recovered, mark the migration `rollback_skipped`, either with the **Keep Cluster As Is (Skip Rollback)** button on its details page in the management UI, or with the HTTP API. Until then no other migration can start.
    ```bash
-   curl -u guest:guest -X POST -H "Content-Type: application/json" \
+   curl -u guest:guest -X POST -H 'Content-Type: application/json' \
      -d '{"status": "rollback_skipped"}' \
      http://localhost:15672/api/queue-migration/status/<migration_id>
    ```
