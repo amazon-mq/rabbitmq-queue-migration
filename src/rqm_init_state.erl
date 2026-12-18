@@ -27,7 +27,9 @@
 %% migrations left unfinished by an earlier plugin version
 %% (rqm_db:fail_unfinished_from_earlier_version/0), before the plugin reports
 %% `ready`, so no migration can start on this node until the fix has run on
-%% the cluster. Later starts find its marker and change nothing. A fix that
+%% the cluster. Later starts find its marker and change nothing. Its marker
+%% table is created only while every cluster node is running and connected
+%% (marker_table_creatable/0). A fix that
 %% fails is retried like a failed schema setup, and the plugin stays
 %% `initializing`, then `failed`; the broker keeps running either way.
 %%
@@ -205,9 +207,29 @@ schedule_next_attempt() ->
     ok.
 
 setup() ->
-    case try_setup_schema() of
-        ok -> fail_unfinished_from_earlier_version();
-        {error, _} = Error -> Error
+    case marker_table_creatable() of
+        ok ->
+            case try_setup_schema() of
+                ok -> fail_unfinished_from_earlier_version();
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The marker table is created only while every cluster node is running and
+%% connected. Two sides of a partition that each created it would each give
+%% it their own table cookie, and Mnesia could not merge them afterwards.
+%% Until then the attempt fails and is retried like any other.
+marker_table_creatable() ->
+    case lists:member(queue_migration_meta, mnesia:system_info(tables)) of
+        true ->
+            ok;
+        false ->
+            case rqm_checks:check_cluster_partitions() of
+                {ok, _} -> ok;
+                {error, Reason} -> {error, {marker_table_not_created, Reason}}
+            end
     end.
 
 fail_unfinished_from_earlier_version() ->
