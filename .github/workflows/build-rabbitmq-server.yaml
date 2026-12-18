@@ -11,6 +11,7 @@ permissions:
 jobs:
   build-cache-rabbitmq-server:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
