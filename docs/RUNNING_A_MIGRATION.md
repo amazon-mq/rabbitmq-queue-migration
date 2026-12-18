@@ -156,7 +156,7 @@ Queues actively migrating finish; queues not yet started are marked `skipped` wi
 
 ## Re-running and idempotency
 
-Migration is idempotent: already-migrated (quorum) queues are filtered out, so you can safely start a new migration to pick up queues that were skipped, interrupted, or failed on a previous run, after addressing whatever blocked them. This is the normal way to work through a large vhost incrementally or to retry after fixing an issue.
+Migration is idempotent: already-migrated (quorum) queues are filtered out, so you can safely start a new migration to pick up queues that were skipped, interrupted, or failed on a previous run, after addressing whatever blocked them. If a previous run failed and is `rollback_pending`, mark the failed `rollback_pending` migration `rollback_skipped` (or, if you restored the cluster from its snapshots, `rollback_completed`) first: no migration can start while one is `rollback_pending`. See [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery). This is the normal way to work through a large vhost incrementally or to retry after fixing an issue.
 
 ---
 

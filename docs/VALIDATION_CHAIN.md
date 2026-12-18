@@ -12,22 +12,23 @@ The validation chain is implemented as a series of recursive function calls. Eac
 
 1. `shovel_plugin` - Check rabbitmq_shovel plugin enabled
 2. `khepri_disabled` - Check Khepri database disabled
-3. `relaxed_checks_setting` - Check quorum queue relaxed checks enabled
-4. `balanced_queue_leaders` - Check queue leaders balanced across nodes
-5. `queue_synchronization` - Check all mirrors synchronized
-6. `queue_suitability` - Check queues suitable for migration (message count, size, arguments)
-7. `disk_space` - Check sufficient disk space available
-8. `active_alarms` - Check no active alarms
-9. `memory_usage` - Check memory usage within limits
-10. `snapshot_not_in_progress` - Check no EBS snapshots in progress
-11. `plugin_ready_on_all_nodes` - Check rabbitmq_queue_migration plugin reports `ready` on every running node
-12. `snapshot_permitted` - In `ebs` mode, send each running node's `CreateSnapshot` request, tags included, with `DryRun` set, and fail if EC2 answers `UnauthorizedOperation` on any node. Any other outcome is logged and passes
-13. `cluster_partitions` - Check no cluster partitions
-14. `eligible_queue_count` - Check at least one queue eligible for migration
+3. `no_rollback_pending` - Check no earlier migration, in any vhost, is `rollback_pending`. Restoring the cluster from that migration's snapshots would undo a later migration, so it must first be marked `rollback_completed` or `rollback_skipped`
+4. `relaxed_checks_setting` - Check quorum queue relaxed checks enabled
+5. `balanced_queue_leaders` - Check queue leaders balanced across nodes
+6. `queue_synchronization` - Check all mirrors synchronized
+7. `queue_suitability` - Check queues suitable for migration (message count, size, arguments)
+8. `disk_space` - Check sufficient disk space available
+9. `active_alarms` - Check no active alarms
+10. `memory_usage` - Check memory usage within limits
+11. `snapshot_not_in_progress` - Check no EBS snapshots in progress
+12. `plugin_ready_on_all_nodes` - Check rabbitmq_queue_migration plugin reports `ready` on every running node
+13. `snapshot_permitted` - In `ebs` mode, send each running node's `CreateSnapshot` request, tags included, with `DryRun` set, and fail if EC2 answers `UnauthorizedOperation` on any node. Any other outcome is logged and passes
+14. `cluster_partitions` - Check no cluster partitions
+15. `eligible_queue_count` - Check at least one queue eligible for migration
 
 ### Queue Scope
 
-Steps 4-7 and 14 check only the queues the migration would move:
+Steps 5-8 and 15 check only the queues the migration would move:
 durable, non-exclusive classic queues with an HA policy, limited to
 `queue_names` when given. `rqm_checks:migration_queues/2` returns this
 set. Each migration worker selects with the same function,
@@ -41,7 +42,7 @@ The checks and the workers also share how a run narrows that set:
 `rqm_checks:batch_limit/2` applies `batch_size` unless `queue_names` is
 given.
 
-### Terminal Behavior (Step 14)
+### Terminal Behavior (Step 15)
 
 The `eligible_queue_count` check is ONLY called by `cluster_partitions` at the end of the chain. The chain never starts a migration, in either mode:
 
@@ -162,6 +163,7 @@ validation_checks() ->
     [
         {shovel_plugin, fun rqm_checks:check_shovel_plugin/0},
         {khepri_disabled, fun rqm_checks:check_khepri_disabled/0},
+        {no_rollback_pending, fun rqm_checks:check_no_rollback_pending/0},
         {relaxed_checks, fun rqm_checks:check_relaxed_checks_setting/0},
         {leader_balance, fun(Opts) ->
             rqm_checks:check_leader_balance(Opts#migration_opts.vhost,

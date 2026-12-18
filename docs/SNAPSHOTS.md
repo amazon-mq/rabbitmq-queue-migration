@@ -176,6 +176,8 @@ queue_migration.cleanup_snapshots_on_success = false
 - EBS mode: Snapshots remain in AWS account (incurs storage costs)
 - Manual cleanup required
 
+**After a failed migration:** snapshots are kept whatever this setting, for a rollback. A migration marked `rollback_skipped` keeps them too: nothing deletes them later. Delete them by hand once you will not restore from them. They are listed in `GET /api/queue-migration/status/:migration_id`, and EBS snapshots carry the tag `rabbitmq-queue-migration:purpose=pre-migration` (see [EC2 Setup](EC2_SETUP.md)). Restoring from them after a later migration would undo that migration.
+
 ---
 
 ## Related Documentation

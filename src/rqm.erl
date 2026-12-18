@@ -242,6 +242,8 @@ pre_migration_validation(shovel_plugin, Opts) ->
     handle_check_shovel_plugin(rqm_checks:check_shovel_plugin(), Opts);
 pre_migration_validation(khepri_disabled, Opts) ->
     handle_check_khepri_disabled(rqm_checks:check_khepri_disabled(), Opts);
+pre_migration_validation(no_rollback_pending, Opts) ->
+    handle_check_no_rollback_pending(rqm_checks:check_no_rollback_pending(), Opts);
 pre_migration_validation(relaxed_checks_setting, Opts) ->
     handle_check_relaxed_checks_setting(rqm_checks:check_relaxed_checks_setting(), Opts);
 pre_migration_validation(
@@ -300,13 +302,19 @@ handle_check_shovel_plugin({error, shovel_plugin_not_enabled}, _Opts) ->
     {error, shovel_plugin_not_enabled}.
 
 handle_check_khepri_disabled(ok, Opts) ->
-    pre_migration_validation(relaxed_checks_setting, Opts);
+    pre_migration_validation(no_rollback_pending, Opts);
 handle_check_khepri_disabled({error, khepri_enabled}, _Opts) ->
     ?LOG_ERROR(
         "rqm: khepri_db must be disabled for migration. "
         "Khepri is not compatible with classic queue migration."
     ),
     {error, khepri_enabled}.
+
+handle_check_no_rollback_pending(ok, Opts) ->
+    pre_migration_validation(relaxed_checks_setting, Opts);
+handle_check_no_rollback_pending({error, {rollback_pending, _}} = Error, _Opts) ->
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_relaxed_checks_setting({ok, enabled}, Opts) ->
     pre_migration_validation(balanced_queue_leaders, Opts);

@@ -53,7 +53,8 @@
 -export([
     get_queue_migration_status/1,
     queue_migration_exists/1,
-    get_rollback_pending_migration/0
+    get_rollback_pending_migration/0,
+    get_rollback_pending_migrations/0
 ]).
 
 %% General queue operations
@@ -182,13 +183,13 @@ update_migration_status(MigrationId, Status) ->
 %% From. The check and the write happen in one transaction, so a migration
 %% that finishes in between cannot be overwritten. This does not go through
 %% update_migration/2, so keep_rollback_pending/2 does not apply: From may
-%% include rollback_pending only when To ends the rollback.
+%% include rollback_pending only when To ends the rollback (ends_rollback/1).
 -spec transition_migration_status(term(), [migration_status()], migration_status()) ->
     {ok, changed | unchanged, #queue_migration{}}
     | {error, not_found}
     | {error, {conflict, migration_status()}}.
 transition_migration_status(MigrationId, From, To) ->
-    true = To =:= rollback_completed orelse not lists:member(rollback_pending, From),
+    true = ends_rollback(To) orelse not lists:member(rollback_pending, From),
     F = fun() ->
         case mnesia:read(queue_migration, MigrationId, write) of
             [] ->
@@ -593,17 +594,19 @@ get_migration_status_value(MigrationId) ->
 %% @doc Get the most recent migration with rollback_pending status
 -spec get_rollback_pending_migration() -> {ok, #queue_migration{}} | {error, not_found}.
 get_rollback_pending_migration() ->
-    Pattern = #queue_migration{status = rollback_pending, _ = '_'},
-    case mnesia:dirty_match_object(queue_migration, Pattern) of
-        [] ->
-            {error, not_found};
-        Migrations ->
-            [MostRecent | _] = lists:sort(
-                fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
-                Migrations
-            ),
-            {ok, MostRecent}
+    case get_rollback_pending_migrations() of
+        [] -> {error, not_found};
+        [MostRecent | _] -> {ok, MostRecent}
     end.
+
+%% @doc Every migration with rollback_pending status, most recent first
+-spec get_rollback_pending_migrations() -> [#queue_migration{}].
+get_rollback_pending_migrations() ->
+    Pattern = #queue_migration{status = rollback_pending, _ = '_'},
+    lists:sort(
+        fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
+        mnesia:dirty_match_object(queue_migration, Pattern)
+    ).
 
 %% Store original queue metadata for rollback
 -spec store_original_queue_metadata(#resource{}, term(), term(), term()) ->
@@ -649,12 +652,19 @@ update_migration(MigrationId, UpdateFun) ->
     end.
 
 %% A migration that needs a rollback stays rollback_pending until the rollback
-%% completes, whatever else is updated.
+%% completes or an administrator skips it, whatever else is updated.
 keep_rollback_pending(
     #queue_migration{status = rollback_pending}, #queue_migration{status = S} = M
-) when
-    S =/= rollback_completed
-->
-    M#queue_migration{status = rollback_pending};
+) ->
+    case ends_rollback(S) of
+        true -> M;
+        false -> M#queue_migration{status = rollback_pending}
+    end;
 keep_rollback_pending(_Old, New) ->
     New.
+
+%% The statuses that end a pending rollback: the cluster was restored from the
+%% migration's snapshots, or an administrator chose to keep it as it is.
+ends_rollback(rollback_completed) -> true;
+ends_rollback(rollback_skipped) -> true;
+ends_rollback(_) -> false.

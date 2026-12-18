@@ -162,7 +162,7 @@ public class AuthorizationTest {
       logger.info("=== Phase 5: Refused interrupt and status update change nothing ===");
       check("completed".equals(storedStatus(migrationId)), "refused requests changed the status");
 
-      logger.info("=== Phase 6: Status updates accept only rollback_completed, when pending ===");
+      logger.info("=== Phase 6: Status updates accept only rollback_completed or rollback_skipped ===");
       expectAllowed(adminUser, "POST", statusPath, badStatus, 400);
       expectAllowed(
           adminUser,
@@ -178,6 +178,11 @@ public class AuthorizationTest {
       check(
           "completed".equals(storedStatus(migrationId)),
           "rollback_completed was stored for a completed migration");
+      // Only a rollback_pending migration's rollback can be skipped.
+      expectConflict(statusPath, "{\"status\":\"rollback_skipped\"}", "completed");
+      check(
+          "completed".equals(storedStatus(migrationId)),
+          "rollback_skipped was stored for a completed migration");
 
       logger.info("=== Phase 7: A completed migration cannot be interrupted ===");
       expectConflict(interruptPath, null, "completed");

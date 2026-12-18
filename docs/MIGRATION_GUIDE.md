@@ -32,6 +32,7 @@ These checks apply to the cluster as a whole and always block migration if they 
 | Check | What it verifies |
 |-------|------------------|
 | Plugin Requirements | `rabbitmq_shovel` is enabled, Khepri is disabled (not compatible with classic queue migration), and `rabbitmq_queue_migration` reports `ready` on every running cluster node (its async init must have finished on each node before migration can proceed). |
+| No Rollback Pending | No earlier migration, in any vhost, is `rollback_pending`. Restoring from that migration's snapshots would undo a later migration, so mark it `rollback_skipped` or, after a restore, `rollback_completed` first; see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery). |
 | Configuration | `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled, which is required for queue redeclaration during migration. |
 | Queue Leader Balance | Queue leaders are balanced across cluster nodes, so no single node is overloaded during migration. |
 | Disk Space | Enough free space exists on all nodes for the estimated migration footprint; see [TROUBLESHOOTING](TROUBLESHOOTING.md) for the calculation. |

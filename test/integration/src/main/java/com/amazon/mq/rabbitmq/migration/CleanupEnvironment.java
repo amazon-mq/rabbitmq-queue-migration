@@ -71,6 +71,9 @@ public class CleanupEnvironment {
     // Step 4: Check migration records (can't delete, but log them)
     checkMigrationRecords(migrationClient);
 
+    // Step 4b: A rollback_pending migration left by an earlier failed run would refuse every start
+    skipPendingRollbacks(migrationClient);
+
     // Step 5: Wait for cleanup to stabilize
     logger.info("Waiting for cleanup to stabilize...");
     Thread.sleep(6000);
@@ -188,7 +191,9 @@ public class CleanupEnvironment {
             migration.getDisplayId(),
             migration.getStatus(),
             migration.getStartedAt());
-        logger.info("Note: Old migration records will remain but won't affect new migrations");
+        logger.info(
+            "Note: Old migration records remain; a rollback_pending one would refuse new"
+                + " migrations, so the next step marks it rollback_skipped");
       } else {
         logger.info("No existing migration records found");
       }
@@ -197,6 +202,44 @@ public class CleanupEnvironment {
       logger.info(
           "Could not check migration records (migration plugin may not be available): {}",
           e.getMessage());
+    }
+  }
+
+  /**
+   * Marks every rollback_pending migration rollback_skipped. A failed migration can still be
+   * finishing, and a mark is refused with 409 while a migration runs, so this waits for no
+   * migration to be running and retries a 409.
+   */
+  private static void skipPendingRollbacks(QueueMigrationClient migrationClient) {
+    long deadline = System.currentTimeMillis() + 120_000;
+    try {
+      while (System.currentTimeMillis() < deadline) {
+        String id = migrationClient.getRollbackPendingMigrationId();
+        if (id == null) {
+          return;
+        }
+        if (!"not_running".equals(migrationClient.getMigrationStatus().getOverallStatus())) {
+          Thread.sleep(1000);
+          continue;
+        }
+        var response =
+            migrationClient.postMigrationRaw("status", id, "{\"status\":\"rollback_skipped\"}");
+        if (response.statusCode() == 200) {
+          logger.info("Marked rollback_pending migration {} rollback_skipped", id);
+        } else if (response.statusCode() == 409) {
+          Thread.sleep(1000);
+        } else {
+          logger.warn(
+              "Could not mark migration {} rollback_skipped: {} {}",
+              id,
+              response.statusCode(),
+              response.body());
+          return;
+        }
+      }
+      logger.warn("A rollback_pending migration is still left after two minutes");
+    } catch (Exception e) {
+      logger.info("Could not skip pending rollbacks: {}", e.getMessage());
     }
   }
 

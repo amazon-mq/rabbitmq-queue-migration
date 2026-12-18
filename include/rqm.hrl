@@ -154,7 +154,8 @@
     | 'failed'
     | 'interrupted'
     | 'rollback_pending'
-    | 'rollback_completed'.
+    | 'rollback_completed'
+    | 'rollback_skipped'.
 
 -type queue_migration_status() ::
     'pending'

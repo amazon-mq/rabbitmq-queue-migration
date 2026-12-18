@@ -8,6 +8,7 @@
 -export([
     check_shovel_plugin/0,
     check_khepri_disabled/0,
+    check_no_rollback_pending/0,
     check_relaxed_checks_setting/0,
     check_leader_balance/2,
     check_leader_balance/3,
@@ -84,6 +85,26 @@ check_khepri_disabled() ->
     case rabbit_khepri:is_enabled() of
         false -> ok;
         true -> {error, khepri_enabled}
+    end.
+
+%% @doc Refuse a migration while an earlier one is rollback_pending. Restoring
+%% the cluster from that migration's snapshots would undo anything a later
+%% migration did, in every vhost, so each such migration must first be marked
+%% rollback_completed (restored) or rollback_skipped (kept as it is). The error
+%% lists every one, most recent first, as {Id, VHost, HasSnapshots}, where
+%% HasSnapshots says whether the migration recorded snapshots to restore from.
+-spec check_no_rollback_pending() ->
+    ok | {error, {rollback_pending, [{term(), rabbit_types:vhost(), boolean()}]}}.
+check_no_rollback_pending() ->
+    case rqm_db:get_rollback_pending_migrations() of
+        [] ->
+            ok;
+        Migrations ->
+            {error,
+                {rollback_pending, [
+                    {Id, VHost, rqm_util:has_restorable_snapshots(Snapshots)}
+                 || #queue_migration{id = Id, vhost = VHost, snapshots = Snapshots} <- Migrations
+                ]}}
     end.
 
 %% @doc Check if quorum_relaxed_checks_on_redeclaration is enabled.
@@ -1048,6 +1069,11 @@ cluster_check_results() ->
         khepri_disabled => validation_result(
             khepri_disabled, check_khepri_disabled(), <<"Khepri is disabled">>
         ),
+        no_rollback_pending => validation_result(
+            no_rollback_pending,
+            check_no_rollback_pending(),
+            <<"No earlier migration is waiting for a rollback">>
+        ),
         relaxed_checks_setting => check_relaxed_checks_result(),
         active_alarms => check_active_alarms_result(),
         memory_usage => check_memory_usage_result(),
@@ -1084,6 +1110,7 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
     #{
         shovel_plugin := ShovelPlugin,
         khepri_disabled := KhepriDisabled,
+        no_rollback_pending := NoRollbackPending,
         relaxed_checks_setting := RelaxedChecks,
         active_alarms := ActiveAlarms,
         memory_usage := MemoryUsage,
@@ -1095,6 +1122,7 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
     [
         ShovelPlugin,
         KhepriDisabled,
+        NoRollbackPending,
         RelaxedChecks,
         check_leader_balance_result(VHost, QueueNames),
         check_queue_synchronization_result(Synchronization),
@@ -1130,6 +1158,8 @@ format_validation_error({error, khepri_enabled}) ->
         "khepri_db must be disabled for migration. "
         "Khepri is not compatible with classic queue migration."
     >>;
+format_validation_error({error, {rollback_pending, Migrations}}) ->
+    format_rollback_pending_error(Migrations);
 format_validation_error({error, nodes_down}) ->
     <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>;
 format_validation_error({error, nodes_not_booted}) ->
@@ -1209,6 +1239,41 @@ format_validation_error({error, {not_started, _}}) ->
     <<"The migration failed before it started. See the broker logs, then start the migration again.">>;
 format_validation_error({error, Other}) ->
     rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
+
+%% Names each rollback_pending migration by vhost, start time and id, so a
+%% record left from before an upgrade can be told from a fresh failure. A
+%% restore is suggested only for a migration that recorded snapshots, whatever
+%% the snapshot mode is now.
+format_rollback_pending_error(Migrations) ->
+    Names = lists:join(
+        "; ",
+        [
+            [
+                rqm_util:format_display_id(Id, VHost),
+                " (id ",
+                rqm_util:format_migration_id(Id),
+                snapshots_note(HasSnapshots),
+                ")"
+            ]
+         || {Id, VHost, HasSnapshots} <- Migrations
+        ]
+    ),
+    AnySnapshots = lists:any(fun({_, _, HasSnapshots}) -> HasSnapshots end, Migrations),
+    rqm_util:unicode_format(
+        "~b earlier migration(s) are rollback_pending: ~ts. Before starting another migration, "
+        "mark each one rollback_skipped to keep the cluster as it is~ts.",
+        [length(Migrations), Names, rollback_pending_restore_advice(AnySnapshots)]
+    ).
+
+snapshots_note(true) -> "";
+snapshots_note(false) -> ", no snapshots".
+
+rollback_pending_restore_advice(false) ->
+    "";
+rollback_pending_restore_advice(true) ->
+    ", or, for one with snapshots and only if no migration has completed since it failed, "
+    "restore the cluster from its snapshots and mark it rollback_completed. Restoring from a "
+    "migration's snapshots undoes every later migration".
 
 %% Helper functions to convert check results to standardized format
 check_relaxed_checks_result() ->

@@ -28,7 +28,12 @@ Reading migration state and running the compatibility check need a user with the
 | `/api/queue-migration/interrupt/:migration_id` | POST | `administrator` |
 | `/api/queue-migration/status/:migration_id` | POST | `administrator` |
 
-`POST /api/queue-migration/status/:migration_id` with the body `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots. `rollback_completed` is the only status it accepts; any other value gets `400`. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`:
+`POST /api/queue-migration/status/:migration_id` ends a failed migration's pending rollback. It accepts two bodies; any other status gets `400`:
+
+- `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots.
+- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
+
+While any migration is `rollback_pending`, no other migration can start (see [Rollback Pending](#error-handling)), so one of the two must be set first. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`. For `rollback_completed`:
 
 - A migration that is `rollback_pending` becomes `rollback_completed`, and the response is `200` with `"updated": true`. So does one that is `in_progress` or `interrupted`: the snapshots are taken after the migration's record is written, so a cluster restored from them has that record as it was then, usually `in_progress`.
 - A migration that is already `rollback_completed` is left unchanged, and the response is `200` with `"updated": false`, so automation can safely repeat the request.
@@ -43,6 +48,8 @@ Reading migration state and running the compatibility check need a user with the
   "status": "completed"
 }
 ```
+
+`rollback_skipped` follows the same rules, except that only a `rollback_pending` migration can be marked: any other status, apart from a repeat, gets `409 Conflict`.
 
 **Example:**
 ```bash
@@ -385,8 +392,9 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
   - `completed` - Successfully completed
   - `failed` - Migration failed
   - `interrupted` - Migration was interrupted
-  - `rollback_pending` - Requires rollback
+  - `rollback_pending` - Requires rollback. No other migration can start until it is marked `rollback_completed` or `rollback_skipped`
   - `rollback_completed` - Rollback completed
+  - `rollback_skipped` - An administrator chose not to roll back, keeping the cluster as the migration left it
 - `skip_unsuitable_queues` - Whether skip mode was enabled
 - `tolerance` - Message count tolerance percentage (null if not set). A migration started with `allow_message_ttl: true` reports `tolerance` as `100.0`, since that option forces the tolerance. The `allow_message_ttl` option itself is not persisted and is not reported in status.
 - `error` - Error details (null if no error)
@@ -645,6 +653,11 @@ curl -u guest:guest -X POST \
         "message": "Khepri is disabled"
       },
       {
+        "check_type": "no_rollback_pending",
+        "status": "passed",
+        "message": "No earlier migration is waiting for a rollback"
+      },
+      {
         "check_type": "relaxed_checks_setting",
         "status": "passed",
         "message": "Relaxed checks setting is enabled"
@@ -726,6 +739,7 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 
 - `shovel_plugin` - rabbitmq_shovel plugin enabled
 - `khepri_disabled` - Khepri database disabled
+- `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`
 - `relaxed_checks_setting` - Relaxed argument checks enabled
 - `leader_balance` - Queue leaders balanced across nodes
 - `queue_synchronization` - All mirrored queues synchronized
@@ -817,6 +831,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 
 **Response Fields:**
 - Standard migration fields (id, vhost, status, etc.)
+- `rollback_pending_count` - How many migrations are `rollback_pending`. This endpoint returns the most recent; while any of them is `rollback_pending`, no other migration can start
 - `snapshots` - Array of snapshot information for rollback:
   - `node` - RabbitMQ node name
   - `instance_id` - EC2 instance ID; the host name for tar snapshots, empty with snapshot mode `none`, and `null` for migrations recorded by plugin 1.0.0 or 1.0.1, which did not store it
@@ -843,7 +858,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 | 401 | Unauthorized | Authentication failed, or the user lacks the tag the endpoint needs (see [Authentication](#authentication)) |
 | 404 | Not Found | Resource not found (migration ID or vhost) |
 | 405 | Method Not Allowed | The endpoint does not accept that method, for example `GET` on a `start` endpoint |
-| 409 | Conflict | The migration's current status does not allow the requested change (an interrupt, or marking it `rollback_completed`), or a migration is running |
+| 409 | Conflict | The migration's current status does not allow the requested change (an interrupt, or marking it `rollback_completed` or `rollback_skipped`), or a migration is running |
 | 500 | Internal Server Error | Server error during processing |
 | 503 | Service Unavailable | Plugin is still initialising or in `failed` state. See [Plugin Initialization States](#plugin-initialization-states). |
 
@@ -912,6 +927,18 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 }
 ```
 **Action:** Wait for the current migration to complete, or for the start being checked to finish, or check its status.
+
+**Rollback Pending:**
+```json
+{
+  "error": "bad_request",
+  "reason": "1 earlier migration(s) are rollback_pending: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
+  "rollback_pending_migration_ids": ["ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"]
+}
+```
+One or more earlier migrations, in any vhost, failed and are waiting for a rollback. `rollback_pending_migration_ids` lists every one, most recent first, and the reason names each by vhost, start time and node, so a record left from an earlier plugin version can be told from a fresh failure. The reason suggests a restore only for a migration that recorded snapshots (not one that ran in snapshot mode `none`), and marks the others `no snapshots`. `/check` reports the same as its `no_rollback_pending` check.
+
+**Action:** For each migration listed, either mark it `rollback_skipped` to keep the cluster as it is, or, only if no migration has completed since it failed, restore the cluster from its snapshots and mark it `rollback_completed` (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#partial-migration-recovery)), then start again.
 
 **Validation Failed:**
 ```json

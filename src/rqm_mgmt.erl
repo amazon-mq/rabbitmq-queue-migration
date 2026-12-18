@@ -28,7 +28,8 @@
     migration_to_json/1,
     queue_status_to_json/1,
     format_queue_checks/1,
-    requires_admin/2
+    requires_admin/2,
+    accept_status_update/3
 ]).
 -endif.
 
@@ -37,6 +38,7 @@
 -include("rqm.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
+-include_lib("kernel/include/logger.hrl").
 
 dispatcher() ->
     [
@@ -117,11 +119,15 @@ resource_exists(ReqData, {EndpointType, Context}) ->
     {true, ReqData, {EndpointType, Context}}.
 
 to_json(ReqData, {rollback_pending, Context}) ->
-    case rqm_db:get_rollback_pending_migration() of
-        {ok, Migration} ->
-            Json = rabbit_json:encode(migration_to_json_detail(Migration)),
+    case rqm_db:get_rollback_pending_migrations() of
+        [Migration | _] = Pending ->
+            %% The most recent one, and how many there are: every one of them
+            %% blocks new migrations until it is marked.
+            Json = rabbit_json:encode(
+                (migration_to_json_detail(Migration))#{rollback_pending_count => length(Pending)}
+            ),
             {Json, ReqData, {rollback_pending, Context}};
-        {error, not_found} ->
+        [] ->
             ReqData2 = cowboy_req:reply(
                 404,
                 #{<<"content-type">> => <<"application/json">>},
@@ -306,6 +312,16 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsynchronized_queues => QueueNames
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {rollback_pending, Pending}} = Error ->
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => rqm_checks:format_validation_error(Error),
+                rollback_pending_migration_ids => [
+                    rqm_util:format_migration_id(Id)
+                 || {Id, _VHost, _HasSnapshots} <- Pending
+                ]
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -327,14 +343,18 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
         {ok, MigrationId} ->
             {ok, Body, ReqData2} = cowboy_req:read_body(ReqData),
             case rabbit_json:try_decode(Body) of
-                {ok, #{<<"status">> := <<"rollback_completed">> = StatusBin}} ->
+                {ok, #{<<"status">> := StatusBin}} when
+                    StatusBin =:= <<"rollback_completed">>; StatusBin =:= <<"rollback_skipped">>
+                ->
+                    To = binary_to_existing_atom(StatusBin),
                     Running = migration_running(),
                     case
                         rqm_db:transition_migration_status(
-                            MigrationId, rollback_completed_from(Running), rollback_completed
+                            MigrationId, rollback_end_from(To, Running), To
                         )
                     of
-                        {ok, Change, _Migration} ->
+                        {ok, Change, Migration} ->
+                            log_rollback_skipped(To, Change, Migration, Context),
                             Json = rabbit_json:encode(#{
                                 updated => Change =:= changed,
                                 migration_id => MigrationIdUrlEncoded,
@@ -345,7 +365,7 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                         {error, not_found} ->
                             not_found_reply(ReqData2, {EndpointType, Context});
                         {error, {conflict, Status}} ->
-                            Reason = rollback_completed_conflict_reason(Running, Status),
+                            Reason = rollback_end_conflict_reason(To, Running, Status),
                             conflict_reply(
                                 Reason,
                                 MigrationIdUrlEncoded,
@@ -359,7 +379,8 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     bad_request(ErrorJson, ReqData2, {EndpointType, Context});
                 {ok, #{<<"status">> := _}} ->
                     ErrorJson = rabbit_json:encode(#{
-                        error => <<"The only status that can be set is 'rollback_completed'">>
+                        error =>
+                            <<"The only statuses that can be set are 'rollback_completed' and 'rollback_skipped'">>
                     }),
                     bad_request(ErrorJson, ReqData2, {EndpointType, Context});
                 {ok, _} ->
@@ -486,16 +507,8 @@ skip_reasons_json(skipped, Reason) ->
 skip_reasons_json(_Status, Error) ->
     {Error, #{}}.
 
-format_display_id({Timestamp, Node}, VHost, _StartedAt) ->
-    {{Year, Month, Day}, {Hour, Minute, Second}} =
-        calendar:system_time_to_universal_time(Timestamp, millisecond),
-    NodeStr = atom_to_list(Node),
-    list_to_binary(
-        io_lib:format(
-            "~s (~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w) on ~s",
-            [VHost, Year, Month, Day, Hour, Minute, Second, NodeStr]
-        )
-    ).
+format_display_id(Id, VHost, _StartedAt) ->
+    rqm_util:format_display_id(Id, VHost).
 
 format_resource(#resource{virtual_host = VHost, name = Name}) ->
     #{
@@ -722,23 +735,28 @@ parse_set_default_queue_type(Json, Opts) ->
 invalid_option(Option, Detail) ->
     {error, <<"Invalid value for option '", Option/binary, "': ", Detail/binary>>}.
 
-%% A migration is marked rollback_completed only while no migration is
-%% running. While one runs, a rollback_pending migration's coordinator is still
-%% finishing and would overwrite the mark. With none running, a migration that
-%% is rollback_pending can be marked, and so can one left in_progress or
-%% interrupted: a cluster restored from a migration's snapshots has that
-%% migration's record as it was when the snapshot was taken.
-rollback_completed_from(true) ->
+%% A migration's rollback is marked completed or skipped only while no
+%% migration is running. While one runs, a rollback_pending migration's
+%% coordinator is still finishing and would overwrite the mark. With none
+%% running, a rollback_pending migration can be marked either way. One left
+%% in_progress or interrupted can also be marked rollback_completed: a cluster
+%% restored from a migration's snapshots has that migration's record as it was
+%% when the snapshot was taken.
+rollback_end_from(_To, true) ->
     [];
-rollback_completed_from(false) ->
-    [rollback_pending, in_progress, interrupted].
+rollback_end_from(rollback_completed, false) ->
+    [rollback_pending, in_progress, interrupted];
+rollback_end_from(rollback_skipped, false) ->
+    [rollback_pending].
 
-rollback_completed_conflict_reason(true, _Status) ->
-    <<
-        "A migration is running. A migration can be marked rollback_completed "
-        "only when no migration is running."
-    >>;
-rollback_completed_conflict_reason(false, Status) ->
+rollback_end_conflict_reason(To, true, _Status) ->
+    rqm_util:unicode_format(
+        "A migration is running. A migration can be marked ~ts only when no migration is running.",
+        [To]
+    );
+rollback_end_conflict_reason(rollback_skipped, false, Status) ->
+    conflict_reason(Status, rollback_pending, "marked rollback_skipped");
+rollback_end_conflict_reason(rollback_completed, false, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
             "The migration is ~ts. Only a migration that is rollback_pending, or one "
@@ -747,6 +765,32 @@ rollback_completed_conflict_reason(false, Status) ->
             [Status]
         )
     ).
+
+%% Skipping a rollback cannot be undone safely once another migration has
+%% run, so record who did it.
+log_rollback_skipped(
+    rollback_skipped, changed, #queue_migration{id = Id, snapshots = Snapshots}, Context
+) ->
+    ?LOG_INFO(
+        "rqm: migration ~ts marked rollback_skipped by user '~ts'~ts",
+        [
+            rqm_util:format_migration_id(Id),
+            acting_user(Context),
+            skipped_snapshots_warning(rqm_util:has_restorable_snapshots(Snapshots))
+        ]
+    );
+log_rollback_skipped(_To, _Change, _Migration, _Context) ->
+    ok.
+
+skipped_snapshots_warning(true) ->
+    "; restoring from its snapshots would now undo any later migration";
+skipped_snapshots_warning(false) ->
+    "".
+
+acting_user(#context{user = #user{username = Username}}) ->
+    Username;
+acting_user(_Context) ->
+    <<"unknown">>.
 
 migration_running() ->
     rqm:status() =:= {ok, in_progress}.

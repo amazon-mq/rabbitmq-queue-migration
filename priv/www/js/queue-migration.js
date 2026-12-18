@@ -261,6 +261,33 @@ $(document).on('click', '.interrupt-migration-btn', function() {
     var migrationId = $(this).data('migration-id');
     rqm_with_req('POST', '/queue-migration/interrupt/' + encodeURIComponent(migrationId), null, function(resp) {
         update();
+        reset_timer();
+    });
+});
+
+// Keep the cluster as a failed migration left it, instead of restoring it
+// from the migration's snapshots. Until then, no other migration can start.
+$(document).on('click', '.skip-rollback-btn', function() {
+    var migrationId = $(this).data('migration-id');
+    var hasSnapshots = String($(this).data('has-snapshots')) === 'true';
+    var message = hasSnapshots ?
+        'Keep the cluster as this migration left it, without restoring it from ' +
+        'its snapshots?\n\nAfter this, restoring from this migration\'s snapshots would ' +
+        'undo any later migration.\n\n' :
+        'Keep the cluster as this migration left it?\n\n';
+    message += 'A new migration does not recover the failed queues: ' +
+        'a queue that failed may have its messages in a temporary queue named ' +
+        'tmp_<timestamp>_<queue name>, and its classic queue may already be deleted. ' +
+        'Check each failed queue and recover its messages by hand.';
+    if (!confirm(message)) {
+        return;
+    }
+    rqm_with_req('POST', '/queue-migration/status/' + encodeURIComponent(migrationId),
+                 JSON.stringify({status: 'rollback_skipped'}), function(resp) {
+        update();
+        // update() stops the refresh timer and skips the refresh while
+        // another request is in flight, so restart the timer here.
+        reset_timer();
     });
 });
 
@@ -294,6 +321,8 @@ function fmt_migration_status(status) {
         return '<span class="status-red">Failed</span>';
     } else if (status === 'rollback_pending') {
         return '<span class="status-red">Rollback Pending</span>';
+    } else if (status === 'rollback_skipped') {
+        return '<span class="status-yellow">Rollback Skipped</span>';
     } else {
         return '<span>' + status + '</span>';
     }
@@ -366,6 +395,7 @@ function fmt_check_type_name(checkType) {
     var nameMap = {
         'shovel_plugin': 'Shovel Plugin',
         'khepri_disabled': 'Khepri Disabled',
+        'no_rollback_pending': 'No Rollback Pending',
         'relaxed_checks_setting': 'Relaxed Checks Setting',
         'leader_balance': 'Queue Leader Balance',
         'queue_synchronization': 'Queue Synchronization',
