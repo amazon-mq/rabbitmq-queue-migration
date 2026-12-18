@@ -425,14 +425,16 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `check_relaxed_checks_setting/0` - Validate quorum queue configuration
 - `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
+- `vhost_queues/1` - The vhost's classic queues, read once; `/check` reads them once per vhost and passes them, as `VHostQueues`, to every check it runs, so its rows and system checks see the same queues (#278)
+- `select_migration_queues/2` - `migration_queues/2` over a given `VHostQueues` list
 - `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
 - `exclude_skipped/2` - Remove the queues a run skips, given its `unsuitable_queue` records
 - `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
 - `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
 - `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
 - `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging
-- `queue_check_results/2` - The synchronization and suitability checks' results, read once by `/check` for its system checks and its per-queue results
-- `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`
+- `queue_check_results/3` - The synchronization and suitability checks' results over `VHostQueues`, computed once by `/check` for its system checks and its per-queue results
+- `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`; `/3` takes `VHostQueues` too
 - `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
 - `check_memory_usage/0` - Validate memory usage is within limits
@@ -440,7 +442,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_snapshot_permitted_on_all_nodes/0` - Run `rqm_snapshot:check_snapshot_permitted/0` on every running node
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_cluster_partitions/0` - Verify no cluster partitions and all nodes up
-- `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues
+- `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`
 
 ### `rqm_compat_checker.erl`

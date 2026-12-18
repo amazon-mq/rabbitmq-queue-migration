@@ -107,7 +107,7 @@ Required space = (total_queue_data × multiplier) + min_disk_space_buffer
 ```
 
 Where:
-- `total_queue_data` = sum of disk usage across the queues the migration would move, leaving out skipped queues (computed by `rqm_checks:estimate_migration_disk_usage/3`)
+- `total_queue_data` = sum of disk usage across the queues the migration would move, leaving out skipped queues (computed by `rqm_checks:estimate_migration_disk_usage/4`)
 - `multiplier` = the value of this setting
 - `min_disk_space_buffer` = the value of the [`min_disk_space_buffer`](#min_disk_space_buffer) setting (default 500 MB)
 

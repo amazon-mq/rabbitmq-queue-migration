@@ -318,6 +318,9 @@
     status_converts_latin1_vhost_name_test/1,
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
+    check_reads_queue_set_once_test/1,
+    check_vhost_reads_queue_set_once_test/1,
+    system_checks_use_given_queues_test/1,
     check_reports_migration_in_progress_test/1,
     check_and_status_read_overlap_test/1,
     unmatched_queue_names_counts_each_name_once_test/1,
@@ -727,6 +730,9 @@ groups() ->
             status_converts_latin1_vhost_name_test,
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
+            check_reads_queue_set_once_test,
+            check_vhost_reads_queue_set_once_test,
+            system_checks_use_given_queues_test,
             check_reports_migration_in_progress_test,
             check_and_status_read_overlap_test,
             unmatched_queue_names_counts_each_name_once_test,
@@ -3137,13 +3143,10 @@ queue_count_opts(Fields) ->
 %% The /check queue_count result, with the synchronization and suitability
 %% results check_system_migration_readiness/2 would pass it.
 queue_count_result(Opts) ->
-    QueueNames = maps:get(queue_names, Opts, undefined),
-    Skipped = rqm_checks:skipped_queues(
-        Opts,
-        rqm_checks:check_queue_synchronization(<<"/">>, QueueNames),
-        rqm_checks:check_queue_suitability(<<"/">>, Opts)
-    ),
-    rqm_checks:check_queue_count_result(<<"/">>, Opts, Skipped).
+    VHostQueues = rqm_checks:vhost_queues(<<"/">>),
+    {Synchronization, Suitability} = rqm_checks:queue_check_results(<<"/">>, Opts, VHostQueues),
+    Skipped = rqm_checks:skipped_queues(Opts, Synchronization, Suitability),
+    rqm_checks:check_queue_count_result(<<"/">>, Opts, Skipped, VHostQueues).
 
 queue_count_rejects_run_over_limit_test(_Config) ->
     mock_three_queues_over_limit(),
@@ -3525,15 +3528,111 @@ check_reads_queue_checks_once_test(_Config) ->
         resource = amqqueue:get_name(Q), reason = unsynchronized, details = #{}
     },
     ok = meck:new(rqm_checks, [passthrough, no_link]),
-    ok = meck:expect(rqm_checks, queue_check_results, fun(<<"/">>, _) ->
+    ok = meck:expect(rqm_checks, queue_check_results, fun(<<"/">>, _, _) ->
         {{error, {unsynchronized_queues, [Unsynchronized]}}, ok}
     end),
-    ok = meck:expect(rqm_checks, check_system_migration_readiness, fun(<<"/">>, _, _, _) -> [] end),
+    ok = meck:expect(rqm_checks, check_system_migration_readiness, fun(<<"/">>, _, _, _, _) ->
+        []
+    end),
     #{queue_checks := #{results := Results}} =
         rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
     ?assertEqual([{<<"m.a">>, [unsynchronized]}], compat_issue_types(Results)),
     ?assertEqual(1, meck:num_calls(rqm_checks, queue_check_results, '_')),
     ?assertEqual(0, meck:num_calls(rqm_checks, unsynchronized_queues, '_')).
+
+%% /check reads the vhost's queues once, and its per-queue rows, its queue
+%% checks and its system checks all use that read (#278). Here queue m.a is
+%% suitable in the first read, and any later read finds it unsuitable and
+%% finds m.b declared too.
+check_reads_queue_set_once_test(_Config) ->
+    Self = self(),
+    mock_queue_set_change(),
+    ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:expect(
+        rqm_checks,
+        check_system_migration_readiness,
+        fun(<<"/">>, _, _, QueueCheckResults, VHostQueues) ->
+            Self !
+                {system_checks_saw, QueueCheckResults,
+                    queue_names(rqm_checks:select_migration_queues(VHostQueues, undefined))},
+            []
+        end
+    ),
+    #{queue_checks := #{summary := Summary, results := Results}} =
+        rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
+    ?assertMatch(#{total_queues := 1, unsuitable_queues := 0}, Summary),
+    ?assertEqual([], Results),
+    receive
+        {system_checks_saw, QueueCheckResults, Seen} ->
+            ?assertEqual({ok, ok}, QueueCheckResults),
+            ?assertEqual([<<"m.a">>], Seen)
+    after 0 -> ct:fail(system_checks_not_run)
+    end,
+    assert_queue_set_changes().
+
+%% The per-vhost compatibility check reads the vhost's queues once, for its
+%% rows and the suitability reasons in them (#278).
+check_vhost_reads_queue_set_once_test(_Config) ->
+    mock_queue_set_change(),
+    {<<"/">>, Results, Summary} = rqm_compat_checker:check_vhost(<<"/">>, all, #{}),
+    ?assertEqual([], compat_issue_types(Results)),
+    ?assertMatch(#{total_queues := 1, unsuitable_queues := 0}, Summary),
+    assert_queue_set_changes().
+
+%% The system checks of /check use the queues they are given, not a read of
+%% their own (#278). Given no queues, the queue count check fails and the disk
+%% check passes; a read would have found a queue to migrate.
+system_checks_use_given_queues_test(_Config) ->
+    mock_classic_queues([scope_queue(<<"m.a">>, #{})]),
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:new(rabbit_disk_monitor, [non_strict, no_link]),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free, fun() -> 1 bsl 40 end),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free_limit, fun() -> 0 end),
+    ClusterChecks = [
+        migration_not_running,
+        shovel_plugin,
+        khepri_disabled,
+        no_rollback_pending,
+        relaxed_checks_setting,
+        active_alarms,
+        memory_usage,
+        snapshot_not_in_progress,
+        plugin_ready_on_all_nodes,
+        snapshot_permitted,
+        cluster_partitions
+    ],
+    ClusterResults = maps:from_list([{C, #{check_type => C}} || C <- ClusterChecks]),
+    Checks = rqm_checks:check_system_migration_readiness(
+        <<"/">>, #{}, ClusterResults, {ok, ok}, []
+    ),
+    Statuses = maps:from_list([{T, St} || #{check_type := T, status := St} <- Checks]),
+    ?assertMatch(
+        #{queue_count := failed, disk_space := passed, leader_balance := passed}, Statuses
+    ),
+    ?assertEqual(0, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')).
+
+%% The first read of the vhost's queues finds m.a suitable; every later read
+%% finds it with x-expires, and m.b declared.
+mock_queue_set_change() ->
+    Before = [scope_queue(<<"m.a">>, #{})],
+    After = [
+        scope_queue(<<"m.a">>, #{args => [{<<"x-expires">>, long, 3600000}]}),
+        scope_queue(<<"m.b">>, #{})
+    ],
+    ok = meck:new(rqm_db_queue, [no_link]),
+    ok = meck:expect(rqm_db_queue, get_all_by_vhost_and_type, 2, meck:seq([Before, After])).
+
+%% The check read the queues once, and a later read would have seen the
+%% change, so the test exercised one.
+assert_queue_set_changes() ->
+    ?assertEqual(1, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')),
+    ?assertEqual(
+        [<<"m.a">>, <<"m.b">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))
+    ),
+    ?assertMatch(
+        {error, {unsuitable_queues, _}}, rqm_checks:check_queue_suitability(<<"/">>, #{})
+    ).
 
 %% /check reports a running migration, or a start being checked, which a
 %% start would be refused for (#216).
