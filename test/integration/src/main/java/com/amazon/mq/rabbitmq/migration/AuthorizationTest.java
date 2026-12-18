@@ -92,13 +92,16 @@ public class AuthorizationTest {
       expectRefused(MONITORING_USER, "POST", startPath, "{}", NOT_ADMIN);
       // A start that got through writes its migration record before it prepares the nodes,
       // so the record count catches every leaked start and listeners need no check of their own.
+      // A start replies before its migration writes that record, so wait before counting.
       Thread.sleep(3000);
       check(migrationCount() == migrationsBefore, "a refused start created a migration record");
 
       logger.info("=== Phase 3: Start a migration as administrator ===");
       Response started = send(adminUser, adminPassword, "POST", startPath, "{}");
-      check(started.status == 200, "administrator start returned " + started);
       String migrationId = mapper.readTree(started.body).path("migration_id").asText();
+      if (started.status != 200 || migrationId.isEmpty()) {
+        throw new RuntimeException("administrator start returned " + started);
+      }
       // Refused interrupts while the migration runs. One that got through while queues were
       // still to start would end the migration interrupted, and the wait for completed below
       // would fail. A leak is missed if the interrupt lands before the record exists (404) or
@@ -177,8 +180,8 @@ public class AuthorizationTest {
               + "\"}",
           400);
       check("completed".equals(storedStatus(migrationId)), "a refused status value was stored");
-      // rollback_completed is accepted only from rollback_pending, in_progress or interrupted;
-      // this one completed.
+      // rollback_completed is accepted, with no migration running, only from rollback_pending,
+      // in_progress or interrupted (a repeat is a no-op 200); this one completed.
       expectConflict(statusPath, rollbackCompleted, "completed");
       check(
           "completed".equals(storedStatus(migrationId)),
