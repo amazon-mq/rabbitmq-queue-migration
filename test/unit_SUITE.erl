@@ -56,6 +56,10 @@
     start_from_shell_holds_lock_through_checks_test/1,
     unanswered_queue_info_times_out_test/1,
     unanswered_queue_fails_disk_check_test/1,
+    gone_queue_info_unreachable_test/1,
+    gone_queue_fails_disk_check_test/1,
+    disk_check_asks_queues_at_once_test/1,
+    stuck_queue_size_asker_unanswered_test/1,
     migration_waits_out_a_status_read_test/1,
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
@@ -635,6 +639,10 @@ groups() ->
             start_from_shell_holds_lock_through_checks_test,
             unanswered_queue_info_times_out_test,
             unanswered_queue_fails_disk_check_test,
+            gone_queue_info_unreachable_test,
+            gone_queue_fails_disk_check_test,
+            disk_check_asks_queues_at_once_test,
+            stuck_queue_size_asker_unanswered_test,
             migration_waits_out_a_status_read_test,
             unmatched_names_warned_only_for_a_start_that_passes_test,
             start_refused_while_rollback_pending_test,
@@ -4443,6 +4451,94 @@ unanswered_queue_fails_disk_check_test(_Config) ->
         )
     after
         exit(QPid, kill)
+    end.
+
+%% A classic queue whose process is gone, for example one deleted after the
+%% queue list was read, is reported as unreachable rather than raising out
+%% of the disk check (#254).
+gone_queue_info_unreachable_test(_Config) ->
+    Q = queue_with_pid(<<"q">>, dead_pid()),
+    ?assertEqual(
+        unreachable,
+        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+    ).
+
+%% The disk check refuses a start, naming the queue, when a queue's process
+%% is gone, instead of failing the request with a 500 (#254).
+gone_queue_fails_disk_check_test(_Config) ->
+    Q = queue_with_pid(<<"gone">>, dead_pid()),
+    ?assertEqual(
+        {error, {queue_size_unknown, [amqqueue:get_name(Q)]}},
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+    ).
+
+%% Queues that do not answer cost one call timeout in all, not one each, and
+%% a queue that answers is still counted (#254). The result names the
+%% unanswered queues in the order given.
+disk_check_asks_queues_at_once_test(_Config) ->
+    Hung = [spawn(fun() -> timer:sleep(infinity) end) || _ <- lists:seq(1, 4)],
+    Answering = spawn(fun answer_queue_info/0),
+    HungQueues = [
+        queue_with_pid(integer_to_binary(N), Pid)
+     || {N, Pid} <- lists:zip(lists:seq(1, 4), Hung)
+    ],
+    Queues = [queue_with_pid(<<"answers">>, Answering) | HungQueues],
+    try
+        Started = erlang:monotonic_time(millisecond),
+        Result = from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage(Queues) end),
+        Elapsed = erlang:monotonic_time(millisecond) - Started,
+        ?assertEqual(
+            {error, {queue_size_unknown, [amqqueue:get_name(Q) || Q <- HungQueues]}}, Result
+        ),
+        %% One at a time, four queues would take four 500 ms timeouts.
+        ?assert(Elapsed < 1000, {elapsed_ms, Elapsed}),
+        %% With only the answering queue, its size is counted.
+        ?assertMatch(
+            {ok, Usage} when Usage > 0,
+            from_other_process(fun() ->
+                rqm_checks:estimate_queues_disk_usage([queue_with_pid(<<"answers">>, Answering)])
+            end)
+        )
+    after
+        [exit(Pid, kill) || Pid <- [Answering | Hung]]
+    end.
+
+%% An asker stuck outside the bounded classic queue call, here in
+%% rabbit_amqqueue:info/2 for a queue of another type, counts as unanswered
+%% once the check's deadline passes, and so does one that crashes (#254).
+stuck_queue_size_asker_unanswered_test(_Config) ->
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, info, fun(_, _) -> timer:sleep(infinity) end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"stuck">>),
+    Q = amqqueue:new(
+        Resource, none, true, false, none, [], <<"/">>, #{}, rabbit_quorum_queue
+    ),
+    ?assertEqual(
+        {error, {queue_size_unknown, [Resource]}},
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+    ),
+    %% So does an asker that crashes there.
+    ok = meck:expect(rabbit_amqqueue, info, fun(_, _) -> exit(noproc) end),
+    ?assertEqual(
+        {error, {queue_size_unknown, [Resource]}},
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+    ).
+
+queue_with_pid(Name, Pid) ->
+    amqqueue:new(rabbit_misc:r(<<"/">>, queue, Name), Pid, true, false, none, [], <<"/">>, #{}).
+
+dead_pid() ->
+    {Pid, MRef} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> Pid
+    end.
+
+%% Answers classic queue info calls as a queue with one message would.
+answer_queue_info() ->
+    receive
+        {'$gen_call', From, {info, _Items}} ->
+            gen:reply(From, {ok, [{messages, 1}, {message_bytes, 100}]}),
+            answer_queue_info()
     end.
 
 %% Holds the migration lock as a status read does, until killed.
