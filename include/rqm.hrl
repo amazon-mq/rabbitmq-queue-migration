@@ -61,11 +61,11 @@
 %% Plugin init retry configuration (used by rqm_init_state)
 % 10 attempts of 30 seconds each, 5 minutes total to set up Mnesia tables
 -define(INIT_RETRY_ATTEMPTS, 10).
+-define(INIT_RETRY_INTERVAL_MS, ?THIRTY_SECONDS_MS).
 
 %% persistent_term key under which rqm_app records a failed start at broker
 %% boot, read by rqm_init_state:start_failure_detail/0 (#341)
 -define(START_FAILURE_KEY, {rqm_app, start_failure}).
--define(INIT_RETRY_INTERVAL_MS, ?THIRTY_SECONDS_MS).
 
 -define(DEFAULT_EBS_VOLUME_DEVICE, "/dev/sdh").
 
