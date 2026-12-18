@@ -12,20 +12,56 @@ readonly script_dir
 readonly plugin_ready_timeout_seconds=360
 readonly plugin_ready_poll_seconds=5
 
+# How long to wait for each node to boot: 60 checks, 5 seconds apart.
+declare -ri max_attempts=60
+declare -ri attempt_interval=5
+
+compose() {
+    docker compose --file "$script_dir/docker-compose.yml" "$@"
+}
+
+# Wait until the service's log contains the message. Fail if the service
+# stops running first, or the message has not appeared after max_attempts
+# checks.
 wait_for_message() {
     local -r service="$1"
     local -r message="$2"
+    local -i attempt=1
+    local logs
+    local running
 
-    while ! docker compose logs "$service" 2>&1 | grep -q "$message"
+    while true
     do
-        echo "Waiting 5 seconds for $service to start..."
-        sleep 5
+        logs="$(compose logs "$service" 2>&1)"
+        if [[ "$logs" == *"$message"* ]]
+        then
+            return 0
+        fi
+
+        running="$(compose ps --status running --services)"
+        if [[ $'\n'"$running"$'\n' != *$'\n'"$service"$'\n'* ]]
+        then
+            echo "[ERROR] $service is not running; last 50 log lines:" >&2
+            compose logs --tail 50 "$service" >&2
+            exit 1
+        fi
+
+        if (( attempt >= max_attempts ))
+        then
+            echo "[ERROR] $service did not log '$message' in $max_attempts checks, $attempt_interval seconds apart; last 50 log lines:" >&2
+            compose logs --tail 50 "$service" >&2
+            exit 1
+        fi
+
+        echo "Waiting $attempt_interval seconds for $service to start..."
+        sleep "$attempt_interval"
+        attempt=$(( attempt + 1 ))
     done
 }
 
 echo '[INFO] starting RabbitMQ cluster...'
 
-docker compose --file "$script_dir/docker-compose.yml" up --detach
+compose up --detach
 
 wait_for_message rmq0 'completed with'
 wait_for_message rmq1 'completed with'
@@ -43,7 +79,7 @@ wait_for_plugin_ready() {
 
     while (( SECONDS < deadline ))
     do
-        if status="$(docker compose exec -T "$service" rabbitmqctl eval 'rqm_init_state:status().' 2>&1)"
+        if status="$(compose exec -T "$service" rabbitmqctl eval 'rqm_init_state:status().' 2>&1)"
         then
             status="$(printf '%s\n' "$status" | tr -d '\r' | tail -n 1)"
         else
@@ -70,7 +106,7 @@ wait_for_plugin_ready() {
 }
 
 echo '[INFO] waiting for cluster formation...'
-docker compose exec rmq0 rabbitmqctl await_online_nodes 3
+compose exec rmq0 rabbitmqctl await_online_nodes 3
 
 echo '[INFO] waiting for the queue migration plugin on every node...'
 wait_for_plugin_ready rmq0
@@ -78,6 +114,6 @@ wait_for_plugin_ready rmq1
 wait_for_plugin_ready rmq2
 
 echo '[INFO] cluster status:'
-docker compose exec rmq0 rabbitmqctl cluster_status
+compose exec rmq0 rabbitmqctl cluster_status
 
 echo '[INFO] RabbitMQ cluster started successfully'
