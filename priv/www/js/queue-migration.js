@@ -20,7 +20,10 @@ dispatcher_add(function(sammy) {
     });
 
     sammy.post('#/queue-migration/check', function() {
-        var vhost = $('#migration-vhost').val() || '/';
+        var vhost = rqm_selected_vhost();
+        if (vhost === null) {
+            return false;
+        }
         var requestBody = rqm_migration_options();
 
         rqm_with_req('POST', '/queue-migration/check/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
@@ -149,7 +152,11 @@ function rqm_render_init_status_if_applicable(req) {
 $(document).ready(function() {
     // Save state on any change
     $(document).on('change', 'input[name="batch_mode"], #batch_size, #migration-vhost, #skip_unsuitable_queues, #allow_message_ttl, #batch_order, #tolerance, #set_default_queue_type', function() {
-        localStorage.setItem('rqm_vhost', $('#migration-vhost').val() || '/');
+        // Keep the saved vhost while none is selected
+        var vhost = $('#migration-vhost').val();
+        if (vhost) {
+            localStorage.setItem('rqm_vhost', vhost);
+        }
         localStorage.setItem('rqm_skip_unsuitable', $('#skip_unsuitable_queues').is(':checked'));
         localStorage.setItem('rqm_allow_message_ttl', $('#allow_message_ttl').is(':checked'));
         // The start-only options are rendered for administrators only
@@ -167,7 +174,7 @@ $(document).ready(function() {
         if ($('#migration-vhost').length > 0) {
             var savedMode = localStorage.getItem('rqm_batch_mode') || 'limited';
             var savedSize = localStorage.getItem('rqm_batch_size') || '10';
-            var savedVhost = localStorage.getItem('rqm_vhost') || '/';
+            var savedVhost = localStorage.getItem('rqm_vhost');
             var savedSkip = localStorage.getItem('rqm_skip_unsuitable') === 'true';
             var savedOrder = localStorage.getItem('rqm_batch_order') || 'smallest_first';
             var savedTolerance = localStorage.getItem('rqm_tolerance') || '';
@@ -180,7 +187,22 @@ $(document).ready(function() {
                 $('#batch_limited').prop('checked', true);
             }
             $('#batch_size').val(savedSize);
-            $('#migration-vhost').val(savedVhost);
+            // With no saved vhost, select / if it is listed. Otherwise select
+            // no vhost, so that checking or starting asks the user to pick one
+            // rather than using a vhost they did not choose: a saved vhost may
+            // have been deleted since, and so may /.
+            var wantedVhost = savedVhost === null ? '/' : savedVhost;
+            var vhostOption = $('#migration-vhost').find('option').filter(function() {
+                return this.value === wantedVhost;
+            });
+            if (vhostOption.length > 0) {
+                $('#migration-vhost').val(wantedVhost).removeData('rqm-missing-vhost');
+            } else if (savedVhost !== null) {
+                $('#migration-vhost').prop('selectedIndex', -1)
+                    .data('rqm-missing-vhost', savedVhost);
+            } else {
+                $('#migration-vhost').prop('selectedIndex', -1);
+            }
             $('#skip_unsuitable_queues').prop('checked', savedSkip);
             $('#batch_order').val(savedOrder);
             $('#tolerance').val(savedTolerance);
@@ -209,6 +231,27 @@ $(document).on('change', '#allow_message_ttl', function() {
     $('#allow-message-ttl-warning').toggle(allow);
     $('#tolerance').prop('disabled', allow);
 });
+
+// The vhost selected in the Virtual Host list, or null after telling the user
+// to select one. Checking or starting must never fall back to a vhost the user
+// did not choose.
+function rqm_selected_vhost() {
+    var select = $('#migration-vhost');
+    var vhost = select.val();
+    if (!vhost) {
+        var missing = select.data('rqm-missing-vhost');
+        if (select.find('option').length === 0) {
+            show_popup('warn', 'No virtual host is available to check or migrate.');
+        } else if (typeof missing === 'string') {
+            show_popup('warn', 'The saved virtual host ' + fmt_escape_html(missing) +
+                       ' is not in the list. Select a virtual host.');
+        } else {
+            show_popup('warn', 'Select a virtual host.');
+        }
+        return null;
+    }
+    return vhost;
+}
 
 // The options a migration start sends. The compatibility check sends the
 // same ones, so it passes or fails as the start would.
@@ -242,7 +285,10 @@ function rqm_migration_options() {
 }
 
 $(document).on('click', '#start-migration-btn', function() {
-    var vhost = $('#migration-vhost').val() || '/';
+    var vhost = rqm_selected_vhost();
+    if (vhost === null) {
+        return;
+    }
     var requestBody = rqm_migration_options();
 
     rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(req) {
