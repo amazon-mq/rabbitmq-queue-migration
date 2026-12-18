@@ -67,11 +67,21 @@ SPDX-License-Identifier: Apache-2.0
   <!-- updatable, so this section appears or goes when the status changes while the page is open -->
   <div class="updatable">
   <% var rqmOrphaned = queue_migration_detail_status.migration.orphaned === true; %>
-  <% if (user_administrator && (queue_migration_detail_status.migration.status === 'rollback_pending' || rqmOrphaned)) { %>
+  <% var rqmEarlierVersion = queue_migration_detail_status.migration.failed_by_earlier_version_fix === true; %>
+  <% if (user_administrator && (queue_migration_detail_status.migration.status === 'rollback_pending' || rqmOrphaned || rqmEarlierVersion)) { %>
   <%   var rqmHasSnapshots = (queue_migration_detail_status.migration.snapshots || []).some(function(s) { return s.snapshot_id && s.snapshot_id !== 'none'; }); %>
   <div class="section">
-    <h2><%= rqmOrphaned ? 'Migration Stopped Without Finishing' : 'Rollback Pending' %></h2>
+    <h2><%= rqmOrphaned ? 'Migration Stopped Without Finishing' : (rqmEarlierVersion ? 'Left Unfinished by an Earlier Version' : 'Rollback Pending') %></h2>
     <p>
+      <% if (rqmEarlierVersion) { %>
+      An earlier plugin version left this migration unfinished, and this version marked it failed
+      the first time it started. The plugin cannot tell whether the cluster was restored from this
+      migration's snapshots. This migration does not stop another from starting, so marking it is
+      optional: after a restore from its snapshots, mark it <code>rollback_completed</code> through
+      the HTTP API; to record that the cluster is kept as it is, mark it
+      <code>rollback_skipped</code>. Either way, check its queues as the plugin's troubleshooting
+      guide describes.
+      <% } else { %>
       <% if (rqmOrphaned) { %>
       This migration did not finish: its coordinator stopped, for example because a node
       restarted while it ran. Other nodes may still be migrating the queues they were given, so
@@ -88,6 +98,7 @@ SPDX-License-Identifier: Apache-2.0
       <%= rqmHasSnapshots ? 'Otherwise keep' : 'Keep' %> the cluster as it is. A new migration does not recover this migration's failed
       queues: check each one, and recover any messages left in its temporary queue
       (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>) by hand. See the plugin's troubleshooting guide.
+      <% } %>
     </p>
     <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>" data-has-snapshots="<%= rqmHasSnapshots %>">Keep Cluster As Is (Skip Rollback)</button>
   </div>
