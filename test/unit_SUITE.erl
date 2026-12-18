@@ -31,6 +31,7 @@
     earlier_version_fix_second_boot_test/1,
     earlier_version_fix_concurrent_test/1,
     init_state_runs_earlier_version_fix_test/1,
+    init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
     queue_wait_reports_lost_node_test/1,
@@ -879,7 +880,8 @@ groups() ->
             earlier_version_fix_records_test,
             earlier_version_fix_second_boot_test,
             earlier_version_fix_concurrent_test,
-            init_state_runs_earlier_version_fix_test
+            init_state_runs_earlier_version_fix_test,
+            init_state_creates_marker_table_when_cluster_whole_test
         ]},
         {migration_records, [], [
             rollback_pending_is_sticky_test,
@@ -8828,6 +8830,39 @@ init_state_runs_earlier_version_fix_test(_Config) ->
     after
         true = unlink(Pid),
         ok = gen_server:stop(Pid)
+    end.
+
+%% The marker table is not created while a cluster node is down or
+%% partitioned: the attempt fails, nothing is created, and the next attempt
+%% creates it once the cluster is whole.
+init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
+    {atomic, ok} = mnesia:delete_table(queue_migration_meta),
+    ok = meck:new(rabbit_table, [no_link]),
+    ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
+    ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
+    ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:expect(rqm_checks, check_cluster_partitions, fun() -> {error, partitions_detected} end),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() -> {ok, already_done} end),
+    {ok, Pid} = rqm_init_state:start_link(),
+    try
+        ?assertEqual(initializing, rqm_init_state:status()),
+        ?assertNot(meck:called(rabbit_table, create, '_')),
+        ?assertNot(meck:called(rqm_db, fail_unfinished_from_earlier_version, [])),
+        ok = meck:expect(rqm_checks, check_cluster_partitions, fun() -> {ok, [node()]} end),
+        rqm_init_state ! attempt,
+        ?assertEqual(ready, rqm_init_state:status()),
+        ?assert(meck:called(rabbit_table, create, [queue_migration_meta, '_']))
+    after
+        true = unlink(Pid),
+        ok = gen_server:stop(Pid),
+        {atomic, ok} = mnesia:create_table(queue_migration_meta, [
+            {attributes, record_info(fields, queue_migration_meta)},
+            {ram_copies, [node()]}
+        ])
     end.
 
 clear_earlier_version_fix_tables() ->
