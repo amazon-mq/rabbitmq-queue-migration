@@ -330,6 +330,7 @@
     snapshots_update_keeps_status_test/1,
     rollback_pending_failure_returns_error_test/1,
     old_snapshot_record_json_test/1,
+    rollback_pending_json_is_bare_binary_test/1,
     skipped_status_json_lists_all_reasons_test/1,
     skipped_status_json_with_one_reason_test/1
 ]).
@@ -692,7 +693,8 @@ groups() ->
             rollback_pending_failure_returns_error_test,
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
-            migration_record_keeps_existing_migration_test
+            migration_record_keeps_existing_migration_test,
+            rollback_pending_json_is_bare_binary_test
         ]},
         {skipped_status_json, [parallel], [
             skipped_status_json_lists_all_reasons_test,
@@ -5232,6 +5234,20 @@ status_json_converts_latin1_queue_name_test(_Config) ->
             {<<"caf\x{E9}"/utf8>>, <<"caf\x{E9}"/utf8>>},
             {<<"\x{6CE8}\x{6587}"/utf8>>, <<"\x{6CE8}\x{6587}"/utf8>>}
         ]
+    ).
+
+%% rqm:get_rollback_pending_migration_json/0 returns the JSON binary itself,
+%% which external callers depend on (#251).
+rollback_pending_json_is_bare_binary_test(_Config) ->
+    Id = rqm_util:generate_migration_id(),
+    {ok, _} = rqm_db:create_migration(Id, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    Json = rqm:get_rollback_pending_migration_json(),
+    ?assertMatch(<<_/binary>>, Json),
+    ExpectedId = rqm_util:format_migration_id(Id),
+    ?assertMatch(
+        #{<<"id">> := ExpectedId, <<"status">> := <<"rollback_pending">>},
+        rabbit_json:decode(Json)
     ).
 
 %% Records written by 1.0.0 and 1.0.1 store each snapshot as
