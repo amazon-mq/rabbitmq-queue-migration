@@ -149,6 +149,8 @@ The plugin exhausted its retry budget. The plugin's HTTP API will continue to re
 
 The plugin did not answer within 5 seconds, usually because it is in the middle of a table setup attempt. Retry the request.
 
+The same body is returned on every request when the plugin failed to start at all, for example because its supervisor could not start. The broker keeps running without the plugin, and the broker log has an `[error] rqm: the plugin failed to start and is unavailable` entry after the error that caused it. The plugin stays unavailable until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on that node.
+
 ---
 
 ## Endpoints

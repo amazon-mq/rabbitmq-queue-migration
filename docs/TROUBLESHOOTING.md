@@ -309,6 +309,8 @@ The most common reasons for the plugin to spend time in `initializing`:
 
 The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
+If every request returns `unavailable`, the plugin may have failed to start on this node. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). Fix the cause, then disable and enable the plugin on that node as described under **Recovery** below.
+
 #### After `failed`
 
 The plugin exhausted its retry budget without ever loading its tables. Common causes:

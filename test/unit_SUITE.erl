@@ -204,6 +204,10 @@
     kept_ebs_snapshot_ids_test/1,
     kept_ebs_snapshot_ids_other_modes_test/1,
     service_available_init_state_timeout_test/1,
+    app_start_survives_sup_error_test/1,
+    app_start_survives_sup_ignore_test/1,
+    app_start_survives_raise_test/1,
+    application_starts_when_sup_fails_test/1,
     rollback_hint_only_after_queue_migration_failure_test/1,
     kept_preparation_snapshots_are_named_test/1,
     log/2,
@@ -461,7 +465,8 @@ all() ->
         {group, failure_reporting},
         {group, queue_status_records},
         {group, migration_records},
-        {group, client_connections}
+        {group, client_connections},
+        {group, app_start}
     ].
 
 groups() ->
@@ -652,6 +657,13 @@ groups() ->
         ]},
         {plugin_version, [], [
             plugin_version_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {app_start, [], [
+            app_start_survives_sup_error_test,
+            app_start_survives_sup_ignore_test,
+            app_start_survives_raise_test,
+            application_starts_when_sup_fails_test
         ]},
         {ebs_snapshot_tags, [parallel], [
             build_snapshot_body_without_tags_test,
@@ -8639,3 +8651,81 @@ service_available_init_state_timeout_test(_Config) ->
     %% Other exits still propagate.
     ok = meck:expect(rqm_init_state, status_detail, fun() -> exit(boom) end),
     ?assertExit(boom, rqm_mgmt:service_available(#{}, {status, context})).
+
+%% =============================================================================
+%% Application start
+%% =============================================================================
+
+%% When rqm_sup fails to start, the application still starts, with a
+%% supervisor that has no children, and the plugin reports itself
+%% unavailable (#341).
+app_start_survives_sup_error_test(_Config) ->
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    assert_started_unavailable(rqm_app:start(normal, [])).
+
+app_start_survives_sup_ignore_test(_Config) ->
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> ignore end),
+    assert_started_unavailable(rqm_app:start(normal, [])).
+
+app_start_survives_raise_test(_Config) ->
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> error(boom) end),
+    assert_started_unavailable(rqm_app:start(normal, [])).
+
+%% The application master accepts what start/2 returns when rqm_sup fails,
+%% so the application starts. The second half shows this test would catch
+%% a start/2 that returned `ignore`.
+application_starts_when_sup_fails_test(_Config) ->
+    App = rqm_app_start_test,
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    ok = load_rqm_app_test_application(App),
+    try
+        ?assertEqual(ok, application:start(App)),
+        ?assert(lists:keymember(App, 1, application:which_applications())),
+        ?assertEqual(undefined, whereis(rqm_init_state)),
+        ok = application:stop(App),
+        ok = meck:new(rqm_app, [passthrough, no_link]),
+        ok = meck:expect(rqm_app, start, fun(_, _) -> ignore end),
+        ?assertMatch({error, {bad_return, _}}, application:start(App))
+    after
+        _ = application:stop(App),
+        _ = application:unload(App)
+    end.
+
+load_rqm_app_test_application(App) ->
+    application:load(
+        {application, App, [
+            {description, "rqm_app start test"},
+            {vsn, "0"},
+            {modules, []},
+            {registered, []},
+            {applications, [kernel, stdlib]},
+            {mod, {rqm_app, []}}
+        ]}
+    ).
+
+assert_started_unavailable(Result) ->
+    ?assertMatch({ok, _}, Result),
+    {ok, Pid} = Result,
+    try
+        ?assertEqual([], supervisor:which_children(Pid)),
+        ?assertEqual(undefined, whereis(rqm_init_state)),
+        {false, Req, {status, context}} =
+            rqm_mgmt:service_available(#{}, {status, context}),
+        Body = rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+        ?assertMatch(#{<<"status">> := <<"unavailable">>}, Body)
+    after
+        stop_linked_sup(Pid)
+    end.
+
+stop_linked_sup(Pid) ->
+    true = unlink(Pid),
+    MRef = erlang:monitor(process, Pid),
+    exit(Pid, shutdown),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    after 5000 -> error({sup_did_not_stop, Pid})
+    end.
