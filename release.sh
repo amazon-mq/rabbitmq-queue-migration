@@ -178,11 +178,11 @@ cmd_prepare() {
     # user, project, header, and excluded labels come from the
     # .github_changelog_generator params file in this directory. main() has
     # already cd'd here so the file is picked up and CHANGELOG.md is written
-    # in place.
+    # in place. The token goes through the environment variable the generator
+    # reads, so it stays off the command line and out of --dry-run output.
     log_info "Generating CHANGELOG.md for $version"
-    run github_changelog_generator \
-        --future-release "$version" \
-        --token "$GITHUB_API_TOKEN"
+    CHANGELOG_GITHUB_TOKEN="$GITHUB_API_TOKEN" run github_changelog_generator \
+        --future-release "$version"
 
     log_info 'Removing github_changelog_generator credit line'
     run perl -0pi -e "s/\n*\\\\\\* \\*${credit_line_marker}[^\n]*\\*\n*/\n/" "$changelog"
