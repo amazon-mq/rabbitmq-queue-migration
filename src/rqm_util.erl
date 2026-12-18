@@ -11,6 +11,21 @@
 -define(MIGRATION_ID_CLOCK, {?MODULE, migration_id_clock}).
 %% The reason given to the client connections a migration closes.
 -define(CLOSE_REASON, "rqm: preparation").
+%% How client connections are closed and waited for (#300).
+-ifdef(TEST).
+-define(CLOSE_TIMEOUT_MS, 1000).
+-define(QUIET_MS, 50).
+-define(AMQP10_GRACE_MS, 100).
+-define(POLL_MS, 20).
+-else.
+-define(CLOSE_TIMEOUT_MS, 10000).
+-define(QUIET_MS, 1000).
+-define(AMQP10_GRACE_MS, 5000).
+-define(POLL_MS, 100).
+-endif.
+-define(APPLICATIONS_TIMEOUT_MS, 5000).
+
+-type client_connection() :: {atom(), pid()}.
 
 %% Public API
 -export([
@@ -31,8 +46,9 @@
     unicode_format/2,
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
-    close_all_client_connections/0,
+    close_local_client_connections/0,
     local_client_connections/0,
+    close_client_connections/1,
     resume_non_http_listeners/1,
     resume_all_non_http_listeners/0,
     format_iso8601_utc/0,
@@ -288,111 +304,247 @@ suspend_each_non_http_listener() ->
     end.
 
 %% @doc Close every client connection on this node, whatever its protocol,
-%% so that no client can publish to or consume from a migrating queue (#300).
-%% AMQP 0-9-1 connections are closed as before. AMQP 1.0, MQTT and Web MQTT,
-%% STOMP, Web STOMP and stream connections are closed through their plugins,
-%% as each plugin closes them when the node is put into maintenance mode,
-%% when the plugin is running. Only the plugins' client connections are
-%% closed: shovels and other internal direct connections are left alone.
-%% Most protocols close asynchronously; local_client_connections/0 lists
-%% those still open. Returns {ok, ConnectionCount}, the connections asked to
-%% close.
--spec close_all_client_connections() -> {'ok', non_neg_integer()}.
-close_all_client_connections() ->
-    Pids = rabbit_networking:local_connections(),
-    ok = rabbit_networking:close_connections(Pids, ?CLOSE_REASON),
-    Running = running_applications(),
-    Others = [
-        close_plugin_connections(App, Close, Pids)
-     || {App, Close} <- plugin_connection_closers(),
-        lists:member(App, Running)
-    ],
-    {ok, length(Pids) + lists:sum(Others)}.
+%% and wait for them to go, so that no client can publish to or consume from
+%% a migrating queue (#300). AMQP 0-9-1, AMQP 1.0, MQTT and Web MQTT, STOMP,
+%% Web STOMP and stream connections are closed, those of a plugin only while
+%% it runs. Only client connections are closed: shovels and other internal
+%% direct connections are left alone.
+%%
+%% Most protocols close asynchronously, so the connections are listed again
+%% every POLL_MS, and any new one is closed too, until none has been seen for
+%% QUIET_MS, or until CLOSE_TIMEOUT_MS has passed. A connection asked to close
+%% counts as open until its process has exited. An AMQP 1.0 reader still alive
+%% AMQP10_GRACE_MS after it was asked to close is killed, which also stops its
+%% sessions. A listing that fails leaves the result unverified.
+%%
+%% Returns how many connections were asked to close, and whether every one was
+%% seen to close.
+-spec close_local_client_connections() -> {non_neg_integer(), boolean()}.
+close_local_client_connections() ->
+    Start = now_ms(),
+    close_local_client_connections(#{
+        deadline => Start + ?CLOSE_TIMEOUT_MS,
+        asked => #{},
+        logged => #{},
+        quiet_since => undefined
+    }).
 
-%% @doc This node's client connections still open, of every protocol that
-%% close_all_client_connections/0 closes.
--spec local_client_connections() -> [pid()].
-local_client_connections() ->
-    Running = running_applications(),
-    lists:usort(
-        rabbit_networking:local_connections() ++
-            rabbit_networking:local_non_amqp_connections() ++
-            lists:append([
-                list_plugin_connections(App, List)
-             || {App, List} <- plugin_connection_lists(),
-                lists:member(App, Running)
-            ])
+close_local_client_connections(#{deadline := Deadline, asked := Asked0} = State0) ->
+    Now = now_ms(),
+    {Listed, Failures} = local_client_connections(),
+    Logged = log_listing_failures(Failures, maps:get(logged, State0)),
+    New = [Conn || {_Protocol, Pid} = Conn <- Listed, not maps:is_key(Pid, Asked0)],
+    ok = close_client_connections(New),
+    Asked1 = maps:merge(Asked0, maps:from_list([{Pid, {Protocol, Now}} || {Protocol, Pid} <- New])),
+    ok = kill_lingering_amqp10_readers(Asked1, Now),
+    Open = lists:usort(
+        [Pid || {_Protocol, Pid} <- Listed] ++
+            [Pid || Pid := _ <- Asked1, is_process_alive(Pid)]
+    ),
+    State1 = State0#{asked := Asked1, logged := Logged},
+    QuietSince = maps:get(quiet_since, State0),
+    case {Open, Failures} of
+        {[], []} when QuietSince =/= undefined, Now - QuietSince >= ?QUIET_MS ->
+            {map_size(Asked1), true};
+        {[], []} when Now >= Deadline ->
+            {map_size(Asked1), true};
+        {[], []} ->
+            timer:sleep(?POLL_MS),
+            State2 = State1#{quiet_since := quiet_since(QuietSince, Now)},
+            close_local_client_connections(State2);
+        _ when Now >= Deadline ->
+            log_still_open(Open, Asked1, Failures),
+            {map_size(Asked1), false};
+        _ ->
+            timer:sleep(?POLL_MS),
+            State2 = State1#{quiet_since := undefined},
+            close_local_client_connections(State2)
+    end.
+
+quiet_since(undefined, Now) -> Now;
+quiet_since(Since, _Now) -> Since.
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+%% Each failing protocol's listing is logged once per preparation.
+log_listing_failures(Failures, Logged) ->
+    lists:foldl(
+        fun({Protocol, Reason}, Acc) ->
+            case maps:is_key(Protocol, Acc) of
+                true ->
+                    Acc;
+                false ->
+                    ?LOG_WARNING(
+                        "rqm: listing ~ts client connections failed: ~tp", [Protocol, Reason]
+                    ),
+                    Acc#{Protocol => true}
+            end
+        end,
+        Logged,
+        Failures
     ).
 
+log_still_open(Open, Asked, Failures) ->
+    Counts = lists:foldl(
+        fun(Pid, Acc) ->
+            Protocol =
+                case Asked of
+                    #{Pid := {P, _}} -> P;
+                    #{} -> unknown
+                end,
+            maps:update_with(Protocol, fun(N) -> N + 1 end, 1, Acc)
+        end,
+        #{},
+        Open
+    ),
+    ?LOG_WARNING(
+        "rqm: client connections still open by protocol: ~tp; protocols not listed: ~tp",
+        [Counts, [Protocol || {Protocol, _} <- Failures]]
+    ).
+
+%% An AMQP 1.0 reader leaves rabbit_amqp10_connections as soon as it starts
+%% closing, and then waits for the client to close its socket, which a hung
+%% client never does. Killing the reader stops its connection's supervision
+%% tree, sessions included.
+kill_lingering_amqp10_readers(Asked, Now) ->
+    _ = [
+        exit(Pid, kill)
+     || Pid := {amqp10, AskedAt} <- Asked,
+        Now - AskedAt >= ?AMQP10_GRACE_MS,
+        is_process_alive(Pid)
+    ],
+    ok.
+
+%% @doc This node's client connections, of every protocol that
+%% close_local_client_connections/0 closes, and the protocols whose
+%% connections could not be listed.
+-spec local_client_connections() -> {[client_connection()], [{atom(), term()}]}.
+local_client_connections() ->
+    Running = running_applications(),
+    Results = [
+        {Protocol, list_connections(Protocol)}
+     || {App, Protocols} <- client_protocols(),
+        is_running(App, Running),
+        Protocol <- Protocols
+    ],
+    {
+        [{Protocol, Pid} || {Protocol, {ok, Pids}} <- Results, Pid <- Pids],
+        [{Protocol, Reason} || {Protocol, {error, Reason}} <- Results]
+    }.
+
+%% @doc Ask each connection to close, without waiting for it.
+-spec close_client_connections([client_connection()]) -> ok.
+close_client_connections(Connections) ->
+    lists:foreach(fun close_client_connection/1, Connections).
+
+%% The protocols each application serves. Web MQTT connections are MQTT
+%% connections, listed and closed with them.
+client_protocols() ->
+    [
+        {rabbit, [amqp091]},
+        {rabbitmq_amqp1_0, [amqp10]},
+        {rabbitmq_mqtt, [mqtt]},
+        {rabbitmq_stomp, [stomp]},
+        {rabbitmq_web_stomp, [web_stomp]},
+        {rabbitmq_stream, [stream]}
+    ].
+
+is_running(rabbit, _Running) ->
+    true;
+is_running(App, {ok, Apps}) ->
+    lists:member(App, Apps);
+is_running(App, error) ->
+    %% Every plugin is tried; one not loaded has nothing to list.
+    code:is_loaded(plugin_module(App)) =/= false.
+
 running_applications() ->
-    [App || {App, _, _} <- rabbit_misc:which_applications()].
+    try application:which_applications(?APPLICATIONS_TIMEOUT_MS) of
+        Apps -> {ok, [App || {App, _, _} <- Apps]}
+    catch
+        exit:Reason ->
+            ?LOG_WARNING(
+                "rqm: running applications not known, trying every plugin: ~tp", [Reason]
+            ),
+            error
+    end.
+
+plugin_module(rabbitmq_amqp1_0) -> rabbit_amqp1_0;
+plugin_module(rabbitmq_mqtt) -> rabbit_mqtt;
+plugin_module(rabbitmq_stomp) -> rabbit_stomp;
+plugin_module(rabbitmq_web_stomp) -> rabbit_web_stomp_listener;
+plugin_module(rabbitmq_stream) -> rabbit_stream.
 
 %% The plugins are optional and not dependencies of this one, so their
 %% functions are unknown to Dialyzer.
--dialyzer(
-    {no_unknown, [
-        plugin_connection_closers/0, plugin_connection_lists/0, close_amqp10_connections/1
-    ]}
-).
+-dialyzer({no_unknown, [list_protocol_connections/1, close_client_connection/1]}).
 
-%% How each plugin closes its client connections: the calls its handler of
-%% the maintenance_connections_closed event makes, for the plugins that have
-%% one. Each returns how many connections it asked to close.
-plugin_connection_closers() ->
-    [
-        {rabbitmq_amqp1_0, fun close_amqp10_connections/1},
-        %% Web MQTT connections too.
-        {rabbitmq_mqtt, fun(_) -> rabbit_mqtt:close_local_client_connections(queue_migration) end},
-        {rabbitmq_stomp, fun(_) -> rabbit_stomp:close_all_client_connections(?CLOSE_REASON) end},
-        {rabbitmq_web_stomp, fun(_) ->
-            rabbit_web_stomp_listener:close_all_client_connections(?CLOSE_REASON)
-        end},
-        {rabbitmq_stream, fun(_) -> close_stream_connections() end}
-    ].
-
-%% The plugins' own connection lists. MQTT, Web MQTT and stream connections
-%% are in rabbit_networking:local_non_amqp_connections/0.
-plugin_connection_lists() ->
-    [
-        {rabbitmq_amqp1_0, fun rabbit_amqp1_0:list/0},
-        {rabbitmq_stomp, fun rabbit_stomp:list/0},
-        {rabbitmq_web_stomp, fun rabbit_web_stomp_listener:list_connections/0}
-    ].
-
-close_plugin_connections(App, Close, Amqp091Pids) ->
-    try Close(Amqp091Pids) of
-        {ok, Count} -> Count
-    catch
-        Class:Reason ->
-            ?LOG_WARNING("rqm: closing ~ts client connections failed: ~tp", [App, {Class, Reason}]),
-            0
-    end.
-
-list_plugin_connections(App, List) ->
+list_connections(Protocol) ->
     try
-        List()
+        {ok, list_protocol_connections(Protocol)}
     catch
-        Class:Reason ->
-            ?LOG_WARNING("rqm: listing ~ts client connections failed: ~tp", [App, {Class, Reason}]),
-            []
+        Class:Reason -> {error, {Class, Reason}}
     end.
 
-%% rabbit_amqp1_0_reader:shutdown/2 waits for the reader with no timeout, so
-%% each is asked from its own process: one stuck reader must not stall the
-%% migration. A connection also in rabbit_connections is already closed.
-close_amqp10_connections(Amqp091Pids) ->
-    Pids = rabbit_amqp1_0:list() -- Amqp091Pids,
-    _ = [
-        spawn(fun() -> catch rabbit_amqp1_0_reader:shutdown(Pid, ?CLOSE_REASON) end)
-     || Pid <- Pids
-    ],
-    {ok, length(Pids)}.
+list_protocol_connections(amqp091) ->
+    rabbit_networking:local_connections();
+list_protocol_connections(amqp10) ->
+    rabbit_amqp1_0:list();
+list_protocol_connections(mqtt) ->
+    %% The list rabbit_mqtt:close_local_client_connections/1 closes.
+    rabbit_mqtt:local_connection_pids();
+list_protocol_connections(stomp) ->
+    ranch_connections([stomp, 'stomp/ssl'], [rabbit_stomp_reader]);
+list_protocol_connections(web_stomp) ->
+    ranch_connections(['http/web-stomp', 'https/web-stomp'], [cowboy_clear, cowboy_tls]);
+list_protocol_connections(stream) ->
+    pg_local:get_members(rabbit_stream_connections).
 
-%% As the management plugin closes a stream connection.
-close_stream_connections() ->
-    Pids = pg_local:get_members(rabbit_stream_connections),
-    _ = [Pid ! {shutdown, ?CLOSE_REASON} || Pid <- Pids],
-    {ok, length(Pids)}.
+%% The connection processes under this node's listeners of these protocols.
+%% Each ranch connection is a supervisor whose child with one of ChildIds is
+%% the connection. The listener's ranch ref is the one its listeners are
+%% suspended by. A connection supervisor that is shutting down is skipped.
+ranch_connections(Protocols, ChildIds) ->
+    lists:append([
+        connection_child(ConnSup, ChildIds)
+     || #listener{node = Node, protocol = Protocol, ip_address = Addr, port = Port} <-
+            rabbit_networking:node_client_listeners(node()),
+        Node =:= node(),
+        lists:member(Protocol, Protocols),
+        ConnSup <- ranch:procs(rabbit_networking:ranch_ref(Addr, Port), connections)
+    ]).
+
+connection_child(ConnSup, ChildIds) ->
+    try supervisor:which_children(ConnSup) of
+        Children -> [Pid || {Id, Pid, _, _} <- Children, lists:member(Id, ChildIds), is_pid(Pid)]
+    catch
+        exit:_ -> []
+    end.
+
+%% Each close is asked without waiting: the AMQP readers' shutdown calls have
+%% no timeout and Web STOMP's waits up to five seconds, so each runs in its
+%% own process, where a connection that has already gone does no harm.
+close_client_connection({amqp091, Pid}) ->
+    ?LOG_INFO("rqm: closing connection ~tp because ~tp", [Pid, ?CLOSE_REASON]),
+    _ = spawn(fun() -> catch rabbit_reader:shutdown(Pid, ?CLOSE_REASON) end),
+    ok;
+close_client_connection({amqp10, Pid}) ->
+    _ = spawn(fun() -> catch rabbit_amqp1_0_reader:shutdown(Pid, ?CLOSE_REASON) end),
+    ok;
+close_client_connection({mqtt, Pid}) ->
+    %% As the plugin closes them for maintenance: MQTT 5 clients are sent a
+    %% DISCONNECT saying the server is shutting down, and Web MQTT clients
+    %% are closed with 1001 (going away).
+    rabbit_mqtt_reader:close_connection(Pid, maintenance);
+close_client_connection({stomp, Pid}) ->
+    rabbit_stomp_reader:close_connection(Pid, ?CLOSE_REASON);
+close_client_connection({web_stomp, Pid}) ->
+    _ = spawn(fun() -> catch rabbit_web_stomp_handler:close_connection(Pid, ?CLOSE_REASON) end),
+    ok;
+close_client_connection({stream, Pid}) ->
+    %% As the management plugin closes a stream connection.
+    Pid ! {shutdown, ?CLOSE_REASON},
+    ok.
 
 %% @doc Resume previously suspended non-HTTP listeners
 %% This function resumes listeners that were suspended by suspend_non_http_listeners/0
