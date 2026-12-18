@@ -20,7 +20,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
 declare -r makefile="$script_dir/Makefile"
@@ -63,14 +63,21 @@ log_error() {
 run() {
     if (( dry_run ))
     then
-        echo -e "${yellow}DRY-RUN:${nc} $*" >&2
+        # %q quotes each argument the way it would have to be typed, so
+        # the printed command is the one that would run.
+        {
+            printf '%bDRY-RUN:%b' "$yellow" "$nc"
+            printf ' %q' "$@"
+            printf '\n'
+        } >&2
     else
         "$@"
     fi
 }
 
 # Prompt before an irreversible step unless --yes was given. Reads from
-# /dev/tty so it works even when stdin is redirected.
+# /dev/tty so it works even when stdin is redirected; require_terminal has
+# checked that it can be opened. An answer that cannot be read is a no.
 confirm() {
     local -r prompt="$1"
 
@@ -79,9 +86,24 @@ confirm() {
         return 0
     fi
 
-    local reply
+    local reply=''
     read -r -p "$prompt [y/N] " reply < /dev/tty
     [[ "$reply" == [yY] ]]
+}
+
+# confirm cannot prompt without a controlling terminal (CI, ssh without
+# -t). Check before anything changes, rather than stopping part way.
+require_terminal() {
+    if (( assume_yes )) || (( dry_run ))
+    then
+        return 0
+    fi
+
+    if ! { true < /dev/tty; } 2> /dev/null
+    then
+        log_error 'cannot read confirmations from /dev/tty; run from a terminal, or pass --yes'
+        exit 1
+    fi
 }
 
 require_tools() {
@@ -154,8 +176,9 @@ cmd_prepare() {
     local -r version="$1"
 
     validate_version "$version"
-    require_tools git sed github_changelog_generator gh
+    require_tools git sed perl github_changelog_generator gh
     require_env GITHUB_API_TOKEN
+    require_terminal
     require_clean_tree
 
     local branch
@@ -215,6 +238,7 @@ cmd_tag() {
     validate_version "$version"
     require_tools git gpg
     require_env GPG_KEY_ID
+    require_terminal
 
     local branch
     branch="$(release_branch "$version")"
@@ -309,6 +333,7 @@ cmd_publish() {
     validate_version "$version"
     require_tools gh jq
     require_env GITHUB_API_TOKEN
+    require_terminal
 
     local ez
     ez="$(ez_path "$version")"
@@ -329,7 +354,7 @@ cmd_publish() {
         create_release "$version" "$ez"
     elif [[ "$(jq -r .draft <<< "$release")" == true ]]
     then
-        publish_draft_release "$version" "$ez" "$(jq -r .body <<< "$release")"
+        publish_draft_release "$version" "$ez" "$(jq -r '.body // ""' <<< "$release")"
     else
         log_error "GitHub release $version is already published"
         exit 1
@@ -408,7 +433,12 @@ publish_draft_release() {
         local generated_notes
         generated_notes="$(gh api --method POST 'repos/{owner}/{repo}/releases/generate-notes' \
             -f tag_name="$version" --jq .body)"
-        notes="$draft_notes"$'\n\n'"$generated_notes"
+        if [[ -n "$draft_notes" ]]
+        then
+            notes="$draft_notes"$'\n\n'"$generated_notes"
+        else
+            notes="$generated_notes"
+        fi
     fi
     local -r notes
 

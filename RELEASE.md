@@ -12,7 +12,8 @@ phase produce the `.ez` archive without a separate server clone.
 * Erlang/OTP 26.x and Elixir 1.16.x in your `PATH`
 * `GITHUB_API_TOKEN` set (used by `prepare` and `publish`)
 * `GPG_KEY_ID` set to your signing key (used by `tag`)
-* `gh`, `git`, `make`, `gpg`, `sed`, and `github_changelog_generator` installed
+* `gh`, `git`, `make`, `gpg`, `sed`, `perl`, `jq`, and `github_changelog_generator`
+  installed
 
 Preview any phase without making changes using `--dry-run`; skip the
 confirmation prompts before irreversible steps with `--yes`:
