@@ -312,8 +312,6 @@ pre_migration_validation(plugin_ready_on_all_nodes, Opts) ->
     handle_check_plugin_ready_on_all_nodes(
         rqm_checks:check_plugin_ready_on_all_nodes(), Opts
     );
-pre_migration_validation(snapshot_permitted, Opts) ->
-    handle_check_snapshot_permitted(rqm_checks:check_snapshot_permitted_on_all_nodes(), Opts);
 pre_migration_validation(cluster_partitions, Opts) ->
     handle_check_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts).
 
@@ -455,7 +453,7 @@ handle_check_snapshot_not_in_progress({error, {snapshot_in_progress, Details}}, 
     {error, {snapshot_in_progress, Details}}.
 
 handle_check_plugin_ready_on_all_nodes(ok, Opts) ->
-    pre_migration_validation(snapshot_permitted, Opts);
+    pre_migration_validation(cluster_partitions, Opts);
 handle_check_plugin_ready_on_all_nodes(
     {error, {plugin_not_ready_on_nodes, BadNodes}}, _Opts
 ) ->
@@ -469,18 +467,29 @@ handle_check_plugin_ready_on_all_nodes(
     ),
     {error, {plugin_not_ready_on_nodes, BadNodes}}.
 
-handle_check_snapshot_permitted(ok, Opts) ->
-    pre_migration_validation(cluster_partitions, Opts);
+%% The last step: the dry run sends EC2 requests from every node, which count
+%% against the account's request rates, so it runs only for a start that
+%% every other step accepts (#124).
+handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
+    handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted(
-    {error, {snapshot_not_permitted_on_nodes, Nodes}} = Error, _Opts
+    {error, {snapshot_not_permitted_on_nodes, RefusedNodes}} = Error, _Nodes, _Opts
 ) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_snapshot_not_permitted_error(Nodes)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_snapshot_not_permitted_error(RefusedNodes)]),
     Error;
 handle_check_snapshot_permitted(
-    {error, {data_volume_not_found_on_nodes, NotFound}} = Error, _Opts
+    {error, {data_volume_not_found_on_nodes, NotFound}} = Error, _Nodes, _Opts
 ) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_data_volume_not_found_error(NotFound)]),
     Error.
+
+%% The dry run can take up to 30 seconds, and passes a node it cannot reach,
+%% so check again that every node is still up: the migration needs each
+%% node it is given.
+handle_recheck_cluster_partitions({ok, Nodes}, Opts) ->
+    {ok, Nodes, Opts};
+handle_recheck_cluster_partitions({error, _} = Error, Opts) ->
+    handle_check_cluster_partitions(Error, Opts).
 
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
     handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes);
@@ -497,7 +506,9 @@ handle_check_cluster_partitions({error, partitions_detected}, _Opts) ->
     {error, partitions_detected}.
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
-    {ok, Nodes, Opts};
+    handle_check_snapshot_permitted(
+        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+    );
 handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_too_many_queues_error(Details)]),
     Error;
