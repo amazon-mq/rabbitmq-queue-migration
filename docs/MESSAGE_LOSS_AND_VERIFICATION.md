@@ -40,7 +40,7 @@ The `tolerance` option on the `start` request overrides **both** directions for 
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"tolerance": 10.0}' \
   http://localhost:15672/api/queue-migration/start/%2F
 ```

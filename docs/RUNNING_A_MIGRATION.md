@@ -32,7 +32,7 @@ Add `skip_unsuitable_queues` to see what a skip-mode migration would migrate ver
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -88,7 +88,7 @@ Skip unsuitable queues and migrate the rest:
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start/%2F
 ```
@@ -97,7 +97,7 @@ Migrate in batches (useful for large vhosts), smallest queues first:
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 10, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start/%2Fmy-vhost
 ```
@@ -106,7 +106,7 @@ Migrate specific queues by name:
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"queue_names": ["orders", "payments", "notifications"]}' \
   http://localhost:15672/api/queue-migration/start/%2Fproduction
 ```
@@ -115,7 +115,7 @@ Set a tolerance for queues whose publishers use per-message TTL, and set the vho
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"tolerance": 10.0, "set_default_queue_type": "quorum"}' \
   http://localhost:15672/api/queue-migration/start/%2F
 ```

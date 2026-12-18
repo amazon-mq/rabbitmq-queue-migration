@@ -189,49 +189,49 @@ curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/start/%2F
 
 # Skip unsuitable queues
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start/%2F
 
 # Migrate only 10 queues, smallest first
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 10, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start/%2Fmy-vhost
 
 # Migrate all remaining queues (batch_size=0 means "all")
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 0}' \
   http://localhost:15672/api/queue-migration/start/%2Fmy-vhost
 
 # Migrate specific queues by name
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"queue_names": ["queue1", "queue2", "queue3"]}' \
   http://localhost:15672/api/queue-migration/start/%2Fmy-vhost
 
 # Migrate specific queues (queue_names takes precedence over batch_size)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"queue_names": ["queue1", "queue2"], "batch_size": 10}' \
   http://localhost:15672/api/queue-migration/start/%2Fmy-vhost
 
 # Allow message count tolerance for queues with per-message TTL
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"tolerance": 10.0}' \
   http://localhost:15672/api/queue-migration/start/%2F
 
 # Allow queues with a queue-level message TTL to migrate (forces tolerance to 100%)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"allow_message_ttl": true}' \
   http://localhost:15672/api/queue-migration/start/%2F
 
 # Set the vhost default queue type to quorum after a successful migration
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"set_default_queue_type": "quorum"}' \
   http://localhost:15672/api/queue-migration/start/%2F
 ```
@@ -636,13 +636,13 @@ curl -u guest:guest -X POST \
 
 # With skip mode enabled
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 
 # Check as a message-TTL-allowing migration would (queues with x-message-ttl reported suitable)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"allow_message_ttl": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -915,30 +915,50 @@ Poll the status endpoint every 5-10 seconds. Set your overall timeout from the q
 
 **Example monitoring script:**
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 
-MIGRATION_ID="$1"
-INTERVAL=5
+set -o errexit
+set -o nounset
+set -o pipefail
 
-while true; do
-  STATUS=$(curl -s -u guest:guest \
-    "http://localhost:15672/api/queue-migration/status/$MIGRATION_ID" \
-    | jq -r '.migration.status')
-
-  if [ "$STATUS" = "completed" ]; then
-    echo "Migration completed successfully"
-    exit 0
-  elif [ "$STATUS" = "failed" ] || [ "$STATUS" = "rollback_pending" ]; then
-    echo "Migration failed: $STATUS"
+if (( $# != 1 ))
+then
+    echo "Usage: $0 <migration_id>" >&2
     exit 1
-  fi
+fi
 
-  PROGRESS=$(curl -s -u guest:guest \
-    "http://localhost:15672/api/queue-migration/status/$MIGRATION_ID" \
-    | jq -r '.migration.progress_percentage')
+declare -r url="http://localhost:15672/api/queue-migration/status/$1"
+declare -ri interval=5
+declare -i http_code
 
-  echo "Progress: $PROGRESS%"
-  sleep $INTERVAL
+while true
+do
+    # -w appends the HTTP status on a line of its own, after the body.
+    response=$(curl -sS -u guest:guest -w '\n%{http_code}' "$url")
+    http_code="${response##*$'\n'}"
+    body="${response%$'\n'*}"
+
+    if (( http_code != 200 ))
+    then
+        echo "Failed with HTTP $http_code: $body" >&2
+        exit 1
+    fi
+
+    status=$(jq -r '.migration.status' <<< "$body")
+
+    if [[ "$status" == completed ]]
+    then
+        echo 'Migration completed successfully'
+        exit 0
+    elif [[ "$status" == failed ]] || [[ "$status" == rollback_pending ]]
+    then
+        echo "Migration failed: $status"
+        exit 1
+    fi
+
+    progress=$(jq -r '.migration.progress_percentage' <<< "$body")
+    echo "Progress: $progress%"
+    sleep "$interval"
 done
 ```
 

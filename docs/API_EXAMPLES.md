@@ -30,7 +30,7 @@ curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/check/%2F
 
 # Skip mode: also report which queues would be skipped and why
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
@@ -52,32 +52,32 @@ curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/start/%2F
 
 # Skip unsuitable queues and migrate the rest
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 
 # Batch: migrate 50 queues, smallest first on each node (use "largest_first" to reverse).
 # See batch_order in HTTP_API.md: the order applies per node, not vhost-wide.
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 50, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start
 
 # Specific queues by name (takes precedence over batch_size and batch_order)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"queue_names": ["queue1", "queue2", "queue3"]}' \
   http://localhost:15672/api/queue-migration/start
 
 # Allow a per-queue message count tolerance (useful with per-message TTL)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"tolerance": 10.0}' \
   http://localhost:15672/api/queue-migration/start
 
 # Allow queues with a queue-level TTL to migrate (forces tolerance to 100%)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"allow_message_ttl": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -121,13 +121,13 @@ Test with a small batch, then migrate the rest:
 ```bash
 # Step 1: Check compatibility
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 
 # Step 2: Migrate 10 queues as a test, smallest first on each node (see batch_order in HTTP_API.md)
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true, "batch_size": 10, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start
 
@@ -137,7 +137,7 @@ curl -u guest:guest \
 
 # Step 4: If successful, migrate the rest
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -148,7 +148,7 @@ Migrate a fixed number of queues per maintenance window. Migration is idempotent
 
 ```bash
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"batch_size": 100, "batch_order": "smallest_first"}' \
   http://localhost:15672/api/queue-migration/start
 ```
@@ -162,7 +162,7 @@ Wait for the interrupted migration to finish, check how it ended and continue on
 An interrupted migration does not block the next one. If a queue failed before the interrupt took effect, the migration ends `rollback_pending` instead; mark it `rollback_skipped` before Step 2:
 
 ```bash
-curl -u guest:guest -X POST -H "Content-Type: application/json" \
+curl -u guest:guest -X POST -H 'Content-Type: application/json' \
   -d '{"status": "rollback_skipped"}' \
   http://localhost:15672/api/queue-migration/status/<migration_id>
 ```
@@ -174,7 +174,7 @@ Migrate the suitable queues now, then fix and migrate the rest. See [Skip Unsuit
 ```bash
 # Step 1: Migrate with skip mode
 curl -u guest:guest -X POST \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 

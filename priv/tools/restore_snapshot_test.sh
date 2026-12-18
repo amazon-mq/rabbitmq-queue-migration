@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -12,9 +12,8 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-# Default values
-declare data_dir="/tmp/rabbitmq-test-instances"
-declare snapshot_file=""
+data_dir='/tmp/rabbitmq-test-instances'
+snapshot_file=''
 declare -i force=0
 
 show_usage() {
@@ -48,14 +47,13 @@ log_error() {
     echo "[$(date '+%H:%M:%S')] ERROR: $1" >&2
 }
 
-# Parse arguments
 while (( $# > 0 ))
 do
-    case $1 in
+    case "$1" in
         --snapshot-file)
             if (( $# < 2 ))
             then
-                log_error "--snapshot-file requires a value"
+                log_error '--snapshot-file requires a value'
                 exit 1
             fi
             snapshot_file="$2"
@@ -64,7 +62,7 @@ do
         --data-dir)
             if (( $# < 2 ))
             then
-                log_error "--data-dir requires a value"
+                log_error '--data-dir requires a value'
                 exit 1
             fi
             data_dir="$2"
@@ -80,68 +78,61 @@ do
             ;;
         *)
             log_error "Unknown option: $1"
-            echo "Use --help for usage information" >&2
+            echo 'Use --help for usage information' >&2
             exit 1
             ;;
     esac
 done
 
-# Validate required arguments
 if [[ -z "$snapshot_file" ]]
 then
-    log_error "--snapshot-file is required"
-    echo "Use --help for usage information" >&2
+    log_error '--snapshot-file is required'
+    echo 'Use --help for usage information' >&2
     exit 1
 fi
 
-# Check if snapshot file exists
 if [[ ! -f "$snapshot_file" ]]
 then
     log_error "Snapshot file does not exist: $snapshot_file"
     exit 1
 fi
 
-# Check if data directory exists
 if [[ ! -d "$data_dir" ]]
 then
     log_error "Data directory does not exist: $data_dir"
     exit 1
 fi
 
-log_info "Snapshot restoration test"
-log_info "========================="
+log_info 'Snapshot restoration test'
+log_info '========================='
 log_info "Snapshot file: $snapshot_file"
 log_info "Data directory: $data_dir"
-echo "" >&2
+echo >&2
 
-# Confirmation prompt (unless --force is used)
 if (( force == 0 ))
 then
     echo "WARNING: This will completely wipe the data directory: $data_dir" >&2
-    echo "Make sure RabbitMQ is stopped before proceeding." >&2
-    echo "" >&2
-    read -p "Are you sure you want to continue? (yes/no): " -r
-    if [[ ! $REPLY =~ ^[Yy][Ee][Ss]$ ]]
+    echo 'Make sure RabbitMQ is stopped before proceeding.' >&2
+    echo >&2
+    IFS= read -r -p 'Are you sure you want to continue? (yes/no): ' reply
+    if [[ ! "$reply" =~ ^[Yy][Ee][Ss]$ ]]
     then
-        echo "Operation cancelled." >&2
+        echo 'Operation cancelled.' >&2
         exit 0
     fi
 fi
 
-# Wipe data directory
-log_info "Wiping data directory..."
+log_info 'Wiping data directory...'
 rm -rf "${data_dir:?}"/*
 
-# Create data directory if it doesn't exist
 mkdir -p "$data_dir"
 
-# Extract snapshot
-log_info "Extracting snapshot archive..."
+log_info 'Extracting snapshot archive...'
 if tar -xzf "$snapshot_file" -C "$data_dir"
 then
-    log_info "Snapshot restoration complete!"
-    log_info "You can now start RabbitMQ to test the restored state."
+    log_info 'Snapshot restoration complete!'
+    log_info 'You can now start RabbitMQ to test the restored state.'
 else
-    log_error "Failed to extract snapshot archive"
+    log_error 'Failed to extract snapshot archive'
     exit 1
 fi
