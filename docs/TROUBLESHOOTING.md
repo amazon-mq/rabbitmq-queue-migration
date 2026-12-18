@@ -305,7 +305,9 @@ curl -u guest:guest http://localhost:15672/api/shovels
 
 #### 1. Shovel Creation Failed
 
-**Log Message:** `Failed to create shovel: noproc`
+**Log Messages:**
+- `rqm: exception creating shovel <name>: <reason>, retrying (N attempts left)`
+- `rqm: failed to create shovel <name> after all retries`
 
 **Cause:** A race condition in `mirrored_supervisor:child/2` causes a `badmatch` exception during shovel cleanup. If this occurs frequently enough, the shovel supervisor exceeds its restart intensity and stops, preventing new shovels from being created.
 
@@ -345,7 +347,7 @@ The migration is reported this way only while every cluster node is running and 
 
 **Symptom:** Shovels created but no message transfer
 
-**Solution:** Check network connectivity between nodes, confirm the AMQP port (5672) is reachable, and review firewall rules.
+**Solution:** Check network connectivity between the cluster nodes, including the inter-node (distribution) ports, and review firewall rules. Migration shovels use direct connections inside the broker (`amqp:///<URL-encoded vhost>`, for example `amqp:///%2F`), not the AMQP port. The plugin suspends every listener except the HTTP(S) and clustering listeners for the whole migration, so a closed AMQP port 5672 is expected while a migration runs.
 
 ---
 
@@ -403,11 +405,24 @@ curl -u guest:guest \
 
 **Recovery:**
 ```bash
+# Repeat until the overall status reports "not_running". An interrupted
+# migration holds the migration lock until it has fully finished, and a start
+# before then is refused with 400.
+curl -u guest:guest \
+  http://localhost:15672/api/queue-migration/status
+
+# Do not continue if the migration ended "rollback_pending": a queue that was
+# in flight can still fail after an interrupt. See Rollback and Recovery below.
+curl -u guest:guest \
+  http://localhost:15672/api/queue-migration/status/<migration_id>
+
 # Start new migration for remaining queues
 # Idempotency ensures already-migrated queues are skipped
 curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
 ```
+
+If the migration ended `rollback_pending` instead, see [Rollback and Recovery](#rollback-and-recovery).
 
 ---
 

@@ -158,6 +158,12 @@ The current pattern is error-prone. A better approach:
 
 ### List-Based Validation Chain
 
+> **This sketch is incomplete.** It shows the shape of the chain, not a drop-in replacement. Implemented as written, it would change behavior in three ways, so a refactor must carry these over from the current `handle_check_*` functions:
+>
+> - **Skip mode:** the `queue_sync` and `queue_suitability` funs return `{error, ...}` for bad queues, which ends the chain. The current handlers add those queues with `opts_add_unsuitable_queues/2` and carry on when `skip_unsuitable_queues` is set.
+> - **Error translation and logging:** the current handlers translate `{error, disabled}`, `{error, {imbalanced, _}}` and `{error, {unsynchronized_queues, _}}` into the forms `rqm_mgmt` reports, and log these failures. Untranslated, `disabled` and `{imbalanced, _}` would lose their specific messages, and `rqm_mgmt`'s `unsynchronized_queues` clause would try to encode the list of `#unsuitable_queue{}` records as JSON and fail, so a start would get a `500`.
+> - **`allow_message_ttl`:** the `queue_suitability` fun passes only `queue_names`, so queues with a queue-level message TTL would be reported unsuitable even when the option is set.
+
 ```erlang
 validation_checks() ->
     [
