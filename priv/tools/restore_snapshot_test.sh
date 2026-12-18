@@ -12,25 +12,32 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-data_dir='/tmp/rabbitmq-test-instances'
+data_dir=''
 snapshot_file=''
 declare -i force=0
 
 show_usage() {
     cat << EOF
-Usage: $0 --snapshot-file <path> [--data-dir <path>] [--force]
+Usage: $0 --snapshot-file <path> --data-dir <path> [--force]
 
 Restore a RabbitMQ snapshot archive for testing migration recovery.
 This script assumes RabbitMQ is already stopped and will not start it.
 
 Options:
   --snapshot-file <path>  Path to the snapshot tar.gz file (required)
-  --data-dir <path>       RabbitMQ data directory (default: /tmp/rabbitmq-test-instances)
+  --data-dir <path>       The node's data directory, as rabbit:data_dir() returns
+                          it (required)
   --force                 Skip confirmation prompt
   -h, --help             Show this help message
 
+The snapshot archive holds the contents of one node's data directory, so
+--data-dir must be that node's data directory, not a directory that holds
+several nodes. Its contents are deleted before the archive is extracted.
+
 Example:
-  $0 --snapshot-file /tmp/rabbitmq_migration_snapshots/rabbit@node1-vhost1-1234567890.tar.gz
+  $0 \\
+    --snapshot-file /tmp/rabbitmq_migration_snapshots/2025-12-21T17:30:00Z/rabbit@node1.tar.gz \\
+    --data-dir /tmp/rabbitmq-test-instances/rabbit@node1/mnesia/rabbit@node1
 
 Testing workflow:
   1. Stop RabbitMQ manually
@@ -91,6 +98,13 @@ then
     exit 1
 fi
 
+if [[ -z "$data_dir" ]]
+then
+    log_error '--data-dir is required'
+    echo 'Use --help for usage information' >&2
+    exit 1
+fi
+
 if [[ ! -f "$snapshot_file" ]]
 then
     log_error "Snapshot file does not exist: $snapshot_file"
@@ -100,6 +114,14 @@ fi
 if [[ ! -d "$data_dir" ]]
 then
     log_error "Data directory does not exist: $data_dir"
+    exit 1
+fi
+
+# Read the whole archive before anything is deleted, so that a corrupt or
+# truncated archive leaves the data directory as it is.
+if ! tar -tzf "$snapshot_file" > /dev/null
+then
+    log_error "Cannot read snapshot archive: $snapshot_file"
     exit 1
 fi
 
