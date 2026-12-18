@@ -114,7 +114,7 @@ then
     echo "WARNING: This will completely wipe the data directory: $data_dir" >&2
     echo 'Make sure RabbitMQ is stopped before proceeding.' >&2
     echo >&2
-    read -r -p 'Are you sure you want to continue? (yes/no): ' reply
+    IFS= read -r -p 'Are you sure you want to continue? (yes/no): ' reply
     if [[ ! "$reply" =~ ^[Yy][Ee][Ss]$ ]]
     then
         echo 'Operation cancelled.' >&2
