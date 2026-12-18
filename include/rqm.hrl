@@ -63,6 +63,10 @@
 -define(INIT_RETRY_ATTEMPTS, 10).
 -define(INIT_RETRY_INTERVAL_MS, ?THIRTY_SECONDS_MS).
 
+%% persistent_term key under which rqm_app records a failed start at broker
+%% boot, read by rqm_init_state:start_failure_detail/0 (#341)
+-define(START_FAILURE_KEY, {rqm_app, start_failure}).
+
 -define(DEFAULT_EBS_VOLUME_DEVICE, "/dev/sdh").
 
 %% Records for tracking migration progress
