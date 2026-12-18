@@ -181,6 +181,9 @@ make --file integration-test.mk rabbitmq-queue-migration-plugin
 make --directory test/integration start-cluster
 ```
 
+The copy step does nothing if `test/integration/docker/rabbitmq_queue_migration.ez`
+already exists, so remove that file after rebuilding the plugin.
+
 ### Run Test Against Existing Cluster
 
 Build the test jar, then run a scenario in a subshell so that your shell
