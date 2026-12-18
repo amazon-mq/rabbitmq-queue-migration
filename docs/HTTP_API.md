@@ -50,7 +50,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 }
 ```
 
-For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots, and only once `rabbitmqctl await_startup` has returned on that node: before then the call can fail, or return `{error,invalid_migration_id}` for a valid id. It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
+For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots, and only once the plugin is ready on that node: `rabbitmqctl await_startup` has succeeded and `rabbitmqctl eval 'rqm_init_state:status().'` prints `ready` (see Plugin Initialization in the troubleshooting guide). Before then the call can fail, or return `{error,invalid_migration_id}` for a valid id. It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
 
 ```bash
 rabbitmqctl eval 'rqm:mark_rollback_completed(<<"ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz">>).'
