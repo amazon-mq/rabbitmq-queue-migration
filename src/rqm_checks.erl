@@ -288,8 +288,8 @@ exclude_skipped(Queues, UnsuitableQueues) ->
     [Q || Q <- Queues, not sets:is_element(amqqueue:get_name(Q), Skipped)].
 
 %% @doc The most queues a run, or a node's share of it, migrates:
-%% queue_names overrides batch_size.
--spec batch_limit(all | pos_integer(), undefined | [binary()]) -> all | pos_integer().
+%% queue_names overrides batch_size. A node's share can be 0.
+-spec batch_limit(all | non_neg_integer(), undefined | [binary()]) -> all | non_neg_integer().
 batch_limit(_BatchSize, QueueNames) when is_list(QueueNames) ->
     all;
 batch_limit(BatchSize, undefined) ->
@@ -967,9 +967,10 @@ check_eligible_queue_count(
 %% @doc Check that the number of queues this run will migrate is within
 %% max_queues_for_migration. EligibleCount excludes skipped queues. A run
 %% migrates at most batch_size queues, unless queue_names is given, which
-%% overrides batch_size. This is an upper bound: each node migrates at most
-%% its share of batch_size, so a run whose queue leaders are uneven can move
-%% fewer queues than counted here, and the check errs towards rejecting it.
+%% overrides batch_size. This is an upper bound: the coordinator gives a
+%% node's unused share of batch_size to the nodes that lead more queues, so a
+%% run migrates the smaller of batch_size and the eligible count, but queues
+%% that go away after the check, such as auto-delete queues, are not migrated.
 %% The limit applies to the run, so skipping queues cannot get past it;
 %% batch_size or queue_names can.
 -spec check_queue_count(non_neg_integer(), all | pos_integer(), undefined | [binary()]) ->

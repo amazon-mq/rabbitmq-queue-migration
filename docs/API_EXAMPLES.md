@@ -56,7 +56,8 @@ curl -u guest:guest -X POST \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/start
 
-# Batch: migrate the 50 smallest queues (use "largest_first" to reverse)
+# Batch: migrate 50 queues, smallest first on each node (use "largest_first" to reverse).
+# See batch_order in HTTP_API.md: the order applies per node, not vhost-wide.
 curl -u guest:guest -X POST \
   -H "Content-Type: application/json" \
   -d '{"batch_size": 50, "batch_order": "smallest_first"}' \
@@ -124,7 +125,7 @@ curl -u guest:guest -X POST \
   -d '{"skip_unsuitable_queues": true}' \
   http://localhost:15672/api/queue-migration/check/%2F
 
-# Step 2: Migrate 10 smallest queues as a test
+# Step 2: Migrate 10 queues as a test, smallest first on each node (see batch_order in HTTP_API.md)
 curl -u guest:guest -X POST \
   -H "Content-Type: application/json" \
   -d '{"skip_unsuitable_queues": true, "batch_size": 10, "batch_order": "smallest_first"}' \
