@@ -267,6 +267,8 @@
 
     % HTTP API authorization tests
     requires_admin_test/1,
+    cors_preflight_allowed_methods_test/1,
+    cors_preflight_answers_every_route_test/1,
 
     % Shovel start verification tests
     verify_started_accepts_starting_shovel_test/1,
@@ -420,6 +422,7 @@ all() ->
         {group, ebs_snapshot_tags},
         {group, ebs_snapshot_errors},
         {group, http_authorization},
+        {group, cors_preflight},
         {group, shovel_verification},
         {group, eligible_queue_count},
         {group, migration_queue_scope},
@@ -658,6 +661,11 @@ groups() ->
         ]},
         {http_authorization, [parallel], [
             requires_admin_test
+        ]},
+        %% Not parallel: the tests set the management plugin's CORS origins.
+        {cors_preflight, [], [
+            cors_preflight_allowed_methods_test,
+            cors_preflight_answers_every_route_test
         ]},
         %% Not parallel: meck replaces modules node-wide.
         {shovel_verification, [], [
@@ -2518,6 +2526,48 @@ mock_connections(Conns, Opts) ->
     ok = meck:new(pg_local, [passthrough, no_link]),
     ok = meck:expect(pg_local, get_members, fun(rabbit_stream_connections) -> Get(stream) end),
     ok.
+%% The management plugin builds a CORS preflight's Access-Control-Allow-Methods
+%% from allowed_methods(undefined, undefined) (#256).
+cors_preflight_allowed_methods_test(_Config) ->
+    ?assertEqual(
+        {[<<"GET">>, <<"HEAD">>, <<"OPTIONS">>, <<"POST">>], undefined, undefined},
+        rqm_mgmt:allowed_methods(undefined, undefined)
+    ).
+
+%% A preflight to any of the plugin's routes from an allowed origin gets
+%% the CORS headers from init/2 instead of crashing it (#256).
+cors_preflight_answers_every_route_test(_Config) ->
+    Origin = <<"https://ui.example">>,
+    Previous = application:get_env(rabbitmq_management, cors_allow_origins),
+    ok = application:set_env(rabbitmq_management, cors_allow_origins, [binary_to_list(Origin)]),
+    try
+        [
+            begin
+                Req = #{
+                    method => <<"OPTIONS">>,
+                    headers => #{<<"origin">> => Origin}
+                },
+                {cowboy_rest, Req1, {EndpointType, _}} = rqm_mgmt:init(Req, [EndpointType]),
+                ?assertEqual(
+                    {EndpointType, Origin, <<"GET, HEAD, OPTIONS, POST">>},
+                    {
+                        EndpointType,
+                        cowboy_req:resp_header(<<"access-control-allow-origin">>, Req1),
+                        iolist_to_binary(
+                            cowboy_req:resp_header(<<"access-control-allow-methods">>, Req1)
+                        )
+                    }
+                )
+            end
+         || {_Path, rqm_mgmt, [EndpointType]} <- rqm_mgmt:dispatcher()
+        ],
+        ok
+    after
+        case Previous of
+            {ok, Value} -> application:set_env(rabbitmq_management, cors_allow_origins, Value);
+            undefined -> application:unset_env(rabbitmq_management, cors_allow_origins)
+        end
+    end.
 
 %% Shovel start verification tests
 

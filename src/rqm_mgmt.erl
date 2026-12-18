@@ -109,6 +109,18 @@ content_types_accepted(ReqData, {EndpointType, Context}) ->
 content_types_provided(ReqData, {EndpointType, Context}) ->
     {[{<<"application/json">>, to_json}], ReqData, {EndpointType, Context}}.
 
+%% With CORS enabled, the management plugin answers a preflight OPTIONS from
+%% init/2, before cowboy_rest runs, by calling allowed_methods(undefined,
+%% undefined) for the Access-Control-Allow-Methods header (#256). Answer with
+%% every method any of the plugin's routes allows.
+allowed_methods(undefined, undefined) ->
+    Methods = lists:usort(
+        lists:append([
+            element(1, allowed_methods(undefined, {EndpointType, #context{}}))
+         || {_Path, ?MODULE, [EndpointType]} <- dispatcher()
+        ])
+    ),
+    {Methods, undefined, undefined};
 allowed_methods(ReqData, {EndpointType, Context}) when
     EndpointType =:= check;
     EndpointType =:= check_all_vhosts
