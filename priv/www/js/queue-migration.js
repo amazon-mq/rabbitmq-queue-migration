@@ -25,6 +25,9 @@ dispatcher_add(function(sammy) {
             return false;
         }
         var requestBody = rqm_migration_options();
+        if (requestBody === null) {
+            return false;
+        }
 
         rqm_with_req('POST', '/queue-migration/check/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(resp) {
             var data = JSON.parse(resp.responseText);
@@ -169,9 +172,14 @@ $(document).ready(function() {
         }
     });
 
-    // Restore state after any render (use MutationObserver to detect DOM changes)
+    // Restore state when the form is rendered (use MutationObserver to detect
+    // DOM changes). Restore each rendered form only once: the management UI's
+    // periodic refresh also changes the DOM, and restoring again would
+    // overwrite a value being typed, which is saved only on change.
     var observer = new MutationObserver(function() {
-        if ($('#migration-vhost').length > 0) {
+        var vhostSelect = $('#migration-vhost');
+        if (vhostSelect.length > 0 && !vhostSelect.data('rqm-restored')) {
+            vhostSelect.data('rqm-restored', true);
             var savedMode = localStorage.getItem('rqm_batch_mode') || 'limited';
             var savedSize = localStorage.getItem('rqm_batch_size') || '10';
             var savedVhost = localStorage.getItem('rqm_vhost');
@@ -187,10 +195,10 @@ $(document).ready(function() {
                 $('#batch_limited').prop('checked', true);
             }
             $('#batch_size').val(savedSize);
-            // With no saved vhost, select / if it is listed. Otherwise select
-            // no vhost, so that checking or starting asks the user to pick one
-            // rather than using a vhost they did not choose: a saved vhost may
-            // have been deleted since, and so may /.
+            // Select the saved vhost, or / when none is saved, if it is listed.
+            // Otherwise select no vhost, so that checking or starting asks the
+            // user to pick one rather than using a vhost they did not choose:
+            // a saved vhost may have been deleted since, and so may /.
             var wantedVhost = savedVhost === null ? '/' : savedVhost;
             var vhostOption = $('#migration-vhost').find('option').filter(function() {
                 return this.value === wantedVhost;
@@ -254,7 +262,10 @@ function rqm_selected_vhost() {
 }
 
 // The options a migration start sends. The compatibility check sends the
-// same ones, so it passes or fails as the start would.
+// same ones, so it passes or fails as the start would. Returns null after
+// telling the user when a limited batch has no valid size, or the tolerance
+// cannot be read: leaving either out would apply a default the user did not
+// choose, and no batch_size migrates every queue.
 function rqm_migration_options() {
     var requestBody = {};
     if ($('#skip_unsuitable_queues').is(':checked')) {
@@ -264,14 +275,25 @@ function rqm_migration_options() {
         requestBody.allow_message_ttl = true;
     }
     if ($('#batch_limited').is(':checked')) {
-        var batchSize = parseInt($('#batch_size').val(), 10);
-        if (!isNaN(batchSize) && batchSize > 0) {
-            requestBody.batch_size = batchSize;
+        var batchSizeText = String($('#batch_size').val() || '').trim();
+        var batchSize = parseInt(batchSizeText, 10);
+        if (!/^[0-9]+$/.test(batchSizeText) || batchSize < 1) {
+            show_popup('warn', 'Batch Size must be a whole number of at least 1, or select All.');
+            return null;
         }
+        requestBody.batch_size = batchSize;
     }
     var batchOrder = $('#batch_order').val();
     if (batchOrder) {
         requestBody.batch_order = batchOrder;
+    }
+    // A number input reports text it cannot parse as an empty value, which
+    // would otherwise mean "use the server's tolerance".
+    var toleranceInput = $('#tolerance').get(0);
+    if (toleranceInput && !toleranceInput.disabled &&
+        toleranceInput.validity && toleranceInput.validity.badInput) {
+        show_popup('warn', 'Message Count Tolerance must be a number from 0 to 100, or empty.');
+        return null;
     }
     var tolerance = parseFloat($('#tolerance').val());
     if (!$('#tolerance').prop('disabled') && !isNaN(tolerance) && tolerance >= 0 && tolerance <= 100) {
@@ -290,6 +312,9 @@ $(document).on('click', '#start-migration-btn', function() {
         return;
     }
     var requestBody = rqm_migration_options();
+    if (requestBody === null) {
+        return;
+    }
 
     rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(vhost), JSON.stringify(requestBody), function(req) {
         var data = null;
