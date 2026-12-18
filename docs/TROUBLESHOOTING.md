@@ -729,6 +729,7 @@ A restore returns the cluster to the moment this migration run started, after it
    ```
    Or run this on a cluster node; it returns `{ok,changed}`:
    ```bash
+   rabbitmqctl await_startup
    rabbitmqctl eval 'rqm:mark_rollback_completed(<<"<migration_id>">>).'
    ```
 5. **Fix the issue that caused failure**
