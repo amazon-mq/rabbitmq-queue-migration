@@ -9,6 +9,7 @@
     check_shovel_plugin/0,
     check_khepri_disabled/0,
     check_no_rollback_pending/0,
+    check_no_rollback_pending/1,
     check_relaxed_checks_setting/0,
     check_leader_balance/2,
     check_leader_balance/3,
@@ -22,6 +23,7 @@
     cluster_check_results/0,
     check_snapshot_not_in_progress/0,
     check_cluster_partitions/0,
+    orphans_detectable/1,
     check_plugin_ready_on_all_nodes/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
@@ -93,19 +95,60 @@ check_khepri_disabled() ->
 %% rollback_completed (restored) or rollback_skipped (kept as it is). The error
 %% lists every one, most recent first, as {Id, VHost, HasSnapshots}, where
 %% HasSnapshots says whether the migration recorded snapshots to restore from.
--spec check_no_rollback_pending() ->
-    ok | {error, {rollback_pending, [{term(), rabbit_types:vhost(), boolean()}]}}.
-check_no_rollback_pending() ->
+%%
+%% A migration left in_progress while no migration runs lost its coordinator,
+%% for example to a node crash, and is refused the same way: its snapshots can
+%% still be restored (#246). The caller passes whether it holds the migration
+%% lock. If it does, no migration can be running, so every in_progress record
+%% is left over; if not, in_progress records are left over only while no
+%% migration holds the lock. These are reported, as
+%% {orphaned_in_progress, Migrations}, only when no migration is
+%% rollback_pending.
+-type unresolved_migration() :: {term(), rabbit_types:vhost(), boolean()}.
+-spec check_no_rollback_pending(boolean()) ->
+    ok
+    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}.
+check_no_rollback_pending(LockHeld) ->
     case rqm_db:get_rollback_pending_migrations() of
+        [] ->
+            check_no_orphaned_in_progress(LockHeld);
+        Migrations ->
+            {error, {rollback_pending, unresolved_migrations(Migrations)}}
+    end.
+
+%% For callers that do not hold the migration lock, such as /check.
+-spec check_no_rollback_pending() ->
+    ok
+    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}.
+check_no_rollback_pending() ->
+    check_no_rollback_pending(false).
+
+check_no_orphaned_in_progress(LockHeld) ->
+    case rqm_db:get_in_progress_migrations() of
         [] ->
             ok;
         Migrations ->
-            {error,
-                {rollback_pending, [
-                    {Id, VHost, rqm_util:has_restorable_snapshots(Snapshots)}
-                 || #queue_migration{id = Id, vhost = VHost, snapshots = Snapshots} <- Migrations
-                ]}}
+            case orphans_detectable(LockHeld) of
+                true -> {error, {orphaned_in_progress, unresolved_migrations(Migrations)}};
+                false -> ok
+            end
     end.
+
+%% A migration is only known to have lost its coordinator when nothing runs
+%% and every cluster node is up and connected: across a partition, or while a
+%% node is down, the coordinator may be alive on the far side, holding a lock
+%% this side cannot see. A start is refused then anyway, by
+%% check_cluster_partitions/0.
+-spec orphans_detectable(boolean()) -> boolean().
+orphans_detectable(LockHeld) ->
+    (LockHeld orelse rqm:status() =:= {ok, not_running}) andalso
+        element(1, ?MODULE:check_cluster_partitions()) =:= ok.
+
+unresolved_migrations(Migrations) ->
+    [
+        {Id, VHost, rqm_util:has_restorable_snapshots(Snapshots)}
+     || #queue_migration{id = Id, vhost = VHost, snapshots = Snapshots} <- Migrations
+    ].
 
 %% @doc Check if quorum_relaxed_checks_on_redeclaration is enabled.
 %% This setting is required for queue migration to work properly as it allows
@@ -1160,6 +1203,8 @@ format_validation_error({error, khepri_enabled}) ->
     >>;
 format_validation_error({error, {rollback_pending, Migrations}}) ->
     format_rollback_pending_error(Migrations);
+format_validation_error({error, {orphaned_in_progress, Migrations}}) ->
+    format_orphaned_in_progress_error(Migrations);
 format_validation_error({error, nodes_down}) ->
     <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>;
 format_validation_error({error, nodes_not_booted}) ->
@@ -1245,7 +1290,34 @@ format_validation_error({error, Other}) ->
 %% restore is suggested only for a migration that recorded snapshots, whatever
 %% the snapshot mode is now.
 format_rollback_pending_error(Migrations) ->
-    Names = lists:join(
+    Names = migration_names(Migrations),
+    AnySnapshots = lists:any(fun({_, _, HasSnapshots}) -> HasSnapshots end, Migrations),
+    rqm_util:unicode_format(
+        "~b earlier migration(s) are rollback_pending: ~ts. Before starting another migration, "
+        "mark each one rollback_skipped to keep the cluster as it is~ts.",
+        [length(Migrations), Names, rollback_pending_restore_advice(AnySnapshots)]
+    ).
+
+%% A migration left unfinished whose coordinator is gone, for example after
+%% a node crash (#246). The other nodes may still be migrating the queues
+%% they were given, so the message does not say that nothing runs.
+format_orphaned_in_progress_error(Migrations) ->
+    AnySnapshots = lists:any(fun({_, _, HasSnapshots}) -> HasSnapshots end, Migrations),
+    rqm_util:unicode_format(
+        "~b earlier migration(s) did not finish, because their coordinator stopped: ~ts. "
+        "Other nodes may still be migrating the queues they were given. Before starting "
+        "another migration, mark each one rollback_skipped to keep the cluster as it is~ts. "
+        "See Coordinator Stopped in the plugin's troubleshooting guide for what to check "
+        "after marking it.",
+        [
+            length(Migrations),
+            migration_names(Migrations),
+            rollback_pending_restore_advice(AnySnapshots)
+        ]
+    ).
+
+migration_names(Migrations) ->
+    lists:join(
         "; ",
         [
             [
@@ -1257,12 +1329,6 @@ format_rollback_pending_error(Migrations) ->
             ]
          || {Id, VHost, HasSnapshots} <- Migrations
         ]
-    ),
-    AnySnapshots = lists:any(fun({_, _, HasSnapshots}) -> HasSnapshots end, Migrations),
-    rqm_util:unicode_format(
-        "~b earlier migration(s) are rollback_pending: ~ts. Before starting another migration, "
-        "mark each one rollback_skipped to keep the cluster as it is~ts.",
-        [length(Migrations), Names, rollback_pending_restore_advice(AnySnapshots)]
     ).
 
 snapshots_note(true) -> "";

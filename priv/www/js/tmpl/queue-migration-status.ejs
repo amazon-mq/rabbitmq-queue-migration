@@ -162,7 +162,7 @@ SPDX-License-Identifier: Apache-2.0
               </td>
               <td>
                 <button type="button" onclick="window.location.hash='#/queue-migration/status/<%= queue_migration_status.migrations[i].id %>'" style="display: inline-block; margin-right: 5px;">View Details</button>
-                <% if (user_administrator && queue_migration_status.migrations[i].status === 'in_progress') { %>
+                <% if (user_administrator && migrationInProgress && queue_migration_status.migrations[i].status === 'in_progress') { %>
                   <button type="button" class="interrupt-migration-btn" data-migration-id="<%= queue_migration_status.migrations[i].id %>" style="display: inline-block;">Interrupt</button>
                 <% } %>
               </td>

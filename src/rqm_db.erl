@@ -54,7 +54,9 @@
     get_queue_migration_status/1,
     queue_migration_exists/1,
     get_rollback_pending_migration/0,
-    get_rollback_pending_migrations/0
+    get_rollback_pending_migrations/0,
+    get_in_progress_migrations/0,
+    is_unfinished/1
 ]).
 
 %% General queue operations
@@ -607,6 +609,30 @@ get_rollback_pending_migrations() ->
         fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
         mnesia:dirty_match_object(queue_migration, Pattern)
     ).
+
+%% @doc Every migration with in_progress status, most recent first
+%% Migrations whose coordinator never finished them: in_progress, or
+%% interrupted before the coordinator wrote completed_at (#246). Newest first.
+-spec get_in_progress_migrations() -> [#queue_migration{}].
+get_in_progress_migrations() ->
+    InProgress = mnesia:dirty_match_object(
+        queue_migration, #queue_migration{status = in_progress, _ = '_'}
+    ),
+    Interrupted = mnesia:dirty_match_object(
+        queue_migration, #queue_migration{status = interrupted, completed_at = undefined, _ = '_'}
+    ),
+    lists:sort(
+        fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
+        InProgress ++ Interrupted
+    ).
+
+-spec is_unfinished(#queue_migration{}) -> boolean().
+is_unfinished(#queue_migration{status = in_progress}) ->
+    true;
+is_unfinished(#queue_migration{status = interrupted, completed_at = undefined}) ->
+    true;
+is_unfinished(#queue_migration{}) ->
+    false.
 
 %% Store original queue metadata for rollback
 -spec store_original_queue_metadata(#resource{}, term(), term(), term()) ->

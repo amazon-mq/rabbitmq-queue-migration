@@ -10,6 +10,7 @@
 -include_lib("kernel/include/file.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include("rqm.hrl").
+-include_lib("rabbitmq_management_agent/include/rabbit_mgmt_records.hrl").
 
 %% The TagSpecification the plugin sends for the mocked data volume, tagged
 %% Name=my-cluster and Team=t.
@@ -318,6 +319,8 @@
     transition_of_missing_migration_test/1,
     rollback_skipped_ends_rollback_pending_test/1,
     rollback_pending_blocks_start_test/1,
+    orphaned_in_progress_blocks_start_test/1,
+    orphaned_migration_detail_test/1,
     rollback_pending_error_names_migration_test/1,
     start_refused_while_rollback_pending_test/1,
     status_endpoint_marks_rollback_test/1,
@@ -680,6 +683,8 @@ groups() ->
             transition_of_missing_migration_test,
             rollback_skipped_ends_rollback_pending_test,
             rollback_pending_blocks_start_test,
+            orphaned_in_progress_blocks_start_test,
+            orphaned_migration_detail_test,
             status_endpoint_marks_rollback_test,
             rollback_pending_advice_follows_recorded_snapshots_test,
             count_update_waits_for_other_writer_test,
@@ -4374,6 +4379,8 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
             ?assertEqual({error, in_progress}, Start)
     after 0 -> ct:fail(checks_not_run)
     end,
+    %% It checks for left-over migrations knowing it holds the lock (#246).
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
     ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
     Holder = hold_migration_lock(),
     try
@@ -4572,7 +4579,7 @@ mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
     ok = meck:expect(rqm_checks, check_shovel_plugin, 0, ok),
     ok = meck:expect(rqm_checks, check_khepri_disabled, 0, ok),
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, 0, ok),
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, ok),
     ok = meck:expect(rqm_checks, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
@@ -4685,6 +4692,20 @@ failed_queue_without_record_test(_Config) ->
 %%--------------------------------------------------------------------
 %% Migration record updates (#178)
 %%--------------------------------------------------------------------
+
+%% Whether every cluster node is up and connected, for the checks that report
+%% a migration whose coordinator is gone.
+cluster_healthy(Healthy) ->
+    case catch meck:new(rqm_checks, [passthrough, no_link]) of
+        ok -> ok;
+        {'EXIT', {{already_started, _}, _}} -> ok
+    end,
+    Result =
+        case Healthy of
+            true -> {ok, [node()]};
+            false -> {error, nodes_down}
+        end,
+    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, Result).
 
 new_migration(Name) ->
     Id = {Name, erlang:unique_integer([positive])},
@@ -4889,6 +4910,91 @@ rollback_pending_blocks_start_test(_Config) ->
     ],
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()).
 
+%% A migration left in_progress while no migration runs lost its coordinator.
+%% A start, which holds the migration lock while it is checked, is refused
+%% and told which; /check, which does not hold it, reports it only while no
+%% migration runs. Rollback_pending migrations are reported first (#246).
+orphaned_in_progress_blocks_start_test(_Config) ->
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    %% An interrupt the coordinator finished is not left over.
+    Finished = new_migration(finished),
+    {ok, _} = rqm_db:update_migration_completed(Finished, interrupted),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    Orphaned = new_migration(orphaned),
+    Orphans = {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
+    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending()),
+    %% While a node is down or partitioned, the coordinator may be running on
+    %% the other side.
+    cluster_healthy(false),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    cluster_healthy(true),
+    %% So is one interrupted before its coordinator finished it.
+    {ok, _} = rqm_db:update_migration_status(Orphaned, interrupted),
+    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    {ok, _} = rqm_db:update_migration_status(Orphaned, in_progress),
+    %% While a migration runs, /check cannot tell its record from a left-over one.
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    Pending = new_migration(pending_too),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
+    ?assertEqual(
+        {error, {rollback_pending, [{Pending, <<"/">>, false}]}},
+        rqm_checks:check_no_rollback_pending(true)
+    ),
+    [
+        {ok, changed, _} = rqm_db:transition_migration_status(
+            M, [rollback_pending, in_progress], rollback_skipped
+        )
+     || M <- [Pending, Orphaned]
+    ],
+    [
+        {ok, changed, _} = rqm_db:transition_migration_status(
+            M, [interrupted], rollback_completed
+        )
+     || M <- [Finished]
+    ],
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    Message = rqm_checks:format_validation_error(
+        {error, {orphaned_in_progress, [{{1700000000000, 'rabbit@node1'}, <<"orders">>, true}]}}
+    ),
+    Has = fun(Part) -> binary:match(Message, Part) =/= nomatch end,
+    ?assert(Has(<<"1 earlier migration(s) did not finish, because their coordinator stopped">>)),
+    ?assert(Has(<<"orders">>)),
+    ?assert(Has(<<"mark each one rollback_skipped">>)),
+    ?assert(Has(<<"restore the cluster from its snapshots">>)).
+
+%% A migration's details say whether it is left in_progress with no
+%% migration running, so the page offers Skip rather than waiting (#246).
+orphaned_migration_detail_test(_Config) ->
+    ok = meck:new(rqm, [passthrough, no_link]),
+    Id = real_id_migration('detail@host'),
+    Detail = fun() ->
+        Context = #context{impl = {migration_id, Id}},
+        {Json, _, _} = rqm_mgmt:to_json(req, {status_detail, Context}),
+        maps:get(<<"migration">>, rabbit_json:decode(Json))
+    end,
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
+    ?assertMatch(#{<<"status">> := <<"in_progress">>, <<"orphaned">> := true}, Detail()),
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ?assertMatch(#{<<"orphaned">> := false}, Detail()),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(false),
+    ?assertMatch(#{<<"orphaned">> := false}, Detail()),
+    cluster_healthy(true),
+    {ok, _} = rqm_db:update_migration_status(Id, interrupted),
+    ?assertMatch(#{<<"status">> := <<"interrupted">>, <<"orphaned">> := true}, Detail()),
+    {ok, _} = rqm_db:update_migration_completed(Id, interrupted),
+    ?assertMatch(#{<<"orphaned">> := false}, Detail()),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    ?assertMatch(#{<<"status">> := <<"rollback_pending">>, <<"orphaned">> := false}, Detail()).
+
 %% The status endpoint's handler: each body's 200, repeat and 409 replies.
 status_endpoint_marks_rollback_test(_Config) ->
     ok = meck:new(cowboy_req, [passthrough, no_link]),
@@ -4897,6 +5003,7 @@ status_endpoint_marks_rollback_test(_Config) ->
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
     Post = fun(Id, Status) ->
         Req = #{body => rabbit_json:encode(#{status => Status})},
         Reply =
@@ -4925,14 +5032,39 @@ status_endpoint_marks_rollback_test(_Config) ->
     ?assertMatch(
         {409, #{<<"status">> := <<"rollback_completed">>}}, Post(Done, <<"rollback_skipped">>)
     ),
-    %% A record restored from a snapshot is in_progress: it can be marked
-    %% rolled back, but its rollback cannot be skipped.
+    %% A record restored from a snapshot is in_progress, and can be marked
+    %% rolled back.
     Restored = {erlang:system_time(millisecond), 'restored@host'},
     {ok, _} = rqm_db:create_migration(Restored, <<"/">>, os:timestamp(), false, 0, undefined),
-    ?assertMatch(
-        {409, #{<<"status">> := <<"in_progress">>}}, Post(Restored, <<"rollback_skipped">>)
-    ),
     ?assertMatch({200, #{<<"updated">> := true}}, Post(Restored, <<"rollback_completed">>)),
+    %% One left in_progress or interrupted while no migration runs can have
+    %% its rollback skipped (#246).
+    Orphaned = {erlang:system_time(millisecond), 'orphaned@host'},
+    {ok, _} = rqm_db:create_migration(Orphaned, <<"/">>, os:timestamp(), false, 0, undefined),
+    %% Not while a node is down or partitioned: the coordinator may be running
+    %% on the other side.
+    cluster_healthy(false),
+    {409, #{<<"reason">> := DownReason}} = Post(Orphaned, <<"rollback_skipped">>),
+    ?assertNotEqual(nomatch, binary:match(DownReason, <<"not every cluster node">>)),
+    ?assertEqual(in_progress, migration_status(Orphaned)),
+    cluster_healthy(true),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Orphaned, <<"rollback_skipped">>)),
+    ?assertEqual(rollback_skipped, migration_status(Orphaned)),
+    Interrupted = {erlang:system_time(millisecond), 'interrupted@host'},
+    {ok, _} = rqm_db:create_migration(Interrupted, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:update_migration_status(Interrupted, interrupted),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Interrupted, <<"rollback_skipped">>)),
+    Completed = {erlang:system_time(millisecond), 'completed@host'},
+    {ok, _} = rqm_db:create_migration(Completed, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:update_migration_status(Completed, completed),
+    {409, #{<<"reason">> := CompletedReason}} = Post(Completed, <<"rollback_skipped">>),
+    ?assertEqual(
+        <<
+            "The migration is completed. Only a migration that is rollback_pending, in_progress "
+            "or interrupted can be marked rollback_skipped."
+        >>,
+        CompletedReason
+    ),
     %% While a migration runs, nothing is marked.
     ok = meck:expect(rqm, status, 0, {ok, in_progress}),
     Running = Pending("running"),
@@ -4998,10 +5130,11 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
 start_refused_while_rollback_pending_test(_Config) ->
     mock_validation_chain(),
     Pending = {rollback_pending, [{{1, node()}, <<"/">>, true}]},
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, 0, {error, Pending}),
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, {error, Pending}),
     ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
     ?assertEqual(1, meck:num_calls(rqm_checks, check_khepri_disabled, 0)),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, 0)),
+    %% The start holds the migration lock while it is checked.
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
     ?assertEqual(0, meck:num_calls(rqm_checks, check_relaxed_checks_setting, 0)).
 
 rollback_completed_after_pending_test(_Config) ->
