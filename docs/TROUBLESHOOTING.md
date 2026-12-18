@@ -317,7 +317,7 @@ The plugin exhausted its retry budget without ever loading its tables, or failed
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
 2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`.
-3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[error] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure.
+3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[error] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
 4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` points to the broker log. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 **Recovery:** Once the underlying issue is resolved (peer replicas are reachable, schema is consistent, etc.), retry initialisation by running:
@@ -388,6 +388,8 @@ The first line is also logged for handled queue failures; the reason after it id
 **Cause:** The node coordinating the migration was restarted or crashed while it ran, so its record was never finished. The other nodes may still be migrating the queues they were given, and the lost node's shovels can be restarted on another node, so its queues can keep changing after it stopped.
 
 The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
+
+Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version).
 
 **Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.
 

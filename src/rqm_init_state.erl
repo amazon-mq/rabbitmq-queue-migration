@@ -23,6 +23,14 @@
 %% incoming message and is therefore unreliable in the presence of
 %% management-UI polling for status).
 %%
+%% Each attempt, once the tables are ready, also runs the one-time fix of
+%% migrations left unfinished by an earlier plugin version
+%% (rqm_db:fail_unfinished_from_earlier_version/0), before the plugin reports
+%% `ready`, so no migration can start on this node until the fix has run on
+%% the cluster. Later starts find its marker and change nothing. A fix that
+%% fails is retried like a failed schema setup, and the plugin stays
+%% `initializing`, then `failed`; the broker keeps running either way.
+%%
 %% Recovery from `failed` is by `rabbitmq-plugins disable
 %% rabbitmq_queue_migration` followed by `rabbitmq-plugins enable
 %% rabbitmq_queue_migration`. There is no in-process retry endpoint.
@@ -143,7 +151,7 @@ handle_cast(_Msg, State) ->
 handle_info(?ATTEMPT_MSG, State = #state{status = initializing, attempts = N}) when
     N < ?INIT_RETRY_ATTEMPTS
 ->
-    case try_setup_schema() of
+    case setup() of
         ok ->
             ?LOG_INFO(
                 "rqm: tables ready (attempt ~tp/~tp)",
@@ -196,6 +204,41 @@ schedule_next_attempt() ->
     erlang:send_after(?INIT_RETRY_INTERVAL_MS, self(), ?ATTEMPT_MSG),
     ok.
 
+setup() ->
+    case try_setup_schema() of
+        ok -> fail_unfinished_from_earlier_version();
+        {error, _} = Error -> Error
+    end.
+
+fail_unfinished_from_earlier_version() ->
+    Result =
+        try
+            rqm_db:fail_unfinished_from_earlier_version()
+        catch
+            _:Reason0 -> {error, Reason0}
+        end,
+    case Result of
+        {ok, already_done} ->
+            ok;
+        {ok, {failed, []}} ->
+            ?LOG_INFO("rqm: no migration was left unfinished by an earlier plugin version"),
+            ok;
+        {ok, {failed, Ids}} ->
+            ?LOG_WARNING(
+                "rqm: marked failed ~b migration(s) left unfinished by an earlier plugin "
+                "version: ~ts",
+                [length(Ids), lists:join(", ", [format_id(Id) || Id <- Ids])]
+            ),
+            ok;
+        {error, Reason} ->
+            {error, {earlier_version_fix_failed, Reason}}
+    end.
+
+format_id({_, _} = Id) ->
+    rqm_util:format_migration_id(Id);
+format_id(Id) ->
+    io_lib:format("~tp", [Id]).
+
 try_setup_schema() ->
     try
         ?LOG_DEBUG("rqm: setting up schema"),
@@ -211,6 +254,12 @@ try_setup_schema() ->
                 {attributes, record_info(fields, queue_migration_status)},
                 {disc_copies, [node()]},
                 {type, ordered_set}
+            ]},
+            {queue_migration_meta, [
+                {record_name, queue_migration_meta},
+                {attributes, record_info(fields, queue_migration_meta)},
+                {disc_copies, [node()]},
+                {type, set}
             ]}
         ],
         lists:foreach(
@@ -226,7 +275,7 @@ try_setup_schema() ->
             end,
             Tables
         ),
-        TableNames = [queue_migration, queue_migration_status],
+        TableNames = [queue_migration, queue_migration_status, queue_migration_meta],
         ok = rabbit_table:wait(TableNames)
     catch
         _:Reason ->

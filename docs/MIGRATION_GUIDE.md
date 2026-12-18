@@ -13,6 +13,7 @@ This guide explains how the RabbitMQ Queue Migration Plugin works, including the
 5. [Automatic Argument Conversion](#automatic-argument-conversion)
 6. [Policy Applicability After Migration](#policy-applicability-after-migration)
 7. [Client Redeclaration After Migration](#client-redeclaration-after-migration)
+8. [Upgrading the Plugin](#upgrading-the-plugin)
 
 ---
 
@@ -240,6 +241,30 @@ For a migrated queue (now `quorum`), redeclaration behaves as follows:
 | no `x-queue-type` | `406 PRECONDITION_FAILED` | succeeds |
 | `x-queue-type: quorum` | succeeds | succeeds |
 | `x-queue-type: classic` | succeeds (relaxed checks) | succeeds (relaxed checks) |
+
+---
+
+## Upgrading the Plugin
+
+**Never upgrade the plugin while a migration is running or while a rollback is pending.** Before an upgrade, wait until `GET /api/queue-migration/status` reports `not_running`, and resolve every `rollback_pending` migration: mark it `rollback_skipped`, or restore the cluster from its snapshots and mark it `rollback_completed` (see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery)). Then upgrade every node before starting another migration; migrations in a mixed-version cluster are not supported.
+
+### One-time fix of records left by an earlier version
+
+Starting with 2.2.0, a start is refused while any migration record is `in_progress`, or `interrupted` without a completion time, and no migration is running (see [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped)). Earlier versions do not refuse a start for such a record, so a cluster upgraded from one can hold records that version never finished, for example the record restored from a migration's own snapshots after a rollback, or one whose coordinator stopped.
+
+So the first time 2.2.0 or later starts on a cluster, the plugin marks each of those records `failed` before it reports itself ready on any node. The plugin cannot tell whether the cluster was restored from such a migration's snapshots, so it does not mark it `rollback_completed` or `rollback_skipped`. It records in its own Mnesia table, on every node, that the fix has run, and does not run it again, on any node, after a restart or a plugin disable and enable: a record left `in_progress` after that has really lost its coordinator, and keeps refusing starts. The fix runs once on a fresh install too, finding nothing to change.
+
+A record the fix changed is `failed`, its completion time is when the fix ran, and its `error` starts with:
+
+```
+Left in_progress by an earlier plugin version, which did not finish it. Marked failed when version 2.2.0 first started on this cluster.
+```
+
+(`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs. Check each of those migrations' queues as for [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery) if you do not know how it ended.
+
+`rollback_pending` records are not changed: each one still needs an operator to decide whether to restore the cluster from its snapshots, and refuses starts until it is marked.
+
+If the fix fails, for example because a table is not available, the plugin logs it as a failed setup attempt (`{earlier_version_fix_failed, ...}`), stays `initializing` and retries, then reports `failed` like any other setup failure (see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization)). The broker keeps running.
 
 ---
 
