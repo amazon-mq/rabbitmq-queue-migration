@@ -179,25 +179,7 @@ curl -u guest:guest -X POST \
 
 **Cause:** Migration was manually interrupted
 
-**Resolution:**
-```bash
-# Repeat until the overall status reports "not_running". An interrupted
-# migration holds the migration lock until it has fully finished, and a start
-# before then is refused with 400.
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status
-
-# Do not continue if the migration ended "rollback_pending": a queue that was
-# in flight can still fail after an interrupt. See Rollback and Recovery in
-# TROUBLESHOOTING.md.
-curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status/<migration_id>
-
-# Start new migration
-# Already-completed queues will be skipped automatically
-curl -u guest:guest -X POST \
-  http://localhost:15672/api/queue-migration/start
-```
+**Resolution:** start a new migration with the same vhost and options as the interrupted one, including `skip_unsuitable_queues`: without it, the start is refused while unsuitable queues remain. Already-completed queues are skipped automatically. Use the script in [Migration Interrupted](TROUBLESHOOTING.md#migration-interrupted), with `start_body` set to the interrupted migration's full request body; that section says how to recover its options from the broker log, and what a repeated `batch_size` does.
 
 ---
 
