@@ -208,6 +208,7 @@
     app_start_survives_sup_ignore_test/1,
     app_start_survives_raise_test/1,
     app_start_fails_after_boot_test/1,
+    local_readiness_reports_unavailable_test/1,
     application_starts_when_sup_fails_test/1,
     rollback_hint_only_after_queue_migration_failure_test/1,
     kept_preparation_snapshots_are_named_test/1,
@@ -665,6 +666,7 @@ groups() ->
             app_start_survives_sup_ignore_test,
             app_start_survives_raise_test,
             app_start_fails_after_boot_test,
+            local_readiness_reports_unavailable_test,
             application_starts_when_sup_fails_test
         ]},
         {ebs_snapshot_tags, [parallel], [
@@ -8726,6 +8728,27 @@ application_starts_when_sup_fails_test(_Config) ->
         _ = application:stop(App),
         _ = application:unload(App)
     end.
+
+%% With the local init-state server not running, as after a failed start
+%% at boot, the readiness check reports the node `unavailable` instead of
+%% exiting, so a start is refused with its usual error and hint (#341).
+local_readiness_reports_unavailable_test(_Config) ->
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ?assertEqual(undefined, whereis(rqm_init_state)),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), unavailable}]}},
+    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    Text = rqm_checks:format_validation_error(NotReady),
+    ?assertNotEqual(nomatch, string:find(Text, atom_to_list(node()))),
+    %% So does a server that does not answer in time.
+    ok = meck:new(rqm_init_state, [no_link]),
+    ok = meck:expect(rqm_init_state, status, fun() ->
+        exit({timeout, {gen_server, call, [rqm_init_state, status]}})
+    end),
+    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    %% Other exits still propagate.
+    ok = meck:expect(rqm_init_state, status, fun() -> exit(boom) end),
+    ?assertExit(boom, rqm_checks:check_plugin_ready_on_all_nodes()).
 
 mock_broker_booting(Booting) ->
     case lists:member(rabbit, meck:mocked()) of

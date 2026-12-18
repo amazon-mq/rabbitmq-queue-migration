@@ -215,6 +215,8 @@ rabbitmq-plugins enable rabbitmq_queue_migration
 
 For nodes reporting `{rpc_error, _}`, investigate cluster connectivity and node health before retrying. Errors of this shape commonly indicate a partial network partition or an overloaded node. One that contains `noproc` usually means the plugin failed to start on that node at broker boot: see [While `unavailable`](#while-unavailable).
 
+The node that checks the others reports itself `unavailable` when its own plugin did not answer: usually because it failed to start at broker boot (see [While `unavailable`](#while-unavailable)), or, briefly, because a setup attempt was running.
+
 See [Plugin Initialization](#plugin-initialization) for the full lifecycle of `initializing` and `failed` states.
 
 ---
