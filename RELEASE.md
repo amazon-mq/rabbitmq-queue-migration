@@ -16,7 +16,9 @@ phase produce the `.ez` archive without a separate server clone.
   installed
 
 Preview any phase without making changes using `--dry-run`; skip the
-confirmation prompts before irreversible steps with `--yes`:
+confirmation prompts before irreversible steps with `--yes`. `prepare`, `tag`
+and `publish` read their prompts from the terminal, so without one (CI, `ssh`
+without `-t`) they stop before changing anything unless `--yes` is given:
 
 ```
 ./release.sh --dry-run prepare 1.2.1

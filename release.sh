@@ -64,7 +64,8 @@ run() {
     if (( dry_run ))
     then
         # %q quotes each argument the way it would have to be typed, so
-        # the printed command is the one that would run.
+        # the printed command is the one that would run. Environment
+        # assignments before `run` (the changelog token) are not printed.
         {
             printf '%bDRY-RUN:%b' "$yellow" "$nc"
             printf ' %q' "$@"
@@ -87,7 +88,12 @@ confirm() {
     fi
 
     local reply=''
-    read -r -p "$prompt [y/N] " reply < /dev/tty
+    if ! read -r -p "$prompt [y/N] " reply < /dev/tty
+    then
+        # End the prompt line, which read leaves open at EOF.
+        printf '\n' >&2
+        return 1
+    fi
     [[ "$reply" == [yY] ]]
 }
 
