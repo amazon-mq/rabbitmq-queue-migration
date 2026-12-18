@@ -41,6 +41,7 @@
     update_queue_status_progress/3,
     update_queue_status_completed/2,
     update_queue_status_failed/6,
+    fail_unfinished_queue/3,
     get_queue_status/2,
     get_queue_statuses_for_migration/1,
     store_original_queue_metadata/4
@@ -446,24 +447,7 @@ update_queue_status_completed(Resource, MigrationId) ->
 update_queue_status_failed(
     Resource, MigrationId, StartedAt, TotalMessages, MigratedMessages, ErrorDetails
 ) ->
-    ErrorMsg =
-        case ErrorDetails of
-            {_Class, {shovel_timeout, ExpectedCount, CurrentCounts}, _Stack} ->
-                SrcCount = maps:get(src_count, CurrentCounts, 0),
-                DestCount = maps:get(dest_count, CurrentCounts, 0),
-                rqm_util:unicode_format(
-                    "Shovel timeout: expected ~w messages, found ~w in source + ~w in destination",
-                    [ExpectedCount, SrcCount, DestCount]
-                );
-            {Class, Reason, _Stack} ->
-                rqm_util:unicode_format("~ts: ~tp", [Class, Reason]);
-            {timeout, Details} ->
-                rqm_util:unicode_format("Timeout: ~p", [Details]);
-            {queue_not_found, Details} ->
-                rqm_util:unicode_format("Queue not found: ~p", [Details]);
-            Other ->
-                rqm_util:unicode_format("Migration failed: ~p", [Other])
-        end,
+    ErrorMsg = queue_error_text(ErrorDetails),
     %% Update the existing record, so the queue keeps its original arguments
     %% and bindings, its message counts, including the migrated count that
     %% verification measured, and its start time when the caller does not know
@@ -495,6 +479,54 @@ update_queue_status_failed(
     },
     ok = mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
+
+%% @doc Marks the queue's record failed with ErrorDetails, as
+%% update_queue_status_failed/6 does, but only if the queue is still pending
+%% or in progress, checked in the same transaction: a queue that has ended
+%% meanwhile keeps its status.
+-spec fail_unfinished_queue(#resource{}, term(), term()) ->
+    {ok, failed | not_unfinished} | {error, term()}.
+fail_unfinished_queue(Resource, MigrationId, ErrorDetails) ->
+    ErrorMsg = queue_error_text(ErrorDetails),
+    Key = {Resource, MigrationId},
+    Fail = fun() ->
+        case mnesia:read(queue_migration_status, Key, write) of
+            [#queue_migration_status{status = S} = Status] when
+                S =:= pending; S =:= in_progress
+            ->
+                ok = mnesia:write(Status#queue_migration_status{
+                    completed_at = os:timestamp(), status = failed, error = ErrorMsg
+                }),
+                failed;
+            _ ->
+                not_unfinished
+        end
+    end,
+    case mnesia:transaction(Fail) of
+        {atomic, Result} -> {ok, Result};
+        {aborted, Reason} -> {error, Reason}
+    end.
+
+queue_error_text(ErrorDetails) ->
+    case ErrorDetails of
+        {_Class, {shovel_timeout, ExpectedCount, CurrentCounts}, _Stack} ->
+            SrcCount = maps:get(src_count, CurrentCounts, 0),
+            DestCount = maps:get(dest_count, CurrentCounts, 0),
+            rqm_util:unicode_format(
+                "Shovel timeout: expected ~w messages, found ~w in source + ~w in destination",
+                [ExpectedCount, SrcCount, DestCount]
+            );
+        {Class, Reason, _Stack} ->
+            rqm_util:unicode_format("~ts: ~tp", [Class, Reason]);
+        {timeout, Details} ->
+            rqm_util:unicode_format("Timeout: ~p", [Details]);
+        {queue_not_found, Details} ->
+            rqm_util:unicode_format("Queue not found: ~p", [Details]);
+        {node_lost, Node} ->
+            rqm_util:unicode_format("Node ~ts was lost during the migration", [Node]);
+        Other ->
+            rqm_util:unicode_format("Migration failed: ~p", [Other])
+    end.
 
 %% @doc Get queue status by resource and migration ID
 -spec get_queue_status(#resource{}, term()) -> {ok, #queue_migration_status{}} | {error, not_found}.

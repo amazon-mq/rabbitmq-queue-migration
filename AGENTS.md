@@ -240,6 +240,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Gatherer Pattern**: Coordinates completion across all cluster nodes
 - **ERPC Communication**: Uses `erpc:call/4` for inter-node communication
 
+- **Lost nodes after dispatch** (#234, #287): `start_node_watch/2` watches each node for `nodedown`, for an exit of its `rqm_worker_pool` (as with `stop_app`) or no pool running when the watch starts, and for an abnormal exit of its dispatch process, which `spawn_dispatch/3` starts from the watch so that it is monitored from its start. Each node is reported once to the count and per-queue gatherers. Each dispatch reports its queue list before it starts its queues, and reports a failure to both gatherers. On the first loss, `fail_lost_node/5` marks the migration `failed` first, so that the other nodes' queued queues abort. Every node not connected is then taken as lost too. Their unfinished queues are marked `failed` with `{node_lost, Node}`, in one transaction per queue (`rqm_db:fail_unfinished_queue/3`). A queue belongs to the node that reported it, or, if none did, to the node that leads it. Their migration shovels are cleared, and it raises without waiting for the other nodes. The snapshots are kept. The post-migration restore wait is bounded too (`RESTORE_WAIT_MS`). It ignores a node lost after it reported. A node that misses the restore is told through `coordinator_done/1`, and its guard resumes it
+
 ### Database Operations
 
 - **Storage**: Mnesia distributed database with disc_copies
@@ -350,9 +352,11 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 
 **Key Functions:**
 - `suspend/1` - Suspend non-HTTP listeners for `{Coordinator, MigrationId}`; refuses an older migration than one already seen, or an ended coordinator
-- `release/1`, `release_coordinator/1` - Stop watching once the migration restored the listeners itself
-- `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches, counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget (the pool's workers outlive it and may still run it), unless it starts
-- `work_begin/1`, `work_done/1` - Count a dispatch; `work_begin/1` refuses a dispatch from a lost coordinator. The resume waits until no work is counted
+- `release/1` - Stop watching once the migration restored the listeners itself
+- `coordinator_done/1` - The failure path, and a restore that did not reach every node, tell each node that migration `{Coordinator, MigrationId}` has ended: the node resumes what it suspended for it once its own work ends, and refuses later suspensions and dispatches for it. If the node holds no suspension (one that raised part way, or a guard restarted), or no guard runs, it resumes every non-HTTP listener at once, unless draining. A suspension held for another live migration is left alone. It also stops counting tasks of an exited pool that have not started
+- `owns/1` - Whether the guard resumes, or has resumed, the suspension with a token; the late-preparation cleanup resumes a node itself only if not
+- `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches (`{error, no_pool}` if none runs), counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget (the pool's workers outlive it and may still run it), unless it starts
+- `work_begin/1`, `work_done/1` - Count a dispatch for `{Coordinator, MigrationId}`; `work_begin/1` refuses a dispatch for a migration whose coordinator is lost or has ended it. The resume waits until no work is counted
 
 **Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.
 

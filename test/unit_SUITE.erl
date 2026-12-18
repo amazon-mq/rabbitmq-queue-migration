@@ -26,6 +26,40 @@
 
 %% Common Test callbacks
 -export([
+    count_wait_reports_lost_node_test/1,
+    count_wait_reports_failed_dispatch_test/1,
+    queue_wait_reports_lost_node_test/1,
+    lost_node_queue_of_live_node_kept_test/1,
+    lost_node_queue_ended_meanwhile_kept_test/1,
+    two_lost_nodes_test/1,
+    dispatch_raise_after_count_reports_failure_test/1,
+    dispatch_refused_reports_failed_dispatch_test/1,
+    watch_reports_missing_pool_test/1,
+    watch_reports_each_node_once_test/1,
+    restore_wait_ignores_reported_lost_node_test/1,
+    restore_wait_counts_late_report_test/1,
+    restore_wait_reports_missing_results_test/1,
+    restore_wait_stops_gatherer_on_error_test/1,
+    restore_task_reports_exit_test/1,
+    dispatch_failed_error_text_test/1,
+    guard_resumes_raised_suspend_on_done_test/1,
+    guard_done_leaves_other_suspension_test/1,
+    guard_done_drops_stranded_tasks_test/1,
+    late_preparation_resumed_when_guard_does_not_own_test/1,
+    late_preparation_resumed_without_guard_token_test/1,
+    guard_resumes_orphaned_on_stop_test/1,
+    lost_node_queues_from_its_report_test/1,
+    lost_node_queues_without_its_report_test/1,
+    lost_node_fails_migration_test/1,
+    watch_reports_exited_pool_test/1,
+    watch_reports_failed_dispatch_test/1,
+    watch_ignores_finished_dispatch_test/1,
+    dispatch_raise_reports_failure_test/1,
+    restore_wait_ends_on_lost_node_test/1,
+    restore_wait_is_bounded_test/1,
+    restore_wait_raises_on_error_test/1,
+    end_migration_resumes_through_guard_test/1,
+    node_lost_error_text_test/1,
     all/0,
     groups/0,
     init_per_suite/1,
@@ -143,12 +177,14 @@
     guard_refuses_older_migration_test/1,
     guard_refuses_ended_coordinator_test/1,
     guard_refuses_work_only_for_lost_coordinator_test/1,
-    guard_release_coordinator_test/1,
+    guard_coordinator_done_test/1,
+    coordinator_done_without_guard_test/1,
     guard_keeps_suspension_on_lost_connection_test/1,
     guard_resumes_after_coordinator_unreachable_test/1,
     guard_skips_resume_while_draining_test/1,
     guard_resumes_each_listener_test/1,
     restore_releases_guard_test/1,
+    late_preparation_left_to_guard_test/1,
     dispatch_refused_after_coordinator_lost_test/1,
     dispatch_holds_listeners_test/1,
     reported_node_down_waits_for_others_test/1,
@@ -348,6 +384,7 @@
 all() ->
     [
         {group, listener_guard},
+        {group, lost_node},
         {group, base64url_encoding},
         {group, base64url_decoding},
         {group, roundtrip_tests},
@@ -387,6 +424,36 @@ groups() ->
             open_connections_of_every_protocol_test,
             wait_for_connections_to_close_test
         ]},
+        {lost_node, [], [
+            count_wait_reports_lost_node_test,
+            count_wait_reports_failed_dispatch_test,
+            queue_wait_reports_lost_node_test,
+            lost_node_queues_from_its_report_test,
+            lost_node_queues_without_its_report_test,
+            lost_node_fails_migration_test,
+            watch_reports_exited_pool_test,
+            watch_reports_failed_dispatch_test,
+            watch_ignores_finished_dispatch_test,
+            dispatch_raise_reports_failure_test,
+            restore_wait_ends_on_lost_node_test,
+            restore_wait_is_bounded_test,
+            restore_wait_raises_on_error_test,
+            end_migration_resumes_through_guard_test,
+            node_lost_error_text_test,
+            lost_node_queue_of_live_node_kept_test,
+            lost_node_queue_ended_meanwhile_kept_test,
+            two_lost_nodes_test,
+            dispatch_raise_after_count_reports_failure_test,
+            dispatch_refused_reports_failed_dispatch_test,
+            watch_reports_missing_pool_test,
+            watch_reports_each_node_once_test,
+            restore_wait_ignores_reported_lost_node_test,
+            restore_wait_counts_late_report_test,
+            restore_wait_reports_missing_results_test,
+            restore_wait_stops_gatherer_on_error_test,
+            restore_task_reports_exit_test,
+            dispatch_failed_error_text_test
+        ]},
         {listener_guard, [], [
             guard_resumes_when_coordinator_lost_test,
             guard_waits_for_local_work_test,
@@ -403,12 +470,20 @@ groups() ->
             guard_refuses_older_migration_test,
             guard_refuses_ended_coordinator_test,
             guard_refuses_work_only_for_lost_coordinator_test,
-            guard_release_coordinator_test,
+            guard_coordinator_done_test,
+            coordinator_done_without_guard_test,
             guard_keeps_suspension_on_lost_connection_test,
             guard_resumes_after_coordinator_unreachable_test,
             guard_skips_resume_while_draining_test,
             guard_resumes_each_listener_test,
             restore_releases_guard_test,
+            late_preparation_left_to_guard_test,
+            guard_resumes_raised_suspend_on_done_test,
+            guard_done_leaves_other_suspension_test,
+            guard_done_drops_stranded_tasks_test,
+            late_preparation_resumed_when_guard_does_not_own_test,
+            late_preparation_resumed_without_guard_token_test,
+            guard_resumes_orphaned_on_stop_test,
             dispatch_refused_after_coordinator_lost_test,
             dispatch_holds_listeners_test
         ]},
@@ -5749,6 +5824,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
     %% The lost node's task forked and will never finish.
     ok = rqm_gatherer:fork(Gatherer),
     Lost = 'rqm_lost_node@nowhere',
+    Pool = fake_pool(rqm_config:worker_pool_name()),
     Watch = rqm:start_node_watch(Gatherer, [node(), Lost]),
     try
         ?assertEqual(
@@ -5759,6 +5835,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
         )
     after
         rqm:stop_node_watch(Watch),
+        stop_fake_pool(Pool),
         %% End the cleanup, which would otherwise hold its lock while it
         %% waits for the lost node.
         ok = rqm_gatherer:finish(Gatherer)
@@ -6054,10 +6131,12 @@ guard_waits_for_local_work_test(_Config) ->
         {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
         ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
         Task = next_task(),
-        {ok, Dispatch} = rqm_listener_guard:work_begin(Coordinator),
+        {ok, Dispatch} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed(),
-        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator)),
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:work_begin({Coordinator, migration_id(1)})
+        ),
         ok = rqm_listener_guard:work_done(Dispatch),
         assert_not_resumed(),
         Runner = run_task(Task),
@@ -6144,7 +6223,7 @@ guard_drops_work_of_exited_process_test(_Config) ->
         Runner = run_task(next_task()),
         Self = self(),
         Dispatch = spawn(fun() ->
-            {ok, _} = rqm_listener_guard:work_begin(Coordinator),
+            {ok, _} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
             Self ! dispatching,
             receive
                 go -> ok
@@ -6199,12 +6278,12 @@ wait_until(Fun, N) ->
             wait_until(Fun, N - 1)
     end.
 
-%% A task submitted while no pool is running is not counted, since it will
-%% not run.
+%% A task submitted while no pool is running is refused and not counted,
+%% since it would not run.
 guard_ignores_task_without_pool_test(_Config) ->
     Guard = start_listener_guard(),
     try
-        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        ?assertEqual({error, no_pool}, rqm_listener_guard:submit(rqm_test_pool, waiting_task())),
         ?assertEqual(0, rqm_listener_guard:work_count())
     after
         stop_listener_guard(Guard)
@@ -6322,7 +6401,9 @@ guard_refuses_older_migration_test(_Config) ->
             rqm_listener_guard:suspend({Old, migration_id(1)})
         ),
         ?assertEqual(1, meck:num_calls(rqm_util, suspend_each_non_http_listener, [])),
-        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Old)),
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:work_begin({Old, migration_id(1)})
+        ),
         ok = stop_coordinator(Old),
         assert_not_resumed(),
         ok = stop_coordinator(New),
@@ -6342,7 +6423,9 @@ guard_refuses_ended_coordinator_test(_Config) ->
             rqm_listener_guard:suspend({Coordinator, migration_id(1)})
         ),
         ?assertEqual(0, meck:num_calls(rqm_util, suspend_each_non_http_listener, [])),
-        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:work_begin({Coordinator, migration_id(1)})
+        )
     after
         stop_listener_guard(Guard)
     end.
@@ -6353,33 +6436,68 @@ guard_refuses_work_only_for_lost_coordinator_test(_Config) ->
     Guard = start_listener_guard(),
     try
         Coordinator = coordinator(),
-        {ok, T1} = rqm_listener_guard:work_begin(Coordinator),
+        {ok, T1} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
         ok = rqm_listener_guard:work_done(T1),
         {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
-        {ok, T2} = rqm_listener_guard:work_begin(Coordinator),
+        {ok, T2} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
         ok = rqm_listener_guard:work_done(T2),
         ok = stop_coordinator(Coordinator),
         assert_resumed([l1]),
-        ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(Coordinator))
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:work_begin({Coordinator, migration_id(1)})
+        )
     after
         stop_listener_guard(Guard)
     end.
 
-%% A failed migration that resumed the listeners itself releases the guard,
-%% so they are not resumed again when the coordinator ends.
-guard_release_coordinator_test(_Config) ->
+%% A failed migration tells each node it has ended: the node resumes the
+%% listeners it suspended for it once its own work ends, and refuses a later
+%% suspension or dispatch for it, but not for another migration from the
+%% same process (#234).
+guard_coordinator_done_test(_Config) ->
     Guard = start_listener_guard(),
     try
         Coordinator = coordinator(),
         {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
-        Other = coordinator(),
-        ok = rqm_listener_guard:release_coordinator(Other),
-        ok = stop_coordinator(Other),
-        ok = rqm_listener_guard:release_coordinator(Coordinator),
+        {ok, Ticket} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:coordinator_done({Coordinator, migration_id(0)}),
+        ok = rqm_listener_guard:coordinator_done({Coordinator, migration_id(1)}),
+        assert_not_resumed(),
+        ok = rqm_listener_guard:work_done(Ticket),
+        assert_resumed([l1]),
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:suspend({Coordinator, migration_id(1)})
+        ),
+        ?assertEqual(
+            {error, coordinator_lost},
+            rqm_listener_guard:work_begin({Coordinator, migration_id(1)})
+        ),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(2)}),
+        {ok, Next} = rqm_listener_guard:work_begin({Coordinator, migration_id(2)}),
+        ok = rqm_listener_guard:work_done(Next),
+        ok = rqm_listener_guard:coordinator_done({Coordinator, migration_id(3)}),
+        ?assertEqual(
+            {error, coordinator_lost}, rqm_listener_guard:suspend({Coordinator, migration_id(3)})
+        ),
         ok = stop_coordinator(Coordinator),
-        assert_not_resumed()
+        assert_resumed([l1])
     after
         stop_listener_guard(Guard)
+    end.
+
+%% With no guard running, a failed migration resumes the node's listeners at
+%% once, as before the guard.
+coordinator_done_without_guard_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, resume_all_non_http_listeners, fun() ->
+        Self ! resumed_all,
+        {ok, []}
+    end),
+    ok = rqm_listener_guard:coordinator_done({self(), migration_id(1)}),
+    receive
+        resumed_all -> ok
+    after 0 -> ct:fail(not_resumed)
     end.
 
 %% A lost connection to a coordinator that is still running does not resume
@@ -6478,12 +6596,169 @@ restore_releases_guard_test(_Config) ->
                 }
             }
         },
-        {ok, _} = rqm:resume_preparation_listeners(State),
+        #{node() := #{connection_preparation_state := ConnectionState}} = State,
+        {ok, _} = rqm:restore_connection_listeners(ConnectionState),
         assert_resumed([l1]),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed()
     after
         stop_listener_guard(Guard)
+    end.
+
+late_state(Token) ->
+    #{
+        node() => #{
+            connection_preparation_state => #{
+                node => node(),
+                vhost => <<"/">>,
+                suspended_listeners => [l1],
+                guard_token => Token
+            }
+        }
+    }.
+
+%% A node that prepared after its migration failed, and whose guard resumed
+%% it, is not resumed a second time by the cleanup (#234).
+late_preparation_left_to_guard_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:coordinator_done({Coordinator, migration_id(1)}),
+        assert_resumed([l1]),
+        ?assertEqual(
+            {ok, #{resumed_by => rqm_listener_guard}},
+            rqm:resume_preparation_listeners(late_state(Token))
+        ),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A suspension the guard still holds for a live migration, which it would
+%% not resume, is resumed by the cleanup, and released.
+late_preparation_resumed_when_guard_does_not_own_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        {ok, _} = rqm:resume_preparation_listeners(late_state(Token)),
+        assert_resumed([l1]),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A suspension the guard does not know, as after it restarted, is resumed
+%% by the cleanup.
+late_preparation_resumed_without_guard_token_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        {ok, _} = rqm:resume_preparation_listeners(late_state(make_ref())),
+        assert_resumed([l1]),
+        {ok, _} = rqm:resume_preparation_listeners(late_state(undefined)),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A suspension that raised part way, so that the guard holds none, is
+%% undone when the migration ends: every non-HTTP listener is resumed (#287).
+guard_resumes_raised_suspend_on_done_test(_Config) ->
+    L1 = #listener{
+        node = node(), protocol = amqp, host = "h", ip_address = {127, 0, 0, 1}, port = 1
+    },
+    L2 = #listener{
+        node = node(), protocol = amqp, host = "h", ip_address = {127, 0, 0, 1}, port = 2
+    },
+    Self = self(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> [L1, L2] end),
+    ok = meck:expect(rabbit_networking, node_listeners, fun(_) -> [L1, L2] end),
+    ok = meck:new(ranch, [no_link]),
+    Ref2 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 2),
+    ok = meck:expect(ranch, suspend_listener, fun
+        (Ref) when Ref =:= Ref2 -> error(badarg);
+        (_) -> ok
+    end),
+    ok = meck:expect(ranch, resume_listener, fun(Ref) ->
+        Self ! {ranch_resumed, Ref},
+        ok
+    end),
+    {ok, Guard} = rqm_listener_guard:start_link(),
+    true = unlink(Guard),
+    try
+        Coordinator = coordinator(),
+        Owner = {Coordinator, migration_id(1)},
+        ?assertEqual({error, {error, badarg}}, rqm_listener_guard:suspend(Owner)),
+        ?assertNot(meck:called(ranch, resume_listener, '_')),
+        ok = rqm_listener_guard:coordinator_done(Owner),
+        Ref1 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 1),
+        receive
+            {ranch_resumed, Ref1} -> ok
+        after 5000 -> ct:fail(first_listener_not_resumed)
+        end
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The end of a migration leaves alone a suspension held for another, live,
+%% migration.
+guard_done_leaves_other_suspension_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        ok = meck:expect(rqm_util, resume_all_non_http_listeners, fun() ->
+            ct:fail(resumed_all)
+        end),
+        Live = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Live, migration_id(2)}),
+        ok = rqm_listener_guard:coordinator_done({coordinator(), migration_id(1)}),
+        assert_not_resumed(),
+        ok = stop_coordinator(Live),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% Once the migration has ended, tasks of an exited pool that have not
+%% started no longer hold the listeners suspended.
+guard_done_drops_stranded_tasks_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        Coordinator = coordinator(),
+        Owner = {Coordinator, migration_id(1)},
+        {ok, [l1], _} = rqm_listener_guard:suspend(Owner),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        _ = next_task(),
+        exit(Pool, kill),
+        ?assertEqual(1, rqm_listener_guard:work_count()),
+        ok = rqm_listener_guard:coordinator_done(Owner),
+        receive
+            {resumed, [l1]} -> ok
+        after 200 -> ct:fail(not_resumed_at_once)
+        end
+    after
+        stop_fake_pool(Pool),
+        stop_listener_guard(Guard)
+    end.
+
+%% A guard stopped while it holds a lost migration's suspension resumes it.
+guard_resumes_orphaned_on_stop_test(_Config) ->
+    Guard = start_listener_guard(),
+    Pool = fake_pool(rqm_test_pool),
+    try
+        Coordinator = coordinator(),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
+        _ = next_task(),
+        ok = stop_coordinator(Coordinator),
+        assert_not_resumed(),
+        ok = stop_listener_guard(Guard),
+        assert_resumed([l1])
+    after
+        stop_fake_pool(Pool)
     end.
 
 %% A dispatch that reaches a node after its coordinator was lost does not
@@ -6492,7 +6767,8 @@ dispatch_refused_after_coordinator_lost_test(_Config) ->
     Guard = start_listener_guard(),
     try
         Coordinator = coordinator(),
-        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        Opts = node_opts(#migration_opts{vhost = <<"/">>}),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, Opts#migration_opts.migration_id}),
         ok = stop_coordinator(Coordinator),
         assert_resumed([l1]),
         Self = self(),
@@ -6508,10 +6784,13 @@ dispatch_refused_after_coordinator_lost_test(_Config) ->
             CountGatherer,
             Gatherer,
             all,
-            node_opts(#migration_opts{vhost = <<"/">>}),
+            Opts,
             Coordinator
         ),
-        ?assertEqual({value, {error, coordinator_lost}}, rqm_gatherer:out(CountGatherer)),
+        ?assertEqual(
+            {value, {error, {dispatch_failed, node(), coordinator_lost}}},
+            rqm_gatherer:out(CountGatherer)
+        ),
         receive
             selecting -> ct:fail(queues_selected)
         after 0 -> ok
@@ -6526,7 +6805,8 @@ dispatch_holds_listeners_test(_Config) ->
     Guard = start_listener_guard(),
     try
         Coordinator = coordinator(),
-        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
+        Opts = node_opts(#migration_opts{vhost = <<"/">>}),
+        {ok, [l1], _} = rqm_listener_guard:suspend({Coordinator, Opts#migration_opts.migration_id}),
         Self = self(),
         ok = meck:new(rabbit_db_queue, [no_link]),
         ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, fun(_, _, _) ->
@@ -6538,7 +6818,6 @@ dispatch_holds_listeners_test(_Config) ->
         {ok, CountGatherer} = rqm_gatherer:start_link(),
         {ok, Gatherer} = rqm_gatherer:start_link(),
         ok = rqm_gatherer:fork(CountGatherer),
-        Opts = node_opts(#migration_opts{vhost = <<"/">>}),
         _ = spawn(fun() ->
             ok = rqm:start_migration_on_node(CountGatherer, Gatherer, all, Opts, Coordinator)
         end),
@@ -6554,3 +6833,495 @@ dispatch_holds_listeners_test(_Config) ->
     after
         stop_listener_guard(Guard)
     end.
+
+%% =============================================================================
+%% Lost nodes after dispatch (#234, #287)
+%% =============================================================================
+
+queue(Name) ->
+    rabbit_misc:r(<<"/">>, queue, Name).
+
+%% A gatherer with Forks producers, holding Values.
+gatherer_with(Forks, Values) ->
+    {ok, G} = rqm_gatherer:start_link(),
+    _ = [ok = rqm_gatherer:fork(G) || _ <- lists:seq(1, Forks)],
+    _ = [ok = rqm_gatherer:in(G, V) || V <- Values],
+    G.
+
+count_wait_reports_lost_node_test(_Config) ->
+    G = gatherer_with(3, [{ok, {node_queues, a, [queue(<<"q1">>)]}}, {error, {node_down, b}}]),
+    ?assertEqual(
+        {node_lost, b, {node_down, b}, #{a => [queue(<<"q1">>)]}},
+        rqm:wait_for_total_queue_count(G, [a, b, c])
+    ).
+
+count_wait_reports_failed_dispatch_test(_Config) ->
+    G = gatherer_with(2, [{error, {dispatch_failed, b, {error, boom}}}]),
+    ?assertEqual(
+        {node_lost, b, {dispatch_failed, b, {error, boom}}, #{}},
+        rqm:wait_for_total_queue_count(G, [a, b])
+    ).
+
+%% A lost node ends the per-queue wait; it is not counted as a queue's result.
+queue_wait_reports_lost_node_test(_Config) ->
+    G = gatherer_with(3, [ok, {error, {node_down, b}}, ok]),
+    ?assertEqual({node_lost, b, {node_down, b}}, rqm:wait_for_per_queue_migration_results(G, 3)).
+
+queue_statuses(Statuses) ->
+    ok = meck:new(rqm_db, [no_link]),
+    Self = self(),
+    ok = meck:expect(rqm_db, get_queue_statuses_for_migration, fun(_) ->
+        [
+            #queue_migration_status{queue_resource = queue(N), status = S}
+         || {N, S} <- Statuses
+        ]
+    end),
+    ok = meck:expect(rqm_db, fail_unfinished_queue, fun(R, _, Error) ->
+        Self ! {failed, R, Error},
+        {ok, failed}
+    end),
+    ok = meck:expect(rqm_db, update_migration_failed, fun(_, Error) ->
+        Self ! {migration_failed, Error},
+        {ok, #queue_migration{}}
+    end).
+
+failed_queues() ->
+    receive
+        {failed, R, Error} -> [{R, Error} | failed_queues()]
+    after 0 -> []
+    end.
+
+%% Queue leaders, as #{Name => Node}, for queues no node reported.
+queue_leaders(Leaders) ->
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun(#resource{name = Name}) ->
+        case Leaders of
+            #{Name := Node} -> {ok, Node};
+            #{} -> {error, not_found}
+        end
+    end),
+    ok = meck:new(amqqueue, [passthrough, no_link]),
+    ok = meck:expect(amqqueue, get_pid, fun(Node) -> fake_pid(Node) end).
+
+%% A pid on Node, for node/1.
+fake_pid(Node) ->
+    Name = atom_to_binary(Node),
+    binary_to_term(<<131, 88, 119, (byte_size(Name)), Name/binary, 1:32, 0:32, 1:32>>).
+
+%% The shovels cleared, as queue names.
+mock_shovel_clear() ->
+    Self = self(),
+    ok = meck:new(rabbit_runtime_parameters, [passthrough, no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun(_, _, _) -> not_found end),
+    ok = meck:new(rqm_shovel, [passthrough, no_link]),
+    ok = meck:expect(rqm_shovel, stop_if_running, fun(_, Name) ->
+        Self ! {shovel_cleared, Name},
+        ok
+    end).
+
+cleared_shovels() ->
+    receive
+        {shovel_cleared, Name} -> [Name | cleared_shovels()]
+    after 0 -> []
+    end.
+
+%% The lost node's own report says which of the unfinished queues are its.
+lost_node_queues_from_its_report_test(_Config) ->
+    queue_statuses([
+        {<<"b1">>, in_progress},
+        {<<"b2">>, completed},
+        {<<"b3">>, pending},
+        {<<"a1">>, in_progress}
+    ]),
+    NodeQueues = #{
+        a => [queue(<<"a1">>)], b => [queue(<<"b1">>), queue(<<"b2">>), queue(<<"b3">>)]
+    },
+    ?assertEqual(
+        [queue(<<"b1">>), queue(<<"b3">>)],
+        lists:sort(rqm:mark_lost_node_queues(id, [b], NodeQueues))
+    ),
+    ?assertEqual(
+        [{queue(<<"b1">>), {node_lost, b}}, {queue(<<"b3">>), {node_lost, b}}],
+        lists:sort(failed_queues())
+    ).
+
+%% Without its report, the lost node's queues are the unfinished ones it
+%% leads.
+lost_node_queues_without_its_report_test(_Config) ->
+    queue_statuses([{<<"b1">>, in_progress}, {<<"b2">>, completed}, {<<"a1">>, in_progress}]),
+    queue_leaders(#{<<"b1">> => b, <<"b2">> => b, <<"a1">> => b}),
+    ?assertEqual(
+        [queue(<<"b1">>)], rqm:mark_lost_node_queues(id, [b], #{a => [queue(<<"a1">>)]})
+    ),
+    ?assertEqual([{queue(<<"b1">>), {node_lost, b}}], failed_queues()).
+
+%% A queue of a node that has not reported yet, however long it takes, is
+%% not taken for the lost node's (#287).
+lost_node_queue_of_live_node_kept_test(_Config) ->
+    queue_statuses([{<<"b1">>, pending}, {<<"c1">>, pending}, {<<"x1">>, pending}]),
+    queue_leaders(#{<<"b1">> => b, <<"c1">> => c}),
+    ?assertEqual([queue(<<"b1">>)], rqm:mark_lost_node_queues(id, [b], #{a => []})),
+    ?assertEqual([{queue(<<"b1">>), {node_lost, b}}], failed_queues()).
+
+%% A queue that ended between the read and the write keeps its status.
+lost_node_queue_ended_meanwhile_kept_test(_Config) ->
+    queue_statuses([{<<"b1">>, in_progress}, {<<"b2">>, in_progress}]),
+    ok = meck:expect(rqm_db, fail_unfinished_queue, fun
+        (#resource{name = <<"b1">>}, _, _) -> {ok, not_unfinished};
+        (_, _, _) -> {ok, failed}
+    end),
+    ?assertEqual(
+        [queue(<<"b2">>)],
+        rqm:mark_lost_node_queues(id, [b], #{b => [queue(<<"b1">>), queue(<<"b2">>)]})
+    ).
+
+%% The migration is marked failed before the lost node's queues, so the other
+%% nodes' queued queues stop; the gatherers are stopped, the lost queues'
+%% shovels cleared, and it raises.
+lost_node_fails_migration_test(_Config) ->
+    queue_statuses([{<<"b1">>, in_progress}]),
+    mock_shovel_clear(),
+    {ok, QCG} = rqm_gatherer:start_link(),
+    {ok, G} = rqm_gatherer:start_link(),
+    ?assertError(
+        {node_lost, b, {node_down, b}},
+        rqm:fail_lost_node(
+            {migration_id(1), QCG, G}, [node()], b, {node_down, b}, #{b => [queue(<<"b1">>)]}
+        )
+    ),
+    receive
+        {migration_failed, Text} -> ?assertMatch(<<"Node b was lost", _/binary>>, Text)
+    after 0 -> ct:fail(migration_not_failed)
+    end,
+    ?assertEqual([{queue(<<"b1">>), {node_lost, b}}], failed_queues()),
+    [{_, {rqm_db, update_migration_failed, _}, _} | _] = [
+        H
+     || {_, {rqm_db, F, _}, _} = H <- meck:history(rqm_db),
+        F =/= get_queue_statuses_for_migration
+    ],
+    ?assertEqual(
+        [<<"migration_b1_p1">>, <<"migration_b1_p2">>], lists:sort(cleared_shovels())
+    ),
+    ?assertNot(is_process_alive(QCG)),
+    ?assertNot(is_process_alive(G)).
+
+%% Every node of the migration that is down when it fails is lost, not only
+%% the first one seen.
+two_lost_nodes_test(_Config) ->
+    C = 'rqm_lost_c@nowhere',
+    queue_statuses([{<<"b1">>, in_progress}, {<<"c1">>, pending}, {<<"a1">>, pending}]),
+    queue_leaders(#{<<"c1">> => C, <<"a1">> => node()}),
+    mock_shovel_clear(),
+    {ok, QCG} = rqm_gatherer:start_link(),
+    {ok, G} = rqm_gatherer:start_link(),
+    ?assertError(
+        {node_lost, b, {node_down, b}},
+        rqm:fail_lost_node(
+            {migration_id(1), QCG, G}, [node(), b, C], b, {node_down, b}, #{b => [queue(<<"b1">>)]}
+        )
+    ),
+    ?assertEqual(
+        [{queue(<<"b1">>), {node_lost, b}}, {queue(<<"c1">>), {node_lost, C}}],
+        lists:sort(failed_queues())
+    ).
+
+%% A node whose worker pool exits while it stays connected is reported, as
+%% that ends every task it runs (#287).
+watch_reports_exited_pool_test(_Config) ->
+    Pool = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    true = register(rqm_config:worker_pool_name(), Pool),
+    G = gatherer_with(1, []),
+    Watch = rqm:start_node_watch([G], [node()]),
+    try
+        exit(Pool, kill),
+        ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
+    after
+        rqm:stop_node_watch(Watch)
+    end.
+
+watch_reports_failed_dispatch_test(_Config) ->
+    Pool = fake_pool(rqm_config:worker_pool_name()),
+    G1 = gatherer_with(1, []),
+    G2 = gatherer_with(1, []),
+    Watch = rqm:start_node_watch([G1, G2], [node()]),
+    try
+        {Dispatch, MRef} = rqm:spawn_dispatch(
+            Watch, node(), {erlang, apply, [fun go_then/1, [boom]]}
+        ),
+        Dispatch ! go,
+        receive
+            {'DOWN', MRef, process, Dispatch, boom} -> ok
+        after 5000 -> ct:fail(dispatch_not_ended)
+        end,
+        Expected = {value, {error, {dispatch_failed, node(), boom}}},
+        ?assertEqual(Expected, rqm_gatherer:out(G1)),
+        ?assertEqual(Expected, rqm_gatherer:out(G2))
+    after
+        rqm:stop_node_watch(Watch),
+        stop_gatherers([G1, G2]),
+        stop_fake_pool(Pool)
+    end.
+
+%% A dispatch that ends normally is not reported; one that exits before the
+%% caller sees it still is, as the watch monitors it from its start.
+watch_ignores_finished_dispatch_test(_Config) ->
+    Pool = fake_pool(rqm_config:worker_pool_name()),
+    G1 = gatherer_with(1, []),
+    Watch1 = rqm:start_node_watch([G1], [node()]),
+    try
+        {Gone, _} = rqm:spawn_dispatch(Watch1, node(), {erlang, exit, [early]}),
+        ?assertEqual({value, {error, {dispatch_failed, node(), early}}}, rqm_gatherer:out(G1)),
+        ?assertNot(is_process_alive(Gone))
+    after
+        rqm:stop_node_watch(Watch1),
+        stop_gatherers([G1])
+    end,
+    G2 = gatherer_with(1, []),
+    Watch2 = rqm:start_node_watch([G2], [node()]),
+    try
+        {Dispatch, MRef} = rqm:spawn_dispatch(
+            Watch2, node(), {erlang, apply, [fun go_then/1, [normal]]}
+        ),
+        Dispatch ! go,
+        receive
+            {'DOWN', MRef, process, Dispatch, normal} -> ok
+        end,
+        assert_no_value(G2)
+    after
+        rqm:stop_node_watch(Watch2),
+        stop_gatherers([G2]),
+        stop_fake_pool(Pool)
+    end.
+
+%% No value comes from G, which still waits for a producer. G is not read
+%% again: the caller that timed out would take its next value.
+assert_no_value(G) ->
+    ?assertError(
+        timeout_or_exit,
+        try
+            rqm_gatherer:out(G, 200)
+        catch
+            exit:_ -> error(timeout_or_exit)
+        end
+    ).
+
+go_then(Reason) ->
+    receive
+        go -> exit(Reason)
+    end.
+
+stop_gatherers(Gs) ->
+    lists:foreach(fun(G) -> catch rqm_gatherer:stop(G) end, Gs).
+
+%% A node that runs no worker pool when the watch starts is lost at once.
+watch_reports_missing_pool_test(_Config) ->
+    G = gatherer_with(1, []),
+    Watch = rqm:start_node_watch([G], [node()]),
+    try
+        ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
+    after
+        rqm:stop_node_watch(Watch),
+        stop_gatherers([G])
+    end.
+
+%% Each node is reported once, for its first failure, and a later node too.
+watch_reports_each_node_once_test(_Config) ->
+    Pool = fake_pool(rqm_config:worker_pool_name()),
+    Lost = 'rqm_lost_node@nowhere',
+    G = gatherer_with(1, []),
+    Watch = rqm:start_node_watch([G], [node(), Lost]),
+    try
+        ?assertEqual({value, {error, {node_down, Lost}}}, rqm_gatherer:out(G)),
+        {_, _} = rqm:spawn_dispatch(Watch, node(), {erlang, exit, [first]}),
+        {_, _} = rqm:spawn_dispatch(Watch, node(), {erlang, exit, [second]}),
+        ?assertEqual({value, {error, {dispatch_failed, node(), first}}}, rqm_gatherer:out(G)),
+        ok = stop_fake_pool(Pool),
+        assert_no_value(G)
+    after
+        rqm:stop_node_watch(Watch),
+        stop_gatherers([G]),
+        stop_fake_pool(Pool)
+    end.
+
+%% A dispatch that raises reports its failure, so the coordinator does not
+%% wait for its count (#287).
+dispatch_raise_reports_failure_test(_Config) ->
+    ok = meck:new(rabbit_db_queue, [no_link]),
+    ok = meck:expect(rabbit_db_queue, get_all_by_type_and_node, fun(_, _, _) -> error(boom) end),
+    {ok, QCG} = rqm_gatherer:start_link(),
+    {ok, G} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:fork(QCG),
+    ok = rqm:start_migration_on_node(
+        QCG, G, all, node_opts(#migration_opts{vhost = <<"/">>}), self()
+    ),
+    Failed = {value, {error, {dispatch_failed, node(), {error, boom}}}},
+    ?assertEqual(Failed, rqm_gatherer:out(QCG)),
+    ?assertEqual(empty, rqm_gatherer:out(QCG)),
+    ?assertEqual(Failed, rqm_gatherer:out(G)),
+    stop_gatherers([QCG, G]).
+
+%% A dispatch that fails after reporting its queues, as when no worker pool
+%% runs for them, reports its failure to the per-queue wait too (#287).
+dispatch_raise_after_count_reports_failure_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Q = scope_queue(<<"m.ok">>, #{leader => node()}),
+        mock_classic_queues([Q]),
+        ok = meck:new(rqm_db, [no_link]),
+        ok = meck:expect(rqm_db, update_migration_with_queues, fun(_, Qs, _) ->
+            {atomic, {ok, length(Qs)}}
+        end),
+        {ok, QCG} = rqm_gatherer:start_link(),
+        {ok, G} = rqm_gatherer:start_link(),
+        ok = rqm_gatherer:fork(QCG),
+        ok = rqm:start_migration_on_node(
+            QCG, G, all, node_opts(#migration_opts{vhost = <<"/">>}), self()
+        ),
+        Failed =
+            {value, {error, {dispatch_failed, node(), {error, {worker_pool_not_running, node()}}}}},
+        ?assertEqual(
+            {value, {ok, {node_queues, node(), [amqqueue:get_name(Q)]}}}, rqm_gatherer:out(QCG)
+        ),
+        ?assertEqual(Failed, rqm_gatherer:out(QCG)),
+        ?assertEqual(Failed, rqm_gatherer:out(G)),
+        stop_gatherers([QCG, G])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A dispatch refused because its coordinator is lost is a failed dispatch,
+%% which the count wait ends on (#287).
+dispatch_refused_reports_failed_dispatch_test(_Config) ->
+    G = gatherer_with(1, [{error, {dispatch_failed, b, coordinator_lost}}]),
+    ?assertEqual(
+        {node_lost, b, {dispatch_failed, b, coordinator_lost}, #{}},
+        rqm:wait_for_total_queue_count(G, [b])
+    ).
+
+restore_wait_ends_on_lost_node_test(_Config) ->
+    G = gatherer_with(2, [{ok, #{a => restored}}, {error, {node_down, b}}]),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        {incomplete, #{a => restored}, {node_down, b}},
+        rqm:collect_restore_results(G, 2, #{}, Deadline)
+    ).
+
+restore_wait_is_bounded_test(_Config) ->
+    G = gatherer_with(2, [{ok, #{a => restored}}]),
+    Deadline = erlang:monotonic_time(millisecond) + 200,
+    ?assertEqual(
+        {incomplete, #{a => restored}, timeout},
+        rqm:collect_restore_results(G, 2, #{}, Deadline)
+    ),
+    ?assertNot(is_process_alive(G)).
+
+%% A node lost after it reported its restore does not make it incomplete.
+restore_wait_ignores_reported_lost_node_test(_Config) ->
+    G = gatherer_with(
+        2, [{ok, #{a => restored}}, {error, {node_down, a}}, {ok, #{b => restored}}]
+    ),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        {ok, #{a => restored, b => restored}}, rqm:collect_restore_results(G, 2, #{}, Deadline)
+    ),
+    ?assertNot(is_process_alive(G)).
+
+%% The other nodes' results are still collected after a node is lost, and a
+%% node counted lost that still reports is not counted twice.
+restore_wait_counts_late_report_test(_Config) ->
+    G = gatherer_with(
+        3,
+        [
+            {error, {node_down, a}},
+            {ok, #{a => restored}},
+            {ok, #{b => restored}},
+            {error, {node_down, c}}
+        ]
+    ),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        {incomplete, #{a => restored, b => restored}, {node_down, c}},
+        rqm:collect_restore_results(G, 3, #{}, Deadline)
+    ).
+
+%% Fewer results than nodes, with nothing left to come, is incomplete.
+restore_wait_reports_missing_results_test(_Config) ->
+    {ok, G} = rqm_gatherer:start_link(),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        {incomplete, #{}, missing_results}, rqm:collect_restore_results(G, 1, #{}, Deadline)
+    ),
+    ?assertNot(is_process_alive(G)).
+
+restore_wait_stops_gatherer_on_error_test(_Config) ->
+    G = gatherer_with(2, [{error, {exit, boom}}]),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertThrow(
+        {error, {post_migration_restore, {exit, boom}}},
+        rqm:collect_restore_results(G, 2, #{}, Deadline)
+    ),
+    ?assertNot(is_process_alive(G)).
+
+%% A restore task that exits reports an error, which fails the restore,
+%% rather than a value the wait does not know.
+restore_task_reports_exit_test(_Config) ->
+    ok = meck:new(worker_pool, [non_strict, no_link]),
+    Self = self(),
+    ok = meck:expect(worker_pool, submit_async, fun(_, Fun) ->
+        Self ! {task, Fun},
+        ok
+    end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(_) -> exit(gone) end),
+    {ok, G} = rqm_gatherer:start_link(),
+    State = #{
+        connection_preparation_state => #{
+            node => node(), vhost => <<"/">>, suspended_listeners => [l1]
+        }
+    },
+    ok = rqm:start_post_migration_restore_on_node(G, State, <<"/">>),
+    Task = next_task(),
+    ok = Task(),
+    ?assertEqual({value, {error, {exit, gone}}}, rqm_gatherer:out(G)),
+    stop_gatherers([G]).
+
+%% A restore that failed on a node still fails the migration, as before.
+restore_wait_raises_on_error_test(_Config) ->
+    G = gatherer_with(1, [{error, {boom, []}}]),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertThrow(
+        {error, {post_migration_restore, {boom, []}}},
+        rqm:collect_restore_results(G, 1, #{}, Deadline)
+    ).
+
+%% The migration's end reaches each node's guard, which resumes what it
+%% suspended for the migration once its own work ends.
+end_migration_resumes_through_guard_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        Id = migration_id(1),
+        {ok, [l1], _} = rqm_listener_guard:suspend({self(), Id}),
+        ok = rqm:end_migration_on_nodes([node()], Id),
+        assert_resumed([l1])
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A failed dispatch is named as such, with its cause; the node still runs.
+dispatch_failed_error_text_test(_Config) ->
+    Text = rqm:format_migration_error(
+        error, {node_lost, 'rabbit@b', {dispatch_failed, 'rabbit@b', {error, boom}}}
+    ),
+    ?assertMatch(
+        <<"The migration's dispatch on node rabbit@b failed (error:boom).", _/binary>>, Text
+    ),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"check every queue before starting again">>)).
+
+node_lost_error_text_test(_Config) ->
+    Text = rqm:format_migration_error(error, {node_lost, 'rabbit@b', {node_down, 'rabbit@b'}}),
+    ?assertMatch(<<"Node rabbit@b was lost during the migration.", _/binary>>, Text),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"check every queue before starting again">>)).

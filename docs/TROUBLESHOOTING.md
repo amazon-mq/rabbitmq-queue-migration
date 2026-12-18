@@ -391,6 +391,36 @@ curl -u guest:guest \
 
 ---
 
+### Node Lost During a Migration
+
+**Symptom:** The migration is `failed` with the error "Node <node> was lost during the migration", or "The migration's dispatch on node <node> failed (<reason>)", and some of its queues are `failed` with "Node <node> was lost during the migration".
+
+**Cause:** After the migration handed out its queues, one of these happened:
+
+- A node went down, was partitioned from the coordinating node, or stopped its plugin or broker app (for example with `rabbitmqctl stop_app`).
+- The migration's worker pool was not running on a node.
+- Handing out a node's queues failed on that node. The node is still running. The error names the reason, and that node's log has the details.
+
+A node lost after its own queues had finished still fails the migration. This is by design: the coordinator can't tell what the node had left to do.
+
+**What the plugin does:**
+
+- It stops the migration at once. It does not wait for the other nodes: queues they had not started yet are not migrated.
+- It ends the migration `failed`. Every node of the migration that is not connected by then is taken as lost too.
+- It marks each lost node's unfinished queues failed. These are the queues the node reported taking. If the node was lost before it reported them, they are the unfinished queues it leads. A queue that ended meanwhile keeps its status.
+- It clears the migration shovels of the queues it marked failed. It then releases the migration lock.
+- It keeps the snapshots taken in preparation. The migration's status lists them.
+- Each node resumes its listeners once its own migration work has ended.
+
+**What to check before starting again:**
+
+1. **Shovels.** A `migration_<queue>_p1` or `migration_<queue>_p2` shovel that remains for a queue marked failed does not end by itself, so delete it rather than wait for it: `DELETE /api/parameters/shovel/<vhost>/<name>`, with the vhost and name percent-encoded (`/` is `%2F`).
+2. **Queues on the other nodes.** Queues those nodes were already migrating may still finish after the migration is marked `failed`. Wait until their `migration_*` shovels are gone (`GET /api/shovels`), then check every queue in the vhost: its type, its message count, and whether a `tmp_` queue is left over.
+3. **The lost node.** Bring it back and confirm that the cluster has no partition. After a partition, Mnesia stays partitioned until a node restarts, so restart the node that was cut off. Records written on its side during the partition may not reach the other nodes. Read the migration's status again after the restart.
+4. **Recovery.** Fix each queue the migration left half done, or restore from the kept snapshots (see [Rollback and Recovery](#rollback-and-recovery)).
+
+---
+
 ### Migration Interrupted
 
 **Symptom:** Migration status shows "interrupted"
