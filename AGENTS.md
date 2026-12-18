@@ -575,7 +575,7 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 8. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
 9. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
 10. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
-11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that refused requests change nothing
+11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that a refused start creates no migration
 
 **CI Integration:** All tests run automatically in GitHub Actions
 
