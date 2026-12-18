@@ -227,6 +227,7 @@
     failed_shovel_start_is_retried_test/1,
     failed_clear_after_failed_start_releases_shovel_lock_test/1,
     killed_caller_stops_shovel_call_test/1,
+    shovel_uri_keeps_vhost_name_test/1,
 
     % Eligible queue count tests
     eligible_count_dedupes_unsuitable_queues_test/1,
@@ -553,7 +554,8 @@ groups() ->
             failed_shovel_start_releases_shovel_lock_test,
             failed_shovel_start_is_retried_test,
             failed_clear_after_failed_start_releases_shovel_lock_test,
-            killed_caller_stops_shovel_call_test
+            killed_caller_stops_shovel_call_test,
+            shovel_uri_keeps_vhost_name_test
         ]},
         {eligible_queue_count, [], [
             eligible_count_dedupes_unsuitable_queues_test,
@@ -2344,6 +2346,43 @@ killed_caller_stops_shovel_call_test(_Config) ->
         exit(Clearer, kill),
         ct:fail(clear_outlived_caller)
     end.
+
+%% The shovel's URIs must name exactly the migration's vhost once the shovel
+%% plugin parses them, whatever characters the name holds.
+shovel_uri_keeps_vhost_name_test(_Config) ->
+    VHosts = [
+        <<"/">>,
+        <<"my vhost">>,
+        <<"a+b">>,
+        <<"50%">>,
+        <<"a/b">>,
+        <<"x?y#z">>,
+        <<"a;b=c&d">>,
+        <<".">>,
+        <<"..">>,
+        <<"caf", 16#C3, 16#A9>>,
+        <<16#E9>>
+    ],
+    lists:foreach(
+        fun(VHost) ->
+            Def = rqm_shovel:build_definition(<<"q">>, <<"tmp_q">>, 10, VHost),
+            lists:foreach(
+                fun(Key) ->
+                    Uri = proplists:get_value(Key, Def),
+                    %% amqp_client.hrl clashes with rabbit.hrl, so read the
+                    %% #amqp_params_direct{} record's virtual_host field by position.
+                    {ok, Params} = amqp_uri:parse(Uri),
+                    ?assertEqual(
+                        {amqp_params_direct, VHost},
+                        {element(1, Params), element(4, Params)},
+                        {Key, Uri}
+                    )
+                end,
+                [<<"src-uri">>, <<"dest-uri">>]
+            )
+        end,
+        VHosts
+    ).
 
 %% As rabbit_shovel_dyn_worker_sup_sup does: lock, then raise before unlocking.
 take_shovel_lock_and_raise(Name, Test) ->
