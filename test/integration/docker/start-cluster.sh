@@ -27,13 +27,25 @@ wait_for_message() {
 
     while true
     do
-        logs="$(compose logs "$service" 2>&1)"
+        if ! logs="$(compose logs "$service" 2>&1)"
+        then
+            echo "[ERROR] could not read the logs of $service:" >&2
+            echo "$logs" >&2
+            exit 1
+        fi
+
         if [[ "$logs" == *"$message"* ]]
         then
             return 0
         fi
 
-        running="$(compose ps --status running --services)"
+        if ! running="$(compose ps --status running --services 2>&1)"
+        then
+            echo '[ERROR] could not list the running services:' >&2
+            echo "$running" >&2
+            exit 1
+        fi
+
         if [[ $'\n'"$running"$'\n' != *$'\n'"$service"$'\n'* ]]
         then
             echo "[ERROR] $service is not running; last 50 log lines:" >&2
