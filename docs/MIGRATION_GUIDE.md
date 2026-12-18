@@ -31,7 +31,7 @@ These checks apply to the cluster as a whole and always block migration if they 
 
 | Check | What it verifies |
 |-------|------------------|
-| No Migration Running | No migration is running and no other start is being checked. A start is refused with `in_progress` otherwise. |
+| No Migration Running | No migration is running and no other start is being checked. A start is refused with a 400 otherwise. |
 | Plugin Requirements | `rabbitmq_shovel` is enabled and its dynamic shovel supervisor is running on every running node, Khepri is disabled (not compatible with classic queue migration), and `rabbitmq_queue_migration` reports `ready` on every running cluster node (its async init must have finished on each node before migration can proceed). |
 | No Rollback Pending | No earlier migration, in any vhost, is `rollback_pending`. Restoring from that migration's snapshots would undo a later migration, so mark it `rollback_skipped` or, after a restore, `rollback_completed` first; see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery). |
 | Configuration | `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled, which is required for queue redeclaration during migration. |

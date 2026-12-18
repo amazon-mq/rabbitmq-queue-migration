@@ -1350,11 +1350,7 @@ check_migration_not_running_result() ->
             #{
                 check_type => migration_not_running,
                 status => failed,
-                message => <<
-                    "A migration is running, or another start is being checked. "
-                    "Wait for GET /api/queue-migration/status to report not_running "
-                    "before starting a migration."
-                >>
+                message => format_validation_error({error, in_progress})
             }
     end.
 
@@ -1462,7 +1458,14 @@ format_validation_error({error, {unsuitable_queues, Details}}) ->
         "reasons, or start with skip_unsuitable_queues to skip them.",
         [unsuitable_queue_count(maps:get(problematic_queues, Details, []))]
     );
-%% Errors without a clause above, such as in_progress, keep this text.
+%% A start refused because a migration or another start holds the lock, in the start's 400 and
+%% in /check (#280).
+format_validation_error({error, in_progress}) ->
+    <<
+        "A migration is running, or another start is being checked. "
+        "Wait for GET /api/queue-migration/status to report not_running "
+        "before starting a migration."
+    >>;
 format_validation_error(
     {error, {insufficient_disk_space, #{reason := queue_size_unknown, queues := Queues}}}
 ) ->
@@ -1476,6 +1479,7 @@ format_validation_error({error, {migration_exists, _}}) ->
     <<"Another migration already has this start's migration ID. Start the migration again.">>;
 format_validation_error({error, {not_started, _}}) ->
     <<"The migration failed before it started. See the broker logs, then start the migration again.">>;
+%% Errors without a clause above keep this text.
 format_validation_error({error, Other}) ->
     rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
 

@@ -4129,8 +4129,8 @@ snapshot_in_progress_error_names_volume_test(_Config) ->
 
 other_errors_keep_fallback_text_test(_Config) ->
     ?assertEqual(
-        <<"Migration validation failed: in_progress">>,
-        rqm_checks:format_validation_error({error, in_progress})
+        <<"Migration validation failed: some_future_error">>,
+        rqm_checks:format_validation_error({error, some_future_error})
     ).
 
 %%--------------------------------------------------------------------
@@ -4953,15 +4953,22 @@ collect_gathered(Gatherer, Acc) ->
 %% Starting a migration (#123)
 
 %% A start while another migration holds the migration lock is refused with the
-%% 400 reason HTTP_API.md documents, before any check runs.
+%% 400 reason HTTP_API.md documents, before any check runs. /check gives the
+%% same reason (#280).
 start_refused_while_migration_runs_test(_Config) ->
     mock_validation_chain(),
     Holder = hold_migration_lock(),
     try
         ?assertEqual({error, in_progress}, rqm:validate_and_start(#{vhost => <<"/">>})),
-        ?assertEqual(
-            <<"Migration validation failed: in_progress">>,
-            rqm_checks:format_validation_error({error, in_progress})
+        Reason = <<
+            "A migration is running, or another start is being checked. "
+            "Wait for GET /api/queue-migration/status to report not_running "
+            "before starting a migration."
+        >>,
+        ?assertEqual(Reason, rqm_checks:format_validation_error({error, in_progress})),
+        ?assertMatch(
+            #{status := failed, message := Reason},
+            rqm_checks:check_migration_not_running_result()
         ),
         ?assertEqual(0, meck:num_calls(rqm_checks, check_shovel_plugin, 0))
     after
