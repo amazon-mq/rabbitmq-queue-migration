@@ -246,13 +246,21 @@ For a migrated queue (now `quorum`), redeclaration behaves as follows:
 
 ## Upgrading the Plugin
 
-**Never upgrade the plugin while a migration is running or while a rollback is pending.** Before an upgrade, wait until `GET /api/queue-migration/status` reports `not_running`, and resolve every `rollback_pending` migration: mark it `rollback_skipped`, or restore the cluster from its snapshots and mark it `rollback_completed` (see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery)). Then upgrade every node before starting another migration; migrations in a mixed-version cluster are not supported.
+**Never upgrade the plugin while a migration is running or while a rollback (a restore from snapshots) is pending.** Before an upgrade:
+
+- Wait until `GET /api/queue-migration/status` reports `not_running`.
+- If a migration is left `in_progress`, or `interrupted` without a completion time, work through [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped) first: wait until its queues stop changing, delete any shovels left for them, and check its queues. A version before 2.2.0 cannot mark such a record `rollback_skipped`; the upgrade marks it `failed` (see below).
+- For each `rollback_pending` migration you restore from its snapshots, do the restore and mark it `rollback_completed` before the upgrade (see [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery)). A `rollback_pending` migration you keep as it is is marked `rollback_skipped` after the upgrade: versions before 2.2.0 cannot set `rollback_skipped`, and it refuses starts until it is marked.
+
+Then upgrade every node before starting another migration; migrations in a mixed-version cluster are not supported.
+
+Downgrading the plugin is never supported. Once a version has started on a cluster, do not go back to an earlier one.
 
 ### One-time fix of records left by an earlier version
 
 Starting with 2.2.0, a start is refused while any migration record is `in_progress`, or `interrupted` without a completion time, and no migration is running (see [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped)). Earlier versions do not refuse a start for such a record, so a cluster upgraded from one can hold records that version never finished, for example the record restored from a migration's own snapshots after a rollback, or one whose coordinator stopped.
 
-So the first time 2.2.0 or later starts on a cluster, the plugin marks each of those records `failed` before it reports itself ready on any node. The plugin cannot tell whether the cluster was restored from such a migration's snapshots, so it does not mark it `rollback_completed` or `rollback_skipped`. It records in its own Mnesia table, on every node, that the fix has run, and does not run it again, on any node, after a restart or a plugin disable and enable: a record left `in_progress` after that has really lost its coordinator, and keeps refusing starts. The fix runs once on a fresh install too, finding nothing to change.
+So the first time 2.2.0 or later starts on a cluster, the plugin marks each of those records `failed` before it reports itself ready on any node. The plugin cannot tell whether the cluster was restored from such a migration's snapshots, so it does not mark it `rollback_completed` or `rollback_skipped`. It records in its own Mnesia table, on every node, that the fix has run, and does not run it again, on any node, after a restart or a plugin disable and enable: a record left `in_progress` after that has really lost its coordinator, and keeps refusing starts. The fix runs once on a fresh install too, finding nothing to change. Because downgrades are not supported, the record that the fix has run stays in place for good.
 
 A record the fix changed is `failed`, its completion time is when the fix ran, and its `error` starts with:
 
@@ -260,7 +268,9 @@ A record the fix changed is `failed`, its completion time is when the fix ran, a
 Left in_progress by an earlier plugin version, which did not finish it. Marked failed when version 2.2.0 first started on this cluster.
 ```
 
-(`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs. Check each of those migrations' queues as for [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery) if you do not know how it ended.
+(`Left interrupted ...` for an `interrupted` record.) Any error the record already had follows, after `Earlier error:`. Its per-queue records are not changed. The broker log has a `rqm: marked failed N migration(s) left unfinished by an earlier plugin version` warning listing the migration IDs.
+
+A record the fix moved to `failed` needs no status change: `failed` is a normal end state and does not refuse a start, and it cannot be marked `rollback_completed` or `rollback_skipped` afterwards. The plugin does not know whether such a migration was rolled back, so only its queues need checking, as for [Partial Migration Recovery](TROUBLESHOOTING.md#partial-migration-recovery).
 
 `rollback_pending` records are not changed: each one still needs an operator to decide whether to restore the cluster from its snapshots, and refuses starts until it is marked.
 
