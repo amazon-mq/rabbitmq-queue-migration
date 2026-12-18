@@ -306,8 +306,6 @@ pre_migration_validation(active_alarms, Opts) ->
     handle_check_active_alarms(rqm_checks:check_active_alarms(), Opts);
 pre_migration_validation(memory_usage, Opts) ->
     handle_check_memory_usage(rqm_checks:check_memory_usage(), Opts);
-pre_migration_validation(snapshot_not_in_progress, Opts) ->
-    handle_check_snapshot_not_in_progress(rqm_checks:check_snapshot_not_in_progress(), Opts);
 pre_migration_validation(plugin_ready_on_all_nodes, Opts) ->
     handle_check_plugin_ready_on_all_nodes(
         rqm_checks:check_plugin_ready_on_all_nodes(), Opts
@@ -428,7 +426,7 @@ handle_check_active_alarms({error, alarms_active}, _Opts) ->
     {error, alarms_active}.
 
 handle_check_memory_usage({ok, sufficient}, Opts) ->
-    pre_migration_validation(snapshot_not_in_progress, Opts);
+    pre_migration_validation(plugin_ready_on_all_nodes, Opts);
 handle_check_memory_usage({error, {memory_usage_too_high, Details}}, _Opts) ->
     MaxPercent = maps:get(max_allowed_percent, Details),
     ProblematicNodes = maps:get(problematic_nodes, Details),
@@ -439,18 +437,6 @@ handle_check_memory_usage({error, {memory_usage_too_high, Details}}, _Opts) ->
         [NodeCount, MaxPercent]
     ),
     {error, {memory_usage_too_high, Details}}.
-
-handle_check_snapshot_not_in_progress(ok, Opts) ->
-    pre_migration_validation(plugin_ready_on_all_nodes, Opts);
-handle_check_snapshot_not_in_progress({error, {snapshot_in_progress, Details}}, _Opts) ->
-    VolumeId = maps:get(volume_id, Details, "unknown"),
-    SnapshotId = maps:get(snapshot_id, Details, "unknown"),
-    ?LOG_ERROR(
-        "rqm: snapshot ~s is already in progress for volume ~s. "
-        "Wait for the snapshot to complete before starting a new migration.",
-        [SnapshotId, VolumeId]
-    ),
-    {error, {snapshot_in_progress, Details}}.
 
 handle_check_plugin_ready_on_all_nodes(ok, Opts) ->
     pre_migration_validation(cluster_partitions, Opts);
@@ -467,9 +453,25 @@ handle_check_plugin_ready_on_all_nodes(
     ),
     {error, {plugin_not_ready_on_nodes, BadNodes}}.
 
-%% The last step: the dry run sends EC2 requests from every node, which count
-%% against the account's request rates, so it runs only for a start that
-%% every other step accepts (#124).
+%% This check and the dry run after it send EC2 requests from every node,
+%% which count against the account's request rates, so they run only for a
+%% start that every other step accepts (#124, #235).
+handle_check_snapshot_not_in_progress(ok, Nodes, Opts) ->
+    handle_check_snapshot_permitted(
+        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+    );
+handle_check_snapshot_not_in_progress(
+    {error, {snapshot_in_progress, Details}}, _Nodes, _Opts
+) ->
+    VolumeId = maps:get(volume_id, Details, "unknown"),
+    SnapshotId = maps:get(snapshot_id, Details, "unknown"),
+    ?LOG_ERROR(
+        "rqm: snapshot ~s is already in progress for volume ~s on node ~tp. "
+        "Wait for the snapshot to complete before starting a new migration.",
+        [SnapshotId, VolumeId, maps:get(node, Details, unknown)]
+    ),
+    {error, {snapshot_in_progress, Details}}.
+
 handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
     handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted(
@@ -488,9 +490,9 @@ handle_check_snapshot_permitted(
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_data_volume_not_found_error(NotFound)]),
     Error.
 
-%% The dry run can take up to 30 seconds, and passes a node it cannot reach,
-%% so check again that every node is still up: the migration needs each
-%% node it is given.
+%% The snapshot checks can take up to 30 seconds each, and pass a node they
+%% cannot reach, so check again that every node is still up: the migration
+%% needs each node it is given.
 handle_recheck_cluster_partitions({ok, Nodes}, Opts) ->
     {ok, Nodes, Opts};
 handle_recheck_cluster_partitions({error, _} = Error, Opts) ->
@@ -511,8 +513,8 @@ handle_check_cluster_partitions({error, partitions_detected}, _Opts) ->
     {error, partitions_detected}.
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
-    handle_check_snapshot_permitted(
-        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+    handle_check_snapshot_not_in_progress(
+        rqm_checks:check_snapshot_not_in_progress(), Nodes, Opts
     );
 handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_too_many_queues_error(Details)]),

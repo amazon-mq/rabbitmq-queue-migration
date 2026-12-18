@@ -20,15 +20,15 @@ The validation chain is implemented as a series of recursive function calls. Eac
 8. `disk_space` - Check sufficient disk space available
 9. `active_alarms` - Check no active alarms
 10. `memory_usage` - Check memory usage within limits
-11. `snapshot_not_in_progress` - Check no EBS snapshots in progress
-12. `plugin_ready_on_all_nodes` - Check rabbitmq_queue_migration plugin reports `ready` on every running node
-13. `cluster_partitions` - Check no cluster partitions
-14. `eligible_queue_count` - Check at least one queue eligible for migration
+11. `plugin_ready_on_all_nodes` - Check rabbitmq_queue_migration plugin reports `ready` on every running node
+12. `cluster_partitions` - Check no cluster partitions
+13. `eligible_queue_count` - Check at least one queue eligible for migration
+14. `snapshot_not_in_progress` - In `ebs` mode, check on every running node that no EBS snapshot of the node's data volume is in progress (#227). A remote node whose check does not answer within 30 seconds is logged and passes; a node whose data volume is not found, or whose `DescribeSnapshots` fails, passes as before. It sends a `DescribeVolumes` and a `DescribeSnapshots` from every node, so it runs with `snapshot_permitted`, after the cheaper steps (#235)
 15. `snapshot_permitted` - In `ebs` mode, send each running node's `CreateSnapshot` request, tags included, with `DryRun` set, and fail if EC2 answers `UnauthorizedOperation` to it, or to the node's `DescribeVolumes`, on any node, if a node has no AWS credentials, or if EC2 lists a node's volumes and none, or more than one, has the `ebs_volume_device` device, which the real snapshot would hit again. A refusal is reported first, then missing credentials, then a missing volume; the others are logged. Any other outcome is logged and passes. It runs last because it sends EC2 requests from every node, which count against the account's request rates, so a start that a cheaper step refuses does not send them (#124)
 
 ### Queue Scope
 
-Steps 5-8 and 14 check only the queues the migration would move:
+Steps 5-8 and 13 check only the queues the migration would move:
 durable, non-exclusive classic queues with an HA policy, limited to
 `queue_names` when given. `rqm_checks:migration_queues/2` returns this
 set. Each migration worker selects with the same function,
@@ -42,13 +42,14 @@ The checks and the workers also share how a run narrows that set:
 `rqm_checks:batch_limit/2` applies `batch_size` unless `queue_names` is
 given.
 
-### Terminal Behavior (Steps 14 and 15)
+### Terminal Behavior (Steps 13 to 15)
 
-The `eligible_queue_count` check is ONLY called by `cluster_partitions`, near the end of the chain, and on success its handler runs the last step, `snapshot_permitted`. The chain never starts a migration, in either mode:
+The `eligible_queue_count` check is ONLY called by `cluster_partitions`, near the end of the chain, and on success its handler runs `snapshot_not_in_progress` and then the last step, `snapshot_permitted`. The chain never starts a migration, in either mode:
 
 - Returns `{ok, Nodes, Opts}` if eligible queues exist, the snapshot dry run passes, and `cluster_partitions`, run again after the dry run, still finds every node up, with the validated options (including the `unsuitable_queues` found)
 - Returns `{error, no_eligible_queues}` if none; with `queue_names`, `{error, no_matching_queues}` if no named queue exists, or `{error, unsuitable_named_queues}` if every named queue is unsuitable
 - Returns `{error, too_many_queues}` if the run would migrate more than `max_queues_for_migration` queues
+- Returns `{error, {snapshot_in_progress, _}}` if a node's data volume has a snapshot in progress
 - Returns `{error, {snapshot_not_permitted_on_nodes, _}}` or `{error, {data_volume_not_found_on_nodes, _}}` if the snapshot dry run fails
 
 The callers decide what to do with the result:
@@ -77,14 +78,21 @@ handle_check_cluster_partitions({ok, Nodes}, Opts) ->
     handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes).
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
-    handle_check_snapshot_permitted(
-        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+    handle_check_snapshot_not_in_progress(
+        rqm_checks:check_snapshot_not_in_progress(), Nodes, Opts
     );
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
 
-% Terminal result, the same in both modes. The dry run can take up to 30 s,
-% so cluster_partitions runs again and its nodes are returned.
+handle_check_snapshot_not_in_progress(ok, Nodes, Opts) ->
+    handle_check_snapshot_permitted(
+        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+    );
+handle_check_snapshot_not_in_progress({error, _} = Error, _Nodes, _Opts) ->
+    Error.
+
+% Terminal result, the same in both modes. The snapshot checks can take up
+% to 30 s each, so cluster_partitions runs again and its nodes are returned.
 handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
     handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted({error, _} = Error, _Nodes, _Opts) ->
@@ -154,7 +162,7 @@ handle_check_disk_space({ok, sufficient}, Opts) ->
 
 ### Modifying the Terminal Checks
 
-**DO NOT** add `eligible_queue_count` to the middle of the chain. It's only called by `cluster_partitions`, and its handler runs `snapshot_permitted`, the last step.
+**DO NOT** add `eligible_queue_count` to the middle of the chain. It's only called by `cluster_partitions`, and its handler runs `snapshot_not_in_progress`, then `snapshot_permitted`, the last step.
 
 If you need to modify eligible queue logic:
 1. Modify `rqm_checks:check_eligible_queue_count/1`
@@ -196,10 +204,10 @@ validation_checks() ->
                                         Opts#migration_opts.unsuitable_queues) end},
         {active_alarms, fun rqm_checks:check_active_alarms/0},
         {memory_usage, fun rqm_checks:check_memory_usage/0},
-        {snapshot, fun rqm_checks:check_snapshot_not_in_progress/0},
         {plugin_ready, fun rqm_checks:check_plugin_ready_on_all_nodes/0},
         {cluster_partitions, fun rqm_checks:check_cluster_partitions/0},
         {eligible_queue_count, fun rqm_checks:check_eligible_queue_count/1},
+        {snapshot, fun rqm_checks:check_snapshot_not_in_progress/0},
         {snapshot_permitted, fun rqm_checks:check_snapshot_permitted_on_all_nodes/0}
     ].
 

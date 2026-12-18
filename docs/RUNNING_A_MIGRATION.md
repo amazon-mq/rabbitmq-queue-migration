@@ -22,7 +22,7 @@ Two things bite operators most often. Read these before your first run:
 
 ## Step 1: Check readiness
 
-The compatibility check runs the pre-migration validations without changing anything, and reports how many queues are eligible and lists the unsuitable ones with their reasons. In `ebs` snapshot mode this includes the EBS snapshot dry run, so each check sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node, besides the serving node's snapshot-in-progress check:
+The compatibility check runs the pre-migration validations without changing anything, and reports how many queues are eligible and lists the unsuitable ones with their reasons. In `ebs` snapshot mode this includes the EBS snapshot dry run, so each check sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node, besides each node's `DescribeVolumes` and `DescribeSnapshots` for the snapshot-in-progress check:
 
 ```bash
 curl -u guest:guest -X POST http://localhost:15672/api/queue-migration/check/%2F

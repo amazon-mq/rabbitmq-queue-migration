@@ -38,7 +38,7 @@ These checks apply to the cluster as a whole and always block migration if they 
 | Queue Leader Balance | Queue leaders are balanced across cluster nodes, so no single node is overloaded during migration. |
 | Disk Space | Enough free space exists on all nodes for the estimated migration footprint; see [TROUBLESHOOTING](TROUBLESHOOTING.md) for the calculation. |
 | System Health | No active memory or disk alarms, and memory usage is below threshold. |
-| Snapshot Availability | No concurrent EBS snapshots are in progress, avoiding snapshot conflicts. |
+| Snapshot Availability | No EBS snapshot of any running node's data volume is in progress, avoiding snapshot conflicts. A node that cannot be checked does not block. |
 | Snapshot Permissions | In `ebs` snapshot mode, EC2 does not refuse any node's `DescribeVolumes`, or a `DryRun` of its `CreateSnapshot` request, tags included, with `UnauthorizedOperation`, and every node's data volume is found at `ebs_volume_device`. Other dry-run failures, such as throttling, are logged and do not block. The compatibility check runs it too, so each check and each start sends a `DescribeVolumes` and a `CreateSnapshot` dry run from every running node. |
 | Cluster Health | No network partitions exist and all cluster nodes are running. |
 
