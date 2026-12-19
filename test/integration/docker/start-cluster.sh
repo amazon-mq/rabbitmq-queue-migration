@@ -7,8 +7,8 @@ set -o pipefail
 script_dir="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir
 
-# Long enough for the plugin's whole setup retry budget (10 attempts, 30
-# seconds apart) plus the broker's own boot.
+# Per node, counted from when the previous node is ready: long enough for
+# the plugin's whole setup retry budget (10 attempts, 30 seconds apart).
 readonly plugin_ready_timeout_seconds=360
 readonly plugin_ready_poll_seconds=5
 
