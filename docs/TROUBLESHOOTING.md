@@ -165,7 +165,7 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/start
 ```
 
-**Option B:** For `unsuitable_overflow` specifically, change the queue's overflow behavior before migration. Quorum queues support `drop-head` and `reject-publish`. Either redeclare the queue with the supported value, or set a policy that overrides `x-overflow`.
+**Option B:** For `unsuitable_overflow` specifically, change the queue's overflow behavior before migration. Quorum queues support `drop-head` and `reject-publish`. Delete the queue and declare it again with a supported value, or skip it. A policy cannot clear this reason; see [`unsuitable_overflow`](SKIP_UNSUITABLE_QUEUES.md#2-unsuitable_overflow).
 
 ---
 
