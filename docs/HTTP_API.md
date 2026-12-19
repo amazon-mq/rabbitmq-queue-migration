@@ -50,7 +50,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 }
 ```
 
-For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots. The plugin on that node must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization). It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
+For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots. The plugin on that node must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization). It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
 
 ```bash
 rabbitmqctl eval 'rqm:mark_rollback_completed(<<"ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz">>).'
@@ -136,6 +136,8 @@ The plugin is still attempting to set up its tables. The retry budget is 10 atte
 ```
 
 The plugin exhausted its retry budget. The plugin's HTTP API will continue to return 503 until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on each broker node.
+
+The same `failed` body, with `attempts` and `max_attempts` both 1, is returned when the plugin failed to start at all during broker boot, for example because its supervisor could not start; `error` then points to the broker log, which has the reason (the body is sent before the caller is authorised, so it does not carry the reason itself). The broker keeps running without the plugin, and the broker log has an `[error] rqm: the plugin failed to start and is unavailable` entry after the error that caused it. On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. Fix the cause, then disable and enable the plugin on that node (or restart the node). If the plugin fails to start on `rabbitmq-plugins enable` on a running broker, the command fails with `could_not_start` instead, and the node keeps running.
 
 ### `503` body when the plugin did not report its state
 

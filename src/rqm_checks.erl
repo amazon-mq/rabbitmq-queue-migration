@@ -898,8 +898,23 @@ check_plugin_ready_on_all_nodes() ->
         _ -> {error, {plugin_not_ready_on_nodes, BadNodes}}
     end.
 
+%% The local init-state server may not be running, before the plugin has
+%% started it or after it stops, or, when the plugin failed to start at
+%% broker boot, until the plugin is disabled and enabled (#341). Report that
+%% as rqm_mgmt:service_available/2 does: `failed' after a failed start,
+%% `unavailable' otherwise.
 plugin_status_on(Node) when Node =:= node() ->
-    rqm_init_state:status();
+    try
+        rqm_init_state:status()
+    catch
+        exit:{Reason, _} when
+            Reason =:= noproc; Reason =:= timeout; Reason =:= shutdown; Reason =:= normal
+        ->
+            case rqm_init_state:start_failure_detail() of
+                undefined -> unavailable;
+                _ -> failed
+            end
+    end;
 plugin_status_on(Node) ->
     try
         erpc:call(Node, rqm_init_state, status, [], 5000)

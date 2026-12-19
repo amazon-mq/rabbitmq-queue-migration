@@ -204,6 +204,13 @@
     kept_ebs_snapshot_ids_test/1,
     kept_ebs_snapshot_ids_other_modes_test/1,
     service_available_init_state_timeout_test/1,
+    app_start_survives_sup_error_test/1,
+    app_start_survives_sup_ignore_test/1,
+    app_start_survives_raise_test/1,
+    app_start_fails_after_boot_test/1,
+    local_readiness_reports_unavailable_test/1,
+    app_start_failure_cleared_test/1,
+    application_starts_when_sup_fails_test/1,
     rollback_hint_only_after_queue_migration_failure_test/1,
     kept_preparation_snapshots_are_named_test/1,
     log/2,
@@ -461,7 +468,8 @@ all() ->
         {group, failure_reporting},
         {group, queue_status_records},
         {group, migration_records},
-        {group, client_connections}
+        {group, client_connections},
+        {group, app_start}
     ].
 
 groups() ->
@@ -652,6 +660,16 @@ groups() ->
         ]},
         {plugin_version, [], [
             plugin_version_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {app_start, [], [
+            app_start_survives_sup_error_test,
+            app_start_survives_sup_ignore_test,
+            app_start_survives_raise_test,
+            app_start_fails_after_boot_test,
+            local_readiness_reports_unavailable_test,
+            app_start_failure_cleared_test,
+            application_starts_when_sup_fails_test
         ]},
         {ebs_snapshot_tags, [parallel], [
             build_snapshot_body_without_tags_test,
@@ -939,6 +957,7 @@ init_per_testcase(_TestCase, Config) ->
 end_per_testcase(_TestCase, _Config) ->
     %% A guard or fake pool left by a test that failed or timed out.
     _ = catch gen_server:stop(rqm_listener_guard),
+    _ = persistent_term:erase(?START_FAILURE_KEY),
     _ = catch exit(whereis(rqm_test_pool), kill),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
@@ -8622,7 +8641,7 @@ log(#{msg := Msg}, #{config := #{pid := Pid}}) ->
 %% A request that finds the init-state server busy gets a 503 with a body
 %% that says so, not a 500 from the call's exit.
 service_available_init_state_timeout_test(_Config) ->
-    ok = meck:new(rqm_init_state, [no_link]),
+    ok = meck:new(rqm_init_state, [passthrough, no_link]),
     ok = meck:expect(rqm_init_state, status_detail, fun() ->
         exit({timeout, {gen_server, call, [rqm_init_state, status_detail]}})
     end),
@@ -8639,3 +8658,206 @@ service_available_init_state_timeout_test(_Config) ->
     %% Other exits still propagate.
     ok = meck:expect(rqm_init_state, status_detail, fun() -> exit(boom) end),
     ?assertExit(boom, rqm_mgmt:service_available(#{}, {status, context})).
+
+%% =============================================================================
+%% Application start
+%% =============================================================================
+
+%% When rqm_sup fails to start during broker boot, the application still
+%% starts, with a supervisor that has no children, and the plugin reports
+%% that it failed, with the error (#341).
+app_start_survives_sup_error_test(_Config) ->
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    assert_started_failed("rqm_sup:start_link/0 returned {error, boom}").
+
+app_start_survives_sup_ignore_test(_Config) ->
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> ignore end),
+    assert_started_failed("rqm_sup:start_link/0 returned `ignore`").
+
+app_start_survives_raise_test(_Config) ->
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> error(boom) end),
+    assert_started_failed("application start raised error:boom").
+
+%% Once the broker has booted, as on `rabbitmq-plugins enable`, a failed
+%% start is returned as an error, so the command reports it.
+app_start_fails_after_boot_test(_Config) ->
+    ok = mock_broker_booting(false),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    ?assertEqual({error, boom}, rqm_app:start(normal, [])),
+    ok = meck:expect(rqm_sup, start_link, fun() -> ignore end),
+    ?assertEqual({error, rqm_sup_ignored}, rqm_app:start(normal, [])),
+    ok = meck:expect(rqm_sup, start_link, fun() -> error(boom) end),
+    ?assertEqual({error, {error, boom}}, rqm_app:start(normal, [])),
+    ?assertEqual(undefined, rqm_init_state:start_failure_detail()).
+
+%% A recorded start failure is cleared by a later successful start and by
+%% stop/1.
+app_start_failure_cleared_test(_Config) ->
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {error, boom} end),
+    {ok, Failed} = rqm_app:start(normal, []),
+    ok = stop_linked_sup(Failed),
+    ?assertMatch(#{status := <<"failed">>}, rqm_init_state:start_failure_detail()),
+    ok = rqm_app:stop([]),
+    ?assertEqual(undefined, rqm_init_state:start_failure_detail()),
+    {ok, Failed1} = rqm_app:start(normal, []),
+    ok = stop_linked_sup(Failed1),
+    ?assertNotEqual(undefined, rqm_init_state:start_failure_detail()),
+    Fake = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    ok = meck:expect(rqm_sup, start_link, fun() -> {ok, Fake} end),
+    ?assertEqual({ok, Fake}, rqm_app:start(normal, [])),
+    ?assertEqual(undefined, rqm_init_state:start_failure_detail()),
+    Fake ! stop.
+
+%% The application master accepts what start/2 returns when rqm_sup fails
+%% at boot, so the application starts. The mock fails like a real rqm_sup,
+%% whose process exits while linked to its caller. Then, after boot, the
+%% start fails. The last part shows this test would catch a start/2 that
+%% returned `ignore`.
+application_starts_when_sup_fails_test(_Config) ->
+    App = rqm_app_start_test,
+    ok = mock_broker_booting(true),
+    ok = meck:new(rqm_sup, [no_link]),
+    ok = meck:expect(rqm_sup, start_link, fun() ->
+        proc_lib:start_link(erlang, apply, [
+            fun() ->
+                proc_lib:init_ack({error, boom}),
+                exit({shutdown, boom})
+            end,
+            []
+        ])
+    end),
+    ok = load_rqm_app_test_application(App),
+    try
+        ?assertEqual(ok, application:start(App)),
+        ?assert(lists:keymember(App, 1, application:which_applications())),
+        ?assertEqual(undefined, whereis(rqm_init_state)),
+        ?assert(meck:called(rqm_sup, start_link, [])),
+        ok = application:stop(App),
+        ok = mock_broker_booting(false),
+        ?assertMatch({error, _}, application:start(App)),
+        ?assertNot(lists:keymember(App, 1, application:which_applications())),
+        ok = meck:new(rqm_app, [passthrough, no_link]),
+        ok = meck:expect(rqm_app, start, fun(_, _) -> ignore end),
+        ?assertMatch({error, {bad_return, _}}, application:start(App))
+    after
+        _ = application:stop(App),
+        _ = application:unload(App)
+    end.
+
+%% With the local init-state server not running, the readiness check reports
+%% the node `unavailable`, or `failed` after a failed start at boot, instead
+%% of exiting, so a start is refused with its usual error and hint (#341).
+local_readiness_reports_unavailable_test(_Config) ->
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ?assertEqual(undefined, whereis(rqm_init_state)),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), unavailable}]}},
+    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    Text = rqm_checks:format_validation_error(NotReady),
+    ?assertNotEqual(nomatch, string:find(Text, atom_to_list(node()))),
+    ok = persistent_term:put(?START_FAILURE_KEY, #{started_at => 0, failed_at => 1, error => boom}),
+    ?assertEqual(
+        {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
+        rqm_checks:check_plugin_ready_on_all_nodes()
+    ),
+    _ = persistent_term:erase(?START_FAILURE_KEY),
+    %% So does a server that does not answer in time.
+    ok = meck:new(rqm_init_state, [passthrough, no_link]),
+    ok = meck:expect(rqm_init_state, status, fun() ->
+        exit({timeout, {gen_server, call, [rqm_init_state, status]}})
+    end),
+    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    %% Other exits still propagate.
+    ok = meck:expect(rqm_init_state, status, fun() -> exit(boom) end),
+    ?assertExit(boom, rqm_checks:check_plugin_ready_on_all_nodes()).
+
+mock_broker_booting(Booting) ->
+    case lists:member(rabbit, meck:mocked()) of
+        true -> ok;
+        false -> ok = meck:new(rabbit, [passthrough, no_link])
+    end,
+    ok = meck:expect(rabbit, is_booting, fun() -> Booting end).
+
+load_rqm_app_test_application(App) ->
+    application:load(
+        {application, App, [
+            {description, "rqm_app start test"},
+            {vsn, "0"},
+            {modules, []},
+            {registered, []},
+            {applications, [kernel, stdlib]},
+            {mod, {rqm_app, []}}
+        ]}
+    ).
+
+%% Starts the plugin and checks it started without its children and reports
+%% that it failed, logging the cause before the line that says the plugin is
+%% unavailable.
+assert_started_failed(Cause) ->
+    Logged = capture_log_messages(fun() ->
+        put(rqm_app_start_result, rqm_app:start(normal, []))
+    end),
+    Result = erase(rqm_app_start_result),
+    ?assertMatch({ok, _}, Result),
+    {ok, Pid} = Result,
+    try
+        ?assert(meck:called(rqm_sup, start_link, [])),
+        ?assertEqual([], supervisor:which_children(Pid)),
+        ?assertEqual(undefined, whereis(rqm_init_state)),
+        {false, Req, {status, context}} =
+            rqm_mgmt:service_available(#{}, {status, context}),
+        Body = rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+        ?assertMatch(
+            #{
+                <<"status">> := <<"failed">>,
+                <<"attempts">> := 1,
+                <<"max_attempts">> := 1,
+                <<"started_at">> := _,
+                <<"failed_at">> := _,
+                <<"error">> := _
+            },
+            Body
+        ),
+        %% The reason is in the log only: the body is sent unauthorised.
+        ?assertEqual(nomatch, binary:match(maps:get(<<"error">>, Body), <<"boom">>)),
+        Indexes = [
+            index_of_first(fun(M) -> string:find(M, Text) =/= nomatch end, Logged)
+         || Text <- [Cause, "the plugin failed to start and is unavailable"]
+        ],
+        ?assertMatch([I, J] when is_integer(I) andalso is_integer(J) andalso I < J, Indexes)
+    after
+        stop_linked_sup(Pid)
+    end.
+
+index_of_first(Pred, List) ->
+    index_of_first(Pred, List, 1).
+
+index_of_first(_Pred, [], _N) ->
+    undefined;
+index_of_first(Pred, [H | T], N) ->
+    case Pred(H) of
+        true -> N;
+        false -> index_of_first(Pred, T, N + 1)
+    end.
+
+stop_linked_sup(Pid) ->
+    true = unlink(Pid),
+    MRef = erlang:monitor(process, Pid),
+    exit(Pid, shutdown),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    after 5000 -> error({sup_did_not_stop, Pid})
+    end.

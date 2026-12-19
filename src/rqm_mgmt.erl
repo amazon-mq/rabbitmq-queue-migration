@@ -86,7 +86,8 @@ service_available(ReqData, {EndpointType, Context}) ->
 %% The init-state server answers from its state, but not while it is running
 %% a schema setup attempt, which can outlast the call's timeout, nor while it
 %% is not running, before the plugin has started it or after it stops. Report
-%% that as unavailable rather than failing the request.
+%% that as unavailable rather than failing the request, or as failed when the
+%% plugin failed to start at broker boot (#341).
 init_status_detail() ->
     try
         rqm_init_state:status_detail()
@@ -95,12 +96,18 @@ init_status_detail() ->
             Reason =:= timeout; Reason =:= noproc; Reason =:= shutdown; Reason =:= normal
         ->
             ?LOG_DEBUG("rqm: init state server did not answer (~tp); replying 503", [Reason]),
-            {ok,
-                {not_ready, #{
-                    status => <<"unavailable">>,
-                    version => rqm_util:plugin_version(),
-                    reason => <<"The plugin did not report its initialization state in time">>
-                }}}
+            case rqm_init_state:start_failure_detail() of
+                undefined ->
+                    {ok,
+                        {not_ready, #{
+                            status => <<"unavailable">>,
+                            version => rqm_util:plugin_version(),
+                            reason =>
+                                <<"The plugin did not report its initialization state in time">>
+                        }}};
+                Detail ->
+                    {ok, {not_ready, Detail}}
+            end
     end.
 
 content_types_accepted(ReqData, {EndpointType, Context}) ->
