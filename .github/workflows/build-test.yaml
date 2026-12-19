@@ -15,6 +15,7 @@ permissions:
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - id: restore-rabbitmq-server-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -51,6 +52,9 @@ jobs:
   integration-test:
     needs: build-test
     runs-on: ubuntu-24.04
+    # A timed-out job is cancelled, not failed, so the log steps below
+    # also run when cancelled.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -68,7 +72,10 @@ jobs:
           echo "127.0.0.1 rmq2" | sudo tee -a /etc/hosts
       - run: make --file ${{ github.workspace }}/integration-test.mk integration-test
       - name: Maybe collect RabbitMQ logs
-        if: failure()
+        if: failure() || cancelled()
+        # Leave the upload step time to run within the 5 minutes a
+        # cancelled job is given.
+        timeout-minutes: 2
         run: |
           mkdir -p ${{ github.workspace }}/broker-logs
           for node in rmq0 rmq1 rmq2; do
@@ -78,7 +85,7 @@ jobs:
             echo ""
           done
       - name: Maybe upload RabbitMQ logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rabbitmq-logs-integration
