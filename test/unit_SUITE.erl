@@ -9022,7 +9022,11 @@ init_state_runs_earlier_version_fix_test(_Config) ->
     ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
     ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
     ok = meck:new(rabbit_nodes, [passthrough, no_link]),
-    ok = meck:expect(rabbit_nodes, list_running, fun() -> ['rabbit@other', node()] end),
+    ok = meck:expect(rabbit_nodes, list_running, fun() ->
+        ['rabbit@other', 'rabbit@ram', node()]
+    end),
+    ok = meck:new(rabbit_mnesia, [no_link]),
+    ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> ['rabbit@other', node()] end),
     ok = meck:new(rqm_db, [passthrough, no_link]),
     ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
         {error, {no_exists, queue_migration_meta}}
@@ -9035,7 +9039,8 @@ init_state_runs_earlier_version_fix_test(_Config) ->
                 [queue_migration, queue_migration_status, queue_migration_meta]
             ])
         ),
-        %% The marker table gets a copy on every running node.
+        %% The marker table gets a copy on every running disc node, and
+        %% none on the RAM node, which cannot hold one.
         [MetaDef] = [
             Def
          || {_, {rabbit_table, create, [queue_migration_meta, Def]}, _} <- meck:history(
@@ -9072,6 +9077,8 @@ init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
     ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
     ok = meck:new(rabbit_nodes, [passthrough, no_link]),
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:new(rabbit_mnesia, [no_link]),
+    ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> [node()] end),
     ok = meck:new(rqm_checks, [passthrough, no_link]),
     ok = meck:expect(rqm_checks, check_cluster_partitions, fun() -> {error, partitions_detected} end),
     ok = meck:new(rqm_db, [passthrough, no_link]),

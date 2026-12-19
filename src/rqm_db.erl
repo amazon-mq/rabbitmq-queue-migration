@@ -677,7 +677,7 @@ is_unfinished(#queue_migration{}) ->
 %% from a migration's own snapshots, or one whose coordinator stopped.
 %%
 %% Whether the fix has run is kept in the queue_migration_meta table, which
-%% is replicated to every node and survives restarts, and is written on the
+%% is replicated to every disc node and survives restarts, and is written on the
 %% first run even when there is nothing to fix, so a record left unfinished
 %% after that is a real orphan and keeps refusing starts. Reading the marker,
 %% failing the records and writing the marker are one transaction, which

@@ -261,6 +261,15 @@ format_id({_, _} = Id) ->
 format_id(Id) ->
     io_lib:format("~tp", [Id]).
 
+%% This node and every running disc node. A RAM node cannot hold a disc
+%% copy: naming one makes the table's creation fail with bad_type on every
+%% node, so it is left out. On a RAM node itself the ensure_table_copy/3
+%% below cannot add a disc copy either, as for the other tables.
+meta_copy_nodes() ->
+    DiscNodes = rabbit_mnesia:cluster_nodes(disc),
+    Running = [N || N <- rabbit_nodes:list_running(), lists:member(N, DiscNodes)],
+    lists:usort([node() | Running]).
+
 try_setup_schema() ->
     try
         ?LOG_DEBUG("rqm: setting up schema"),
@@ -277,13 +286,13 @@ try_setup_schema() ->
                 {disc_copies, [node()]},
                 {type, ordered_set}
             ]},
-            %% Created with a copy on every running node, so the one-time
-            %% fix's marker is on every node from the start; a node that
-            %% joins later adds its copy below.
+            %% Created with a copy on every running disc node, so the
+            %% one-time fix's marker is on every disc node from the start; a
+            %% node that joins later adds its copy below.
             {queue_migration_meta, [
                 {record_name, queue_migration_meta},
                 {attributes, record_info(fields, queue_migration_meta)},
-                {disc_copies, lists:usort([node() | rabbit_nodes:list_running()])},
+                {disc_copies, meta_copy_nodes()},
                 {type, set}
             ]}
         ],
