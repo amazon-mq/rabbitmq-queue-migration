@@ -296,28 +296,29 @@ How to recover depends on your cluster's `cluster_partition_handling` strategy a
 
 **Symptom:** Every request to `/api/queue-migration/*` returns `503 Service Unavailable` with a JSON body whose `status` field is `initializing`, `unavailable` or `failed`.
 
-**Why this happens:** Starting in plugin version 1.1.0, the plugin's Mnesia table setup runs asynchronously after the broker starts so that table-setup failures cannot abort broker boot. Until the tables are ready, the plugin's HTTP routes return 503. See [HTTP API: Plugin Initialization States](HTTP_API.md#plugin-initialization-states) for the response contract.
+**Why this happens:** Starting in plugin version 1.1.0, the plugin's Mnesia table setup runs asynchronously after the broker starts so that table-setup failures cannot abort broker boot. Until the tables are ready, and, from 2.2.0, the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) has run, the plugin's HTTP routes return 503. See [HTTP API: Plugin Initialization States](HTTP_API.md#plugin-initialization-states) for the response contract.
 
 #### While `initializing`
 
-The plugin is still attempting to create and load its Mnesia tables. The retry budget is 10 attempts of 30 seconds each, totalling 5 minutes. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
+The plugin is still attempting to create and load its Mnesia tables, or, once they are loaded, to run the one-time fix of records left by an earlier version. The retry budget is 10 attempts of 30 seconds each, totalling 5 minutes. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
 
 The most common reasons for the plugin to spend time in `initializing`:
 
 1. **Cluster recovery from a full cluster reboot.** When peer nodes are not yet up, `rabbit_table:wait/1` blocks until peer Mnesia replicas come online. As nodes come up one at a time, the plugin's tables on this node become reachable and the plugin transitions to `ready`.
 2. **Slow disc IO during peer Mnesia replication.** Large Mnesia datasets take longer to load.
+3. **First start of 2.2.0 or later while a node is down or the cluster is partitioned.** The table that records the one-time fix of records left by an earlier version is created only while every cluster node is running and connected. Each attempt logs `{marker_table_not_created, Reason}` until then.
 
 #### While `unavailable`
 
-The plugin did not report its state within 5 seconds, usually because a table setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
+The plugin did not report its state within 5 seconds, usually because a setup attempt is running. Retry the request; it is answered once the attempt ends, with `initializing`, `failed` or a normal response.
 
 #### After `failed`
 
-The plugin exhausted its retry budget without ever loading its tables, or failed to start at all. Common causes:
+The plugin exhausted its retry budget without completing a setup attempt (loading its tables, then running the one-time fix of records left by an earlier version), or failed to start at all. Common causes:
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
 2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`.
-3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[error] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure.
+3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[warning] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
 4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` points to the broker log. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 **Recovery:** Once the underlying issue is resolved (peer replicas are reachable, schema is consistent, etc.), retry initialisation by running:
@@ -388,6 +389,8 @@ The first line is also logged for handled queue failures; the reason after it id
 **Cause:** The node coordinating the migration was restarted or crashed while it ran, so its record was never finished. The other nodes may still be migrating the queues they were given, and the lost node's shovels can be restarted on another node, so its queues can keep changing after it stopped.
 
 The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
+
+Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Such a record needs no status change, but can still be marked `rollback_completed` after a restore, or `rollback_skipped`, since the plugin does not know whether it was rolled back. For each of its queues still `in_progress` or `failed`, do steps 2 to 4 below, skipping step 1, and in step 4 use steps 1 to 3 of [Recovering a Failed Queue](#recovering-a-failed-queue); marking it is optional.
 
 **Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.
 
@@ -749,7 +752,7 @@ A restore returns the cluster to the moment this migration run started, after it
 1. **Stop RabbitMQ on all nodes**
 2. **Restore from snapshots** (EBS or tar - see [Snapshots Guide](SNAPSHOTS.md))
 3. **Restart RabbitMQ cluster**
-4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
+4. **Mark the migration rolled back.** The restored record reads `in_progress`, as it did when the snapshots were taken. If the snapshots were taken by a plugin version before 2.2.0 and the cluster now runs 2.2.0 or later, it reads `failed` instead once the plugin reports `ready`: the [one-time fix](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) runs again on the restored cluster before that. Mark it `rollback_completed` all the same; that works whether it reads `in_progress` or `failed`. Until a `rollback_pending` migration is marked, no other migration can start (see [HTTP API](HTTP_API.md#authentication) for the user it needs):
    ```bash
    curl -u guest:guest -X POST -H 'Content-Type: application/json' \
      -d '{"status":"rollback_completed"}' \

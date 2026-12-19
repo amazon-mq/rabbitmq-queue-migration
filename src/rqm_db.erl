@@ -60,6 +60,9 @@
     is_unfinished/1
 ]).
 
+%% One-time fix of records left by an earlier plugin version
+-export([fail_unfinished_from_earlier_version/0, failed_by_earlier_version_fix/1]).
+
 %% General queue operations
 
 %% @doc Get message count for a queue
@@ -665,6 +668,96 @@ is_unfinished(#queue_migration{status = interrupted, completed_at = undefined}) 
     true;
 is_unfinished(#queue_migration{}) ->
     false.
+
+%% @doc The first time this plugin version starts on a cluster, mark failed
+%% every migration that an earlier version left unfinished (is_unfinished/1),
+%% so that none of them refuses a start as orphaned (#365). Releases before
+%% 2.2.0 do not refuse a start for such a record, so a cluster upgraded from
+%% one can hold records that version never finished: for example one restored
+%% from a migration's own snapshots, or one whose coordinator stopped.
+%%
+%% Whether the fix has run is kept in the queue_migration_meta table, which
+%% is replicated to every node and survives restarts, and is written on the
+%% first run even when there is nothing to fix, so a record left unfinished
+%% after that is a real orphan and keeps refusing starts. Reading the marker,
+%% failing the records and writing the marker are one transaction, which
+%% write-locks the marker's key, so when several nodes start at once, one of
+%% them does the fix and the others find the marker.
+%%
+%% rollback_pending migrations are left as they are: each one is an
+%% operator's decision to make, and refuses starts until it is made.
+-spec fail_unfinished_from_earlier_version() ->
+    {ok, already_done} | {ok, {failed, [term()]}} | {error, term()}.
+fail_unfinished_from_earlier_version() ->
+    Version = rqm_util:plugin_version(),
+    F = fun() ->
+        case mnesia:read(queue_migration_meta, earlier_version_fix, write) of
+            [_] ->
+                already_done;
+            [] ->
+                ok = mnesia:write_lock_table(queue_migration),
+                Now = os:timestamp(),
+                Unfinished =
+                    mnesia:match_object(
+                        queue_migration, #queue_migration{status = in_progress, _ = '_'}, write
+                    ) ++
+                        mnesia:match_object(
+                            queue_migration,
+                            #queue_migration{
+                                status = interrupted, completed_at = undefined, _ = '_'
+                            },
+                            write
+                        ),
+                Ids = [fail_left_by_earlier_version(M, Version, Now) || M <- Unfinished],
+                ok = mnesia:write(#queue_migration_meta{
+                    key = earlier_version_fix,
+                    value = #{version => Version, node => node(), at => Now, failed => Ids}
+                }),
+                {failed, Ids}
+        end
+    end,
+    case mnesia:transaction(F) of
+        {atomic, Result} -> {ok, Result};
+        {aborted, Reason} -> {error, Reason}
+    end.
+
+%% @doc Whether the one-time fix marked this migration failed. Only such a
+%% failed migration may later be marked rollback_completed or
+%% rollback_skipped: the fix cannot tell whether it was rolled back, and a
+%% restore of snapshots taken before the upgrade brings its record back
+%% in_progress, for the fix to mark failed again.
+-spec failed_by_earlier_version_fix(term()) -> boolean().
+failed_by_earlier_version_fix(MigrationId) ->
+    try mnesia:dirty_read(queue_migration_meta, earlier_version_fix) of
+        [#queue_migration_meta{value = #{failed := Ids}}] -> lists:member(MigrationId, Ids);
+        _ -> false
+    catch
+        exit:{aborted, _} -> false
+    end.
+
+fail_left_by_earlier_version(
+    #queue_migration{id = Id, status = Status, error = Error0} = Migration0, Version, Now
+) ->
+    Error1 = left_by_earlier_version_error(Status, Version, Error0),
+    Migration1 = Migration0#queue_migration{status = failed, completed_at = Now, error = Error1},
+    ok = mnesia:write(Migration1),
+    Id.
+
+left_by_earlier_version_error(Status, Version, Error) ->
+    Text = rqm_util:unicode_format(
+        "Left ~ts by an earlier plugin version, which did not finish it. Marked failed by "
+        "the one-time fix when version ~ts started on this cluster. The plugin cannot tell "
+        "whether the cluster was restored from this migration's snapshots",
+        [Status, Version]
+    ),
+    case Error of
+        undefined ->
+            Text;
+        _ when is_binary(Error) ->
+            rqm_util:unicode_format("~ts. Earlier error: ~ts", [Text, Error]);
+        _ ->
+            rqm_util:unicode_format("~ts. Earlier error: ~tp", [Text, Error])
+    end.
 
 %% Store original queue metadata for rollback
 -spec store_original_queue_metadata(#resource{}, term(), term(), term()) ->
