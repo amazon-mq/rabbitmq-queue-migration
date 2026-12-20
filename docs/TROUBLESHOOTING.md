@@ -317,7 +317,7 @@ The plugin did not report its state within 5 seconds, usually because a setup at
 The plugin exhausted its retry budget without completing a setup attempt (loading its tables, then running the one-time fix of records left by an earlier version), or failed to start at all. Common causes:
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
-2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`.
+2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`. If a node that held the plugin's tables cannot come back, see [A node holding the plugin's tables cannot come back](#a-node-holding-the-plugins-tables-cannot-come-back).
 3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[warning] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
 4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` points to the broker log. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
@@ -329,6 +329,27 @@ rabbitmq-plugins enable rabbitmq_queue_migration
 ```
 
 on each broker node. The plugin restarts its state machine from `initializing` and runs the same retry loop.
+
+#### A node holding the plugin's tables cannot come back
+
+Every disc node in the cluster holds a copy of the plugin's three tables: `queue_migration`, `queue_migration_status` and `queue_migration_meta`. When the cluster is restarted, or restored from snapshots, without one of its nodes, `rabbitmqctl force_boot` lets RabbitMQ load its own tables but not the plugin's. The plugin waits for the missing node, stays `initializing`, then reports `failed`. Until it reports `ready`, no migration can be marked, and `rabbitmqctl forget_cluster_node` cannot remove the lost node either: it fails with `{failed_to_remove_node, <node>, {no_exists, <table>}}`.
+
+Force-loading the tables uses the surviving node's copy, so any change that only the lost node recorded is gone. Do it only once you know that node will not come back.
+
+1. On one surviving node, force-load the plugin's tables. Each one reports `yes`:
+   ```bash
+   rabbitmqctl eval '[{T, mnesia:force_load_table(T)} || T <- [queue_migration, queue_migration_status, queue_migration_meta]].'
+   ```
+2. On each surviving node, restart the plugin, then check that `rabbitmqctl eval 'rqm_init_state:status().'` prints `ready`:
+   ```bash
+   rabbitmq-plugins disable rabbitmq_queue_migration
+   rabbitmq-plugins enable rabbitmq_queue_migration
+   ```
+3. Mark the migration, as in step 4 of [Restore from snapshots](#rollback-and-recovery).
+4. On a surviving node, remove the lost node from the cluster. Until then, `POST /api/queue-migration/check/:vhost` reports `"overall_ready": false`, with "Some cluster nodes are down. Ensure all cluster nodes are running before migration.":
+   ```bash
+   rabbitmqctl forget_cluster_node <lost_node>
+   ```
 
 ---
 
@@ -758,7 +779,7 @@ A restore returns the cluster to the moment this migration run started, after it
      -d '{"status":"rollback_completed"}' \
      http://localhost:15672/api/queue-migration/status/<migration_id>
    ```
-   Or, on a cluster node, mark it with `rabbitmqctl eval`, which returns `{ok,changed}`. The plugin must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](#plugin-initialization).
+   Or, on a cluster node, mark it with `rabbitmqctl eval`, which returns `{ok,changed}`. The plugin must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](#plugin-initialization). If a node holding the plugin's tables cannot come back, see [A node holding the plugin's tables cannot come back](#a-node-holding-the-plugins-tables-cannot-come-back).
    ```bash
    rabbitmqctl eval 'rqm:mark_rollback_completed(<<"<migration_id>">>).'
    ```
