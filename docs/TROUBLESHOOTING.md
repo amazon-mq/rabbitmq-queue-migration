@@ -332,7 +332,7 @@ on each broker node. The plugin restarts its state machine from `initializing` a
 
 #### A node holding the plugin's tables cannot come back
 
-Every disc node in the cluster holds a copy of the plugin's three tables: `queue_migration`, `queue_migration_status` and `queue_migration_meta`. When the cluster is restarted, or restored from snapshots, without one of its nodes, `rabbitmqctl force_boot` lets RabbitMQ load its own tables but not the plugin's. The plugin waits for the missing node, stays `initializing`, then reports `failed`. Until it reports `ready`, no migration can be marked, and `rabbitmqctl forget_cluster_node` cannot remove the lost node either: it fails with `{failed_to_remove_node, <node>, {no_exists, <table>}}`.
+Every disc node in the cluster holds a copy of the plugin's three tables: `queue_migration`, `queue_migration_status` and `queue_migration_meta`. When the cluster is restarted, or restored from snapshots, without one of its nodes, `rabbitmqctl force_boot` lets RabbitMQ load its own tables but not the plugin's. The plugin waits for the missing node, stays `initializing`, then reports `failed`. Until it reports `ready`, no migration can be marked, and until its tables are loaded, `rabbitmqctl forget_cluster_node` cannot remove the lost node either: it fails with `{failed_to_remove_node, <node>, {no_exists, <table>}}`.
 
 Force-loading makes one node's copy of the tables the copy every surviving node uses, so run it on the surviving node that stopped last. Any change that only the lost node recorded is gone, and so is any change another node recorded after the one you force-load on stopped. Do it only once you know the lost node will not come back.
 
@@ -349,7 +349,7 @@ Force-loading makes one node's copy of the tables the copy every surviving node 
    rabbitmq-plugins disable rabbitmq_queue_migration
    rabbitmq-plugins enable rabbitmq_queue_migration
    ```
-4. If you restored the cluster from this migration's snapshots, mark it `rollback_completed`, as in step 4 of [After Failed Migration](#after-failed-migration). Otherwise do not: nothing was rolled back. Recover each failed queue in place instead (see [Recovering a Failed Queue](#recovering-a-failed-queue)), which ends with marking the migration `rollback_skipped`.
+4. If you restored the cluster from this migration's snapshots, mark it `rollback_completed`, as in step 4 of [After Failed Migration](#after-failed-migration). Otherwise do not: nothing was rolled back. Follow the recovery for how the migration ended instead: [Recovering a Failed Queue](#recovering-a-failed-queue) for one left `rollback_pending`, or [Node Lost During a Migration](#node-lost-during-a-migration) for one that ended `failed`.
 
 ---
 
