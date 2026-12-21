@@ -103,15 +103,9 @@ rabbitmqctl sync_queue <queue_name>
 
 **Resolution:**
 
-**Option A:** Change overflow policy
-```bash
-# Delete and recreate queue with different policy
-# Or use policy to override:
-rabbitmqctl set_policy overflow-policy '^<queue_pattern>$' \
-  '{"overflow":"drop-head"}' --apply-to queues
-```
+**Option A:** Delete the queue and declare it again without `x-overflow=reject-publish-dlx`, for example with `x-overflow=drop-head` or `x-overflow=reject-publish`. A policy cannot clear this reason: the plugin checks the queue's declared `x-overflow` argument, and for a classic queue the declared argument wins over a policy's `overflow`. A new policy can also replace the queue's `ha-mode` policy, because only one policy applies to a queue; the queue then loses its mirrors and is left out of the migration as ineligible.
 
-**Option B:** Accept that queue cannot be migrated to quorum type
+**Option B:** Accept that queue cannot be migrated to quorum type, and skip it
 
 ---
 
@@ -340,7 +334,7 @@ Repeat until all suitable queues migrated (850 total).
 
 - Sync the 30 unsynchronized queues
 - Remove `x-expires` argument or `expires` policy from the 15 queues flagged with `queue_expires`
-- Change overflow policy on 5 queues
+- Redeclare the 5 queues flagged with `unsuitable_overflow` without `x-overflow=reject-publish-dlx`
 
 #### Step 5: Final Migration
 

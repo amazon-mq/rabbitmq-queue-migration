@@ -664,7 +664,7 @@ Performance varies significantly based on:
 4. **Classic-Specific**: `x-queue-master-locator` and `x-queue-version` removed
 
 ### Application Impact
-- Applications using `reject-publish-dlx` must change overflow policy before migration
+- Queues declared with `x-overflow=reject-publish-dlx` must be deleted and declared again without it before migration, or skipped; a policy cannot clear `unsuitable_overflow`
 - Priority queue usage patterns may need adjustment
 - Memory usage patterns will change with quorum queues
 
