@@ -334,22 +334,22 @@ on each broker node. The plugin restarts its state machine from `initializing` a
 
 Every disc node in the cluster holds a copy of the plugin's three tables: `queue_migration`, `queue_migration_status` and `queue_migration_meta`. When the cluster is restarted, or restored from snapshots, without one of its nodes, `rabbitmqctl force_boot` lets RabbitMQ load its own tables but not the plugin's. The plugin waits for the missing node, stays `initializing`, then reports `failed`. Until it reports `ready`, no migration can be marked, and `rabbitmqctl forget_cluster_node` cannot remove the lost node either: it fails with `{failed_to_remove_node, <node>, {no_exists, <table>}}`.
 
-Force-loading the tables uses the surviving node's copy, so any change that only the lost node recorded is gone. Do it only once you know that node will not come back.
+Force-loading makes one node's copy of the tables the copy every surviving node uses, so run it on the surviving node that stopped last. Any change that only the lost node recorded is gone, and so is any change another node recorded after the one you force-load on stopped. Do it only once you know the lost node will not come back.
 
-1. On one surviving node, force-load the plugin's tables. Each one reports `yes`:
+1. On the surviving node that stopped last, force-load the plugin's tables. Each one reports `yes`. After a restore from snapshots taken by a plugin version before 2.2.0, `queue_migration_meta` reports `{error,{no_exists,queue_migration_meta}}` instead, because it does not exist yet; the plugin creates it in step 3.
    ```bash
    rabbitmqctl eval '[{T, mnesia:force_load_table(T)} || T <- [queue_migration, queue_migration_status, queue_migration_meta]].'
    ```
-2. On each surviving node, restart the plugin, then check that `rabbitmqctl eval 'rqm_init_state:status().'` prints `ready`:
+2. On the same node, remove the lost node from the cluster. The plugin creates a missing `queue_migration_meta` only while every cluster node is running, and while the lost node is still a member, the pre-migration checks fail with "Some cluster nodes are down. Ensure all cluster nodes are running before migration.":
+   ```bash
+   rabbitmqctl forget_cluster_node <lost_node>
+   ```
+3. On each surviving node, restart the plugin, then check that `rabbitmqctl eval 'rqm_init_state:status().'` prints `ready`:
    ```bash
    rabbitmq-plugins disable rabbitmq_queue_migration
    rabbitmq-plugins enable rabbitmq_queue_migration
    ```
-3. Mark the migration, as in step 4 of [Restore from snapshots](#rollback-and-recovery).
-4. On a surviving node, remove the lost node from the cluster. Until then, `POST /api/queue-migration/check/:vhost` reports `"overall_ready": false`, with "Some cluster nodes are down. Ensure all cluster nodes are running before migration.":
-   ```bash
-   rabbitmqctl forget_cluster_node <lost_node>
-   ```
+4. If you restored the cluster from this migration's snapshots, mark it `rollback_completed`, as in step 4 of [After Failed Migration](#after-failed-migration). Otherwise do not: nothing was rolled back. Recover each failed queue in place instead (see [Recovering a Failed Queue](#recovering-a-failed-queue)), which ends with marking the migration `rollback_skipped`.
 
 ---
 
