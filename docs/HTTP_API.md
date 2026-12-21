@@ -939,7 +939,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-if (( $# != 1 ))
+if (( $# != 1 )) || [[ -z "$1" ]]
 then
     echo "Usage: $0 <migration_id>" >&2
     exit 1
@@ -947,6 +947,7 @@ fi
 
 declare -r url="http://localhost:15672/api/queue-migration/status/$1"
 declare -ri interval=5
+declare -ri timeout=3600
 declare -i http_code
 
 while true
@@ -963,14 +964,23 @@ do
     fi
 
     status=$(jq -r '.migration.status' <<< "$body")
+    completed_at=$(jq -r '.migration.completed_at' <<< "$body")
 
+    # An interrupted migration is still stopping until completed_at is set.
     if [[ "$status" == completed ]]
     then
         echo 'Migration completed successfully'
         exit 0
-    elif [[ "$status" == failed ]] || [[ "$status" == rollback_pending ]]
+    elif [[ "$status" != pending ]] && [[ "$status" != in_progress ]] &&
+        ! { [[ "$status" == interrupted ]] && [[ "$completed_at" == null ]]; }
     then
-        echo "Migration failed: $status"
+        echo "Migration did not complete: $status" >&2
+        exit 1
+    fi
+
+    if (( SECONDS >= timeout ))
+    then
+        echo "Timed out after $timeout seconds, status: $status" >&2
         exit 1
     fi
 
