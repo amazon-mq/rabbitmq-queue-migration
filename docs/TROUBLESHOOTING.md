@@ -79,8 +79,9 @@ du -sh /var/lib/rabbitmq/mnesia/rabbit@*/queues
 # Remove old log files
 find /var/log/rabbitmq -name '*.log.*' -mtime +7 -delete
 
-# Check for unused queues
-rabbitmqctl list_queues name messages consumers | grep ' 0 0$'
+# List the queues with no messages and no consumers, one vhost at a time
+rabbitmqctl list_queues --quiet --no-table-headers -p <vhost> name messages consumers |
+  awk -F '\t' '$2 == 0 && $3 == 0 { print $1 }'
 
 # Increase disk capacity if needed
 ```
