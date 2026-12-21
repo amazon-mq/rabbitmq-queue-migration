@@ -387,9 +387,9 @@ curl -u guest:guest http://localhost:15672/api/shovels
 - `rqm: exception creating shovel <name>: <reason>, retrying (N attempts left)`
 - `rqm: failed to create shovel <name> after all retries`
 
-**Cause:** A race condition in `mirrored_supervisor:child/2` causes a `badmatch` exception during shovel cleanup. If this occurs frequently enough, the shovel supervisor exceeds its restart intensity and stops, preventing new shovels from being created.
+**Cause:** A race condition in `mirrored_supervisor:child/2` causes a `badmatch` exception when the same shovel is deleted twice at once, for example by the shovel plugin's periodic cleanup on two nodes. A single crash stops the node's dynamic shovel supervisor, and RabbitMQ does not restart it, so no new shovel can be created on that node.
 
-**Note:** This is fixed in RabbitMQ 4.1.x and later via [rabbitmq/rabbitmq-server#15229](https://github.com/rabbitmq/rabbitmq-server/pull/15229). On RabbitMQ 3.13.x this fix must be backported manually. Amazon MQ for RabbitMQ includes this fix.
+**Note:** This is fixed by [rabbitmq/rabbitmq-server#15229](https://github.com/rabbitmq/rabbitmq-server/pull/15229), released in RabbitMQ 4.1.8 and 4.2.3. No RabbitMQ 3.13.x release includes it; see [Resolution Paths](OSS_313_KNOWN_ISSUES.md#resolution-paths) for the change to apply to your own build. Amazon MQ for RabbitMQ includes this fix.
 
 **Solution:** The plugin retries creating each shovel (up to 10 attempts, and a second round of up to 10 if the new shovel does not start), so the first line alone is not a failure. The second line is final: that queue is marked failed and the migration ends `rollback_pending`. Then:
 

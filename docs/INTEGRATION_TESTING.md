@@ -141,6 +141,15 @@ The test uses a 3-node RabbitMQ cluster with unique ports per node:
 
 **Key Design:** Each node listens on unique ports both inside and outside the container, allowing the Java test to discover and connect to all nodes via localhost with proper port mapping.
 
+### RabbitMQ Image
+
+The nodes run the `rabbitmq:3.13.7-management` image with one change: the
+`mirrored_supervisor` module is rebuilt from `test/integration/docker/mirrored_supervisor.erl`,
+the 3.13.7 source with the fix for rabbitmq/rabbitmq-server#15229 applied. Without it, a
+shovel supervisor crash can fail a test at random; see
+[Known Issues on Open-Source RabbitMQ 3.13.7](OSS_313_KNOWN_ISSUES.md). `make start-cluster`
+copies the file into each node's build directory.
+
 ### RabbitMQ Configuration
 
 All nodes use identical configuration:
