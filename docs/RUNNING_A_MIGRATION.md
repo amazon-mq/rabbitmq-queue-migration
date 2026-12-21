@@ -63,7 +63,7 @@ The response returns a `migration_id` used to monitor progress:
 
 ```json
 {
-  "migration_id": "ZzJnQ2Jn...",
+  "migration_id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
   "status": "started"
 }
 ```

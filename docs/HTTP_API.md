@@ -45,7 +45,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 {
   "error": "conflict",
   "reason": "The migration is completed. Only a migration that is rollback_pending, or one left in_progress or interrupted by a snapshot restore, or one an earlier plugin version left unfinished and this version marked failed, can be marked rollback_completed.",
-  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "migration_id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
   "status": "completed"
 }
 ```
@@ -53,7 +53,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots. The plugin on that node must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization). It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
 
 ```bash
-rabbitmqctl eval 'rqm:mark_rollback_completed(<<"ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz">>).'
+rabbitmqctl eval 'rqm:mark_rollback_completed(<<"g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE">>).'
 ```
 
 | Result | Meaning |
@@ -260,7 +260,7 @@ The body is optional. An empty body means the defaults. Any other body must be a
 **Response (200 OK):**
 ```json
 {
-  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "migration_id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
   "status": "started"
 }
 ```
@@ -371,7 +371,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
   "version": "1.2.1",
   "migrations": [
     {
-      "id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+      "id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
       "display_id": "/ (2025-12-21 10:30:00) on rabbit@node1",
       "vhost": "/",
       "started_at": "2025-12-21 10:30:00",
@@ -453,14 +453,14 @@ GET /api/queue-migration/status/:migration_id
 **Request:**
 ```bash
 curl -u guest:guest \
-  http://localhost:15672/api/queue-migration/status/ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz
+  http://localhost:15672/api/queue-migration/status/g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE
 ```
 
 **Response (200 OK):**
 ```json
 {
   "migration": {
-    "id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+    "id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
     "display_id": "/ (2025-12-21 10:30:00) on rabbit@node1",
     "vhost": "/",
     "started_at": "2025-12-21 10:30:00",
@@ -556,14 +556,14 @@ POST /api/queue-migration/interrupt/:migration_id
 **Request:**
 ```bash
 curl -u guest:guest -X POST \
-  http://localhost:15672/api/queue-migration/interrupt/ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz
+  http://localhost:15672/api/queue-migration/interrupt/g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE
 ```
 
 **Success Response (200 OK):**
 ```json
 {
   "interrupted": true,
-  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"
+  "migration_id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE"
 }
 ```
 
@@ -594,7 +594,7 @@ Returned when the migration is neither `in_progress` nor `interrupted`, for exam
 {
   "error": "conflict",
   "reason": "The migration is completed. Only a migration that is in_progress can be interrupted.",
-  "migration_id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "migration_id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
   "status": "completed"
 }
 ```
@@ -846,7 +846,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 **Response (200 OK):**
 ```json
 {
-  "id": "ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz",
+  "id": "g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE",
   "display_id": "/ (2025-12-21 10:30:00) on rabbit@node1",
   "vhost": "/",
   "status": "rollback_pending",
@@ -922,7 +922,7 @@ Source: `rqm_util:generate_migration_id/0` and `rqm_util:format_migration_id/1`.
 
 **Example:**
 ```
-ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz
+g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE
 ```
 
 **URL Encoding:** When using migration IDs in URLs, ensure proper URL encoding of special characters.
@@ -1001,8 +1001,8 @@ A `503 Service Unavailable` response from any endpoint carries a JSON body whose
 ```json
 {
   "error": "bad_request",
-  "reason": "1 earlier migration(s) are rollback_pending: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
-  "rollback_pending_migration_ids": ["ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"]
+  "reason": "1 earlier migration(s) are rollback_pending: / (2025-12-21 10:30:00) on rabbit@node1 (id g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE). Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration.",
+  "rollback_pending_migration_ids": ["g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE"]
 }
 ```
 One or more earlier migrations, in any vhost, failed and are waiting for a rollback. `rollback_pending_migration_ids` lists every one, most recent first, and the reason names each by vhost, start time and node, so a record left from an earlier plugin version can be told from a fresh failure. The reason suggests a restore only for a migration that recorded snapshots (not one that ran in snapshot mode `none`), and marks the others `no snapshots`. `/check` reports the same as its `no_rollback_pending` check.
@@ -1013,8 +1013,8 @@ One or more earlier migrations, in any vhost, failed and are waiting for a rollb
 ```json
 {
   "error": "bad_request",
-  "reason": "1 earlier migration(s) did not finish, because their coordinator stopped: / (2025-12-21 10:30:00) on rabbit@node1 (id ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz). Other nodes may still be migrating the queues they were given. Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration. See Coordinator Stopped in the plugin's troubleshooting guide for what to check after marking it.",
-  "orphaned_migration_ids": ["ZzJnQ2JnWUE4VTJOS0pzQmR4aHlZV0pwYVhRdE1VQlRSVUV0TTB4SE5VaFdTbFZYU2tz"]
+  "reason": "1 earlier migration(s) did not finish, because their coordinator stopped: / (2025-12-21 10:30:00) on rabbit@node1 (id g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE). Other nodes may still be migrating the queues they were given. Before starting another migration, mark each one rollback_skipped to keep the cluster as it is, or, for one with snapshots and only if no migration has completed since it failed, restore the cluster from its snapshots and mark it rollback_completed. Restoring from a migration's snapshots undoes every later migration. See Coordinator Stopped in the plugin's troubleshooting guide for what to check after marking it.",
+  "orphaned_migration_ids": ["g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE"]
 }
 ```
 An earlier migration's record is still `in_progress`, or `interrupted` without a completion time, but no migration is running and every cluster node is up: its coordinator stopped, for example because its node was restarted. Other nodes may still be migrating its queues, and its snapshots can still be restored, which would undo any later migration. This is reported only when no migration is `rollback_pending`. `/check` reports it as its `no_rollback_pending` check.
