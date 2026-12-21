@@ -342,7 +342,7 @@ Force-loading makes one node's copy of the tables the copy every surviving node 
    ```
 2. On the same node, remove the lost node from the cluster. The plugin creates a missing `queue_migration_meta` only while every cluster node is running, and while the lost node is still a member, the pre-migration checks fail with "Some cluster nodes are down. Ensure all cluster nodes are running before migration."
 
-   `forget_cluster_node` also deletes every classic queue whose leader is the lost node and that has no mirror able to take over, such as each classic queue the lost node led while the other nodes stopped. Their messages were only on that node. First list them in each vhost: they show as `down`, with a pid on the lost node. Record any that applications need, to declare them again afterwards:
+   `forget_cluster_node` also deletes every classic queue whose leader is the lost node, with its messages and bindings, even one with mirrors on the surviving nodes: it promotes a mirror only on a node that is not running. That includes each classic queue the lost node led while the other nodes stopped. First list them in each vhost: they show as `down`, with a pid on the lost node. Record what applications need to declare them again afterwards, including their arguments and bindings:
    ```bash
    rabbitmqctl list_queues --quiet --no-table-headers -p <vhost> name state pid | awk -F '\t' '$2 == "down"'
    ```
