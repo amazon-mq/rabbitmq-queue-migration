@@ -53,6 +53,20 @@ to restart it.
 
 ---
 
+## Quorum Queue Start-Up Failures
+
+Separately from the issues above, RabbitMQ can fail to start a new quorum
+queue's Ra servers, for example while a node's Ra log processes restart
+after a crash. On 3.13.7 such a failure skips RabbitMQ's own clean-up and
+leaves a half-declared quorum queue behind. The plugin does not retry the
+declaration, because a retry would reuse that queue: the queue is marked
+failed and the migration ends `rollback_pending`. This can happen to empty
+queues too, whose classic queue is already deleted by then. See
+[Quorum Queue Declaration Failed](TROUBLESHOOTING.md#3-quorum-queue-declaration-failed)
+for how to recover.
+
+---
+
 ## Operational Best Practices
 
 Migrating empty queues will prevent these issues entirely, and is also the

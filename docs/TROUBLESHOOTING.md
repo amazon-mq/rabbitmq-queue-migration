@@ -473,6 +473,46 @@ curl -u guest:guest \
 
 **Solution:** A shovel failure sets the migration to `rollback_pending`. The plugin does not roll back automatically, so recovery follows the manual path below. Check the shovel logs for the specific error, then see [Rollback and Recovery](#rollback-and-recovery).
 
+#### 3. Quorum Queue Declaration Failed
+
+**Error term:** an `exit` raised while RabbitMQ starts the new quorum queue, for example:
+
+```
+{exit, {exception, {{noproc, {gen_batch_server, call, [ra_log_meta, {store, ...
+```
+
+Other quorum queue start-up failures reach the plugin the same way, for example a `function_clause` in `rabbit_quorum_queue`.
+
+**Cause:** RabbitMQ could not start the Ra servers of the temporary quorum queue (phase one), or of the final quorum queue (phase two, or an empty queue's only step). A `noproc` on `ra_log_meta` means the Ra log processes (the WAL, the segment writer and `ra_log_meta`) of one of the queue's nodes were restarting at that moment, usually after one of them crashed. That node is not necessarily the one that logged the failure: check the broker logs of every node for what crashed first.
+
+On RabbitMQ 3.13.7 a failure of this kind skips RabbitMQ's own clean-up, so the queue record is left behind, and the Ra servers already started on other nodes can be too. The plugin does not retry the declaration: a retry would find that record and move messages into a quorum queue that may not work. The queue is marked failed and the migration ends `rollback_pending`.
+
+**Solution:** First make sure the Ra log processes are running again on every node: the broker logs show no further WAL or segment writer crashes, and on each node every name in
+
+```bash
+rabbitmqctl -n <node> eval '[{N, whereis(N)} || N <- [ra_log_wal, ra_log_segment_writer, ra_log_meta]].'
+```
+
+shows a pid, not `undefined`. Then delete the half-declared queue, before you follow [Recovering a Failed Queue](#recovering-a-failed-queue):
+
+- **Phase one:** the half-declared queue is the temporary queue, `tmp_<timestamp>_<queue name>`, and the classic queue still exists.
+- **Phase two:** the half-declared queue is the quorum queue under the original name, and the temporary queue holds the messages. Do not move messages into it.
+- **Empty queue:** the half-declared queue is the quorum queue under the original name, and there is no temporary queue: an empty queue's classic queue is deleted before its quorum queue is declared. Its bindings were never added, so recreate them from a definitions export made before the migration.
+
+The plugin declares the queue before it adds any binding or starts any shovel, so it is normally empty. Once the migration's listeners have resumed, a publisher using the default exchange can still route messages to a queue under the original name, so check its message count first (`rabbitmqctl list_queues -p <vhost> name type messages`), and move out any messages it holds. Delete it with `rabbitmqctl delete_queue -p <vhost> <queue name>`. This should also stop the queue's Ra servers on its other nodes; confirm it with
+
+```bash
+rabbitmqctl -n <node> eval '[N || {N, _} <- ra_directory:list_registered(quorum_queues)].'
+```
+
+on every node: no name in the list may end in `_<queue name>`. Remove any that is left on its node, using the name exactly as listed:
+
+```bash
+rabbitmqctl -n <node> eval "ra:force_delete_server(quorum_queues, {'<listed name>', node()})."
+```
+
+Then follow [Recovering a Failed Queue](#recovering-a-failed-queue): after a phase-two or empty-queue failure no queue is left under the original name.
+
 ---
 
 ### Node Lost During a Migration
