@@ -61,7 +61,7 @@ after a crash. On 3.13.7 such a failure skips RabbitMQ's own clean-up and
 leaves a half-declared quorum queue behind. The plugin does not retry the
 declaration, because a retry would reuse that queue: the queue is marked
 failed and the migration ends `rollback_pending`. This can happen to empty
-queues too. See
+queues too, whose classic queue is already deleted by then. See
 [Quorum Queue Declaration Failed](TROUBLESHOOTING.md#3-quorum-queue-declaration-failed)
 for how to recover.
 
