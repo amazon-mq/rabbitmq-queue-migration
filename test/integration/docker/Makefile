@@ -1,4 +1,4 @@
-.PHONY: start-cluster stop-cluster
+.PHONY: start-cluster stop-cluster mirrored-supervisor-fix
 
 DOCKER_FRESH ?= false
 
@@ -7,7 +7,12 @@ rabbitmq-queue-migration-plugin: $(CURDIR)/rabbitmq_queue_migration.ez
 	cp -f rabbitmq_queue_migration.ez rmq1
 	cp -f rabbitmq_queue_migration.ez rmq2
 
-start-cluster: rabbitmq-queue-migration-plugin
+mirrored-supervisor-fix: $(CURDIR)/mirrored_supervisor.erl
+	cp -f mirrored_supervisor.erl rmq0
+	cp -f mirrored_supervisor.erl rmq1
+	cp -f mirrored_supervisor.erl rmq2
+
+start-cluster: rabbitmq-queue-migration-plugin mirrored-supervisor-fix
 ifeq ($(DOCKER_FRESH),true)
 	docker compose build --pull --no-cache
 else

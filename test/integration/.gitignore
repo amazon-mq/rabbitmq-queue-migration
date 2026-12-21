@@ -1,4 +1,5 @@
 rabbitmq_queue_migration.ez
+docker/rmq*/mirrored_supervisor.erl
 ec2/data/
 
 *.orig

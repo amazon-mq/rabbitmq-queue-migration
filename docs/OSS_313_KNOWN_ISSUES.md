@@ -69,6 +69,29 @@ migration, or schedule migration for a time when queue depth is low.
 - Operators with the necessary Erlang and RabbitMQ build expertise may
   backport the upstream fixes to their own 3.13.7 build.
 
+The fix for rabbitmq/rabbitmq-server#15229 is a single change to
+`mirrored_supervisor:child/2` in `deps/rabbit/src/mirrored_supervisor.erl`:
+it returns `undefined` for a child that is already gone, which `check_stop/3`
+already treats as a deleted child, instead of raising `badmatch`.
+
+```diff
+ child(Sup, Id) ->
+-    [Pid] = [Pid || {Id1, Pid, _, _} <- ?SUPERVISOR:which_children(Sup),
+-                    Id1 =:= Id],
+-    Pid.
++    case [Pid || {Id1, Pid, _, _} <- ?SUPERVISOR:which_children(Sup),
++                 Id1 =:= Id] of
++        [Pid] -> Pid;
++        [] -> undefined
++    end.
+```
+
+The module has no include files, so it can be compiled with `erlc` alone and
+the resulting `mirrored_supervisor.beam` used in place of the one in the
+`rabbit` application's `ebin` directory on every node, followed by a restart
+of each node. The plugin's integration tests run on 3.13.7 with this change
+applied in this way; see `test/integration/docker`.
+
 ---
 
 ## Related Documentation
