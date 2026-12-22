@@ -24,6 +24,15 @@
 -define(POLL_MS, 100).
 -endif.
 -define(APPLICATIONS_TIMEOUT_MS, 5000).
+%% How long the connections killed under the suspended listeners are waited
+%% for, and how long a connection supervisor is given to list its children
+%% (#331).
+-ifdef(TEST).
+-define(LISTENER_KILL_WAIT_MS, 1000).
+-else.
+-define(LISTENER_KILL_WAIT_MS, 5000).
+-endif.
+-define(CHILDREN_TIMEOUT_MS, 5000).
 
 -type client_connection() :: {atom(), pid()}.
 
@@ -47,9 +56,10 @@
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
     close_local_client_connections/0,
+    close_and_list_client_connections/0,
     local_client_connections/0,
     close_client_connections/1,
-    close_listener_connections/1,
+    close_listener_connections/2,
     resume_non_http_listeners/1,
     resume_all_non_http_listeners/0,
     format_iso8601_utc/0,
@@ -322,6 +332,13 @@ suspend_each_non_http_listener() ->
 %% seen to close.
 -spec close_local_client_connections() -> {non_neg_integer(), boolean()}.
 close_local_client_connections() ->
+    {Asked, AllClosed} = close_and_list_client_connections(),
+    {length(Asked), AllClosed}.
+
+%% @doc As close_local_client_connections/0, but returns the connection
+%% processes it asked to close, for close_listener_connections/2.
+-spec close_and_list_client_connections() -> {[pid()], boolean()}.
+close_and_list_client_connections() ->
     Start = now_ms(),
     close_local_client_connections(#{
         deadline => Start + ?CLOSE_TIMEOUT_MS,
@@ -346,16 +363,16 @@ close_local_client_connections(#{deadline := Deadline, asked := Asked0} = State0
     QuietSince = maps:get(quiet_since, State0),
     case {Open, Failures} of
         {[], []} when QuietSince =/= undefined, Now - QuietSince >= ?QUIET_MS ->
-            {map_size(Asked1), true};
+            {maps:keys(Asked1), true};
         {[], []} when Now >= Deadline ->
-            {map_size(Asked1), true};
+            {maps:keys(Asked1), true};
         {[], []} ->
             timer:sleep(?POLL_MS),
             State2 = State1#{quiet_since := quiet_since(QuietSince, Now)},
             close_local_client_connections(State2);
         _ when Now >= Deadline ->
             log_still_open(Open, Asked1, Failures),
-            {map_size(Asked1), false};
+            {maps:keys(Asked1), false};
         _ ->
             timer:sleep(?POLL_MS),
             State2 = State1#{quiet_since := undefined},
@@ -556,26 +573,84 @@ close_client_connection({stream, Pid}) ->
     Pid ! {shutdown, ?CLOSE_REASON},
     ok.
 
-%% @doc Kill every connection process still under these listeners of this
-%% node, of the client protocols close_local_client_connections/0 closes, and
-%% return how many were killed (#331). Called once the connection
-%% wait has ended: a client accepted before its listener was suspended that
-%% registers only after it authenticates (MQTT, Web MQTT, AMQP 1.0) can still
-%% be authenticating then, and close_local_client_connections/0 does not see
-%% it. Ranch lists each connection the listener accepted, registered or not.
-%% Such a client is closed without a protocol close. Other listeners, such as
+%% @doc Kill every connection still under these listeners of this node, of
+%% the client protocols close_local_client_connections/0 closes, wait for
+%% them to go, and return how many were killed (#331). Called once the
+%% connection wait has ended: a client accepted before its listener was
+%% suspended that registers only after it authenticates (MQTT, Web MQTT,
+%% AMQP 1.0) can still be authenticating then, and the wait does not see it.
+%% Ranch lists each connection the listener accepted, registered or not.
+%%
+%% Such a client is closed without a protocol close. A connection the wait
+%% asked to close, one of Asked, is left to finish closing, so that, for
+%% example, an MQTT client's Will is still published. Most ranch connection
+%% processes are supervisors whose reader traps exits, so the reader and the
+%% supervisor's other children are killed too. Other listeners, such as
 %% Prometheus', keep their connections, as before. A listener whose
-%% connections cannot be listed is logged and skipped.
--spec close_listener_connections([rabbit_types:listener()]) -> non_neg_integer().
-close_listener_connections(Listeners) ->
-    Procs = lists:append([
-        listener_connection_procs(Listener)
+%% connections cannot be listed is logged and skipped, and a connection still
+%% running after LISTENER_KILL_WAIT_MS is logged.
+-spec close_listener_connections([rabbit_types:listener()], [pid()]) -> non_neg_integer().
+close_listener_connections(Listeners, Asked) ->
+    AskedSet = maps:from_keys(Asked, true),
+    Trees = [
+        Tree
      || #listener{node = Node, protocol = Protocol} = Listener <- Listeners,
         Node =:= node(),
-        lists:member(Protocol, client_listener_protocols())
-    ]),
-    _ = [exit(Pid, kill) || Pid <- Procs],
-    length(Procs).
+        lists:member(Protocol, client_listener_protocols()),
+        Proc <- listener_connection_procs(Listener),
+        Tree <- [connection_tree(Proc)],
+        not lists:any(fun(Pid) -> is_map_key(Pid, AskedSet) end, Tree)
+    ],
+    Pids = lists:append(Trees),
+    MRefs = maps:from_list([{erlang:monitor(process, Pid), Pid} || Pid <- Pids]),
+    _ = [exit(Pid, kill) || Pid <- Pids],
+    case await_killed(MRefs, now_ms() + ?LISTENER_KILL_WAIT_MS) of
+        [] ->
+            ok;
+        Left ->
+            ?LOG_WARNING(
+                "rqm: ~b connection processes on the suspended listeners still running", [
+                    length(Left)
+                ]
+            )
+    end,
+    length(Trees).
+
+%% A ranch connection process, and, if it is a supervisor, its children.
+connection_tree(Proc) ->
+    case is_supervisor(Proc) of
+        true -> [Proc | supervisor_children(Proc)];
+        false -> [Proc]
+    end.
+
+is_supervisor(Pid) ->
+    case erlang:process_info(Pid, dictionary) of
+        {dictionary, Dict} ->
+            case lists:keyfind('$initial_call', 1, Dict) of
+                {_, {supervisor, _, _}} -> true;
+                _ -> false
+            end;
+        undefined ->
+            false
+    end.
+
+supervisor_children(Sup) ->
+    try gen_server:call(Sup, which_children, ?CHILDREN_TIMEOUT_MS) of
+        Children -> [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)]
+    catch
+        exit:_ -> []
+    end.
+
+await_killed(MRefs, _Deadline) when map_size(MRefs) =:= 0 ->
+    [];
+await_killed(MRefs, Deadline) ->
+    receive
+        {'DOWN', MRef, process, _, _} when is_map_key(MRef, MRefs) ->
+            await_killed(maps:remove(MRef, MRefs), Deadline)
+    after max(0, Deadline - now_ms()) ->
+        _ = [erlang:demonitor(MRef, [flush]) || MRef <- maps:keys(MRefs)],
+        maps:values(MRefs)
+    end.
 
 %% The listener protocols of the client connections that
 %% close_local_client_connections/0 closes; AMQP 1.0 shares AMQP's listeners.

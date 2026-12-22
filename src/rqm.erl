@@ -3572,8 +3572,8 @@ prepare_node_connections(VHost, Owner) ->
     % later failure gets (#290).
     {NConnections, AllClosed} =
         try
-            {NClosed, Closed} = rqm_util:close_local_client_connections(),
-            NKilled = rqm_util:close_listener_connections(SuspendedListeners),
+            {Asked, Closed} = rqm_util:close_and_list_client_connections(),
+            NKilled = rqm_util:close_listener_connections(SuspendedListeners, Asked),
             _ =
                 NKilled > 0 andalso
                     ?LOG_INFO(
@@ -3581,7 +3581,7 @@ prepare_node_connections(VHost, Owner) ->
                         "suspended listeners",
                         [NKilled]
                     ),
-            {NClosed, Closed}
+            {length(Asked), Closed}
         catch
             Class:Reason:Stack ->
                 SuspendedState = #{
