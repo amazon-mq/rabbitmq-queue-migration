@@ -4213,7 +4213,9 @@ start_formatted_errors_give_readable_reason_test(_Config) ->
             ?assertEqual(400, maps:get(test_code, Req), Error),
             #{<<"reason">> := Reason} =
                 rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
-            ?assertEqual(rqm_checks:format_validation_error({error, Error}), Reason, Error)
+            ?assertEqual(rqm_checks:format_validation_error({error, Error}), Reason, Error),
+            %% Its own text, not the catch-all that prints the raw term.
+            ?assertEqual(nomatch, binary:match(Reason, <<"Migration validation failed:">>), Error)
         end,
         Errors
     ).
