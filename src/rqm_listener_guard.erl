@@ -63,6 +63,7 @@
     start_link/0,
     suspend/1,
     release/1,
+    release_if_current/1,
     coordinator_done/1,
     submit/2,
     work_begin/1,
@@ -159,6 +160,19 @@ release(undefined) ->
     ok;
 release(Token) when is_reference(Token) ->
     call({release, Token}, ok).
+
+%% For a preparation that fails after it suspended the listeners: stops
+%% watching the suspension with Token and returns true only if it is still the
+%% one watched, and its coordinator is not lost, so the caller should resume
+%% the listeners. Otherwise a newer migration's suspension has replaced it, or
+%% this process resumes the listeners once the node's work ends, and it returns
+%% false. With no token, or no running guard, it returns true, as before the
+%% guard.
+-spec release_if_current(reference() | undefined) -> boolean().
+release_if_current(undefined) ->
+    true;
+release_if_current(Token) when is_reference(Token) ->
+    call({release_if_current, Token}, true).
 
 %% The coordinator ended migration Owner, {Coordinator, MigrationId}, without
 %% restoring this node's listeners, as when the migration fails. The node
@@ -300,6 +314,15 @@ handle_call({release, Token}, _From, #state{suspension = #suspension{token = Tok
     {reply, ok, State#state{suspension = undefined}};
 handle_call({release, _Stale}, _From, State) ->
     {reply, ok, State};
+handle_call(
+    {release_if_current, Token},
+    _From,
+    #state{suspension = #suspension{token = Token, orphaned = false} = S} = State
+) ->
+    ok = forget(S),
+    {reply, true, State#state{suspension = undefined}};
+handle_call({release_if_current, _Token}, _From, State) ->
+    {reply, false, State};
 handle_call(
     {coordinator_done, {Coordinator, MigrationId} = Owner},
     _From,
