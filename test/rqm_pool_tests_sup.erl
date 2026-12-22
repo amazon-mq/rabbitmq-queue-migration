@@ -3,7 +3,7 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% A supervisor with one child, for rqm_pool_tests.
+%% A supervisor of the given children, for rqm_pool_tests and unit_SUITE.
 
 -module(rqm_pool_tests_sup).
 
@@ -11,5 +11,5 @@
 
 -export([init/1]).
 
-init(ChildSpec) ->
-    {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, [ChildSpec]}}.
+init(ChildSpecs) ->
+    {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, ChildSpecs}}.

@@ -11,12 +11,14 @@
 %%   * rqm_listener_guard: gen_server that resumes this node's listeners
 %%     when the migration that suspended them loses its coordinator.
 %%   * rqm_pool, registered as rqm_worker_pool: the bounded pool that runs
-%%     the migration's preparation, per-queue and restore tasks.
+%%     the migration's preparation, per-queue and restore tasks, and the
+%%     supervisor of its task processes, started just before it.
 %%
 %% Children are started in the order listed: rqm_init_state first (so its
 %% status is reachable as soon as possible), rqm_listener_guard before the
-%% worker pool, whose tasks report to it, and the pool last. All are
-%% transient: a normal termination is not restarted, but a crash is.
+%% worker pool, whose tasks report to it, and the pool last. They stop in the
+%% reverse order, so the tasks end before the guard does. All are transient:
+%% a normal termination is not restarted, but a crash is.
 
 -module(rqm_sup).
 
@@ -54,8 +56,8 @@ init([]) ->
         type => worker,
         modules => [rqm_listener_guard]
     },
-    WorkerPool = rqm_pool:child_spec(
+    WorkerPool = rqm_pool:child_specs(
         rqm_config:worker_pool_name(),
         rqm_config:calculate_worker_pool_size()
     ),
-    {ok, {SupFlags, [InitState, ListenerGuard, WorkerPool]}}.
+    {ok, {SupFlags, [InitState, ListenerGuard | WorkerPool]}}.

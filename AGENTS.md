@@ -226,7 +226,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### Worker Pool Architecture
 
-- **Pool Name**: `rqm_worker_pool`, an `rqm_pool` (#301): each task runs in a process of its own, started and monitored when one of the pool's slots is free, so a task cannot be lost before it starts. Task processes set `worker_pool_worker`, as RabbitMQ's `worker_pool` workers do, so `rabbit_mnesia:execute_mnesia_transaction/1` runs inline in them. On a shutdown the pool stops its running tasks (killing them after `TASK_SHUTDOWN_MS`); on a crash it leaves them running and loses the ones still waiting
+- **Pool Name**: `rqm_worker_pool`, an `rqm_pool` (#301): each task runs in a process of its own, started and monitored when one of the pool's slots is free, so a task cannot be lost before it starts. Task processes set `worker_pool_worker`, as RabbitMQ's `worker_pool` workers do, so `rabbit_mnesia:execute_mnesia_transaction/1` runs inline in them. The task processes are temporary children of `rqm_pool_task_sup`, registered as `rqm_worker_pool_tasks`, which `rqm_sup` starts just before the pool: a shutdown stops the pool, then the task supervisor, which stops the running tasks (killing them after `TASK_SHUTDOWN_MS`). A pool that crashes or is killed leaves its running tasks running and loses the ones still waiting; the pool started again adopts the running ones, so they count towards its size
 - **Dynamic Sizing**: Formula `min(schedulers, worker_pool_max())` caps pool at CPU core count
 - **Default Maximum**: 32 workers (allows large instances to fully utilize cores)
 - **Performance**: Testing shows optimal performance at scheduler count (2 workers on 2 vCPU = 2x speedup vs 1 worker)

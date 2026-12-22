@@ -1026,6 +1026,7 @@ end_per_testcase(_TestCase, _Config) ->
     _ = catch gen_server:stop(rqm_init_state),
     _ = catch exit(whereis(rqm_test_pool), kill),
     _ = catch gen_server:stop(rqm_test_real_pool),
+    _ = catch gen_server:stop(rqm_test_real_pool_tasks),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
@@ -9332,10 +9333,28 @@ earlier_version_record(N, Status, CompletedAt, Error) ->
 
 -define(REAL_POOL, rqm_test_real_pool).
 
+%% Starts the pool, and its task supervisor if that is not running.
 start_real_pool(Size) ->
+    Tasks = rqm_pool:tasks_name(?REAL_POOL),
+    _ =
+        case whereis(Tasks) of
+            undefined ->
+                {ok, TasksPid} = rqm_pool_task_sup:start_link(Tasks),
+                unlink(TasksPid);
+            _ ->
+                true
+        end,
     {ok, Pid} = rqm_pool:start_link(?REAL_POOL, Size),
     true = unlink(Pid),
     Pid.
+
+%% Stops the pool and its task supervisor, which ends the tasks left.
+stop_real_pool() ->
+    _ = [
+        catch gen_server:stop(P)
+     || P <- [?REAL_POOL, rqm_pool:tasks_name(?REAL_POOL)], whereis(P) =/= undefined
+    ],
+    ok.
 
 %% Polls the guard's work count until it is N; the guard learns of a task's
 %% exit through a monitor, which is not ordered with the test's calls.
@@ -9372,7 +9391,7 @@ pool_counts_task_until_it_ends_test(_Config) ->
         Task ! go,
         ok = await_work_count(0)
     after
-        ok = gen_server:stop(?REAL_POOL),
+        ok = stop_real_pool(),
         stop_listener_guard(Guard)
     end.
 
@@ -9390,7 +9409,7 @@ pool_task_crash_ends_its_count_test(_Config) ->
         end,
         ok = await_work_count(0)
     after
-        ok = gen_server:stop(?REAL_POOL),
+        ok = stop_real_pool(),
         stop_listener_guard(Guard)
     end.
 
@@ -9418,13 +9437,13 @@ pool_task_killed_ends_its_count_test(_Config) ->
         Second ! go,
         ok = await_work_count(0)
     after
-        ok = gen_server:stop(?REAL_POOL),
+        ok = stop_real_pool(),
         stop_listener_guard(Guard)
     end.
 
 %% A crashed pool loses its waiting tasks: the guard stops counting them after
 %% its grace period, the running task keeps its count until it ends, and a pool
-%% started again runs new work at once.
+%% started again adopts the running task and runs new work beside it.
 pool_crash_drops_waiting_tasks_test(_Config) ->
     Guard = start_listener_guard(),
     PoolPid = start_real_pool(1),
@@ -9445,7 +9464,7 @@ pool_crash_drops_waiting_tasks_test(_Config) ->
         %% The waiting task is dropped; the running one still counts.
         ok = await_work_count(1),
         ?assertEqual(0, rqm_listener_guard:stranded_count()),
-        _ = start_real_pool(1),
+        _ = start_real_pool(2),
         ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
         Next =
             receive
@@ -9457,15 +9476,15 @@ pool_crash_drops_waiting_tasks_test(_Config) ->
         Next ! go,
         ok = await_work_count(0)
     after
-        _ = catch gen_server:stop(?REAL_POOL),
+        ok = stop_real_pool(),
         stop_listener_guard(Guard)
     end.
 
-%% A supervisor shutting the pool down ends its running tasks before it
-%% returns, and with them their count.
+%% A supervisor shutting the pool down, and then its task supervisor, ends
+%% the running tasks, and with them their count.
 pool_shutdown_ends_running_tasks_test(_Config) ->
     Guard = start_listener_guard(),
-    {ok, Sup} = supervisor:start_link(rqm_pool_tests_sup, rqm_pool:child_spec(?REAL_POOL, 2)),
+    {ok, Sup} = supervisor:start_link(rqm_pool_tests_sup, rqm_pool:child_specs(?REAL_POOL, 2)),
     true = unlink(Sup),
     try
         ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
@@ -9474,16 +9493,19 @@ pool_shutdown_ends_running_tasks_test(_Config) ->
                 {started, P} -> P
             after 5000 -> ct:fail(task_not_started)
             end,
-        ok = supervisor:terminate_child(Sup, ?REAL_POOL),
+        ok = gen_server:stop(Sup),
         ?assertNot(is_process_alive(Task)),
         ok = await_work_count(0)
     after
-        exit(Sup, shutdown),
+        catch gen_server:stop(Sup),
         stop_listener_guard(Guard)
     end.
 
 %% The node watch reports a node whose rqm_pool stops, as stop_app stops it.
 watch_reports_stopped_rqm_pool_test(_Config) ->
+    Tasks = rqm_pool:tasks_name(rqm_config:worker_pool_name()),
+    {ok, TasksPid} = rqm_pool_task_sup:start_link(Tasks),
+    true = unlink(TasksPid),
     {ok, Pool} = rqm_pool:start_link(rqm_config:worker_pool_name(), 1),
     true = unlink(Pool),
     G = gatherer_with(1, []),
@@ -9493,17 +9515,20 @@ watch_reports_stopped_rqm_pool_test(_Config) ->
         ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
     after
         rqm:stop_node_watch(Watch),
-        stop_gatherers([G])
+        stop_gatherers([G]),
+        ok = gen_server:stop(TasksPid)
     end.
 
-%% The plugin supervisor's last child is rqm_pool, registered under the pool
-%% name the rest of the plugin uses, with a shutdown long enough for the
-%% pool's own wait for its tasks.
+%% The plugin supervisor's last children are rqm_pool's task supervisor and
+%% rqm_pool, registered under the pool name the rest of the plugin uses, so
+%% that a shutdown stops the pool, then its tasks, then the listener guard.
 plugin_supervisor_runs_rqm_pool_test(_Config) ->
     {ok, {_Flags, Children}} = rqm_sup:init([]),
     Pool = rqm_config:worker_pool_name(),
-    #{id := Id, start := Start, shutdown := Shutdown} = lists:last(Children),
-    ?assertEqual(Pool, Id),
-    ?assertMatch({rqm_pool, start_link, [Pool, Size]} when is_integer(Size), Start),
-    ?assert(Shutdown > rqm_pool:task_shutdown_ms()),
-    ?assertEqual([rqm_init_state, rqm_listener_guard, Pool], [maps:get(id, C) || C <- Children]).
+    Tasks = rqm_pool:tasks_name(Pool),
+    ?assertEqual(
+        [rqm_init_state, rqm_listener_guard, Tasks, Pool], [maps:get(id, C) || C <- Children]
+    ),
+    [#{start := TasksStart, type := supervisor}, #{start := Start}] = lists:nthtail(2, Children),
+    ?assertEqual({rqm_pool_task_sup, start_link, [Tasks]}, TasksStart),
+    ?assertMatch({rqm_pool, start_link, [Pool, Size]} when is_integer(Size), Start).

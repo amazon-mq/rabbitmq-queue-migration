@@ -5,11 +5,11 @@
 
 %% @doc Bounded pool that runs the plugin's migration tasks (#301).
 %%
-%% Each task runs in a process of its own, started by the pool when a slot is
-%% free and monitored from its start. At most Size tasks run at once; the
-%% others wait, in the order they were submitted, until a running task exits
-%% for any reason. RabbitMQ's worker_pool, which this replaces, hands a task to
-%% a long-lived worker by message, so a worker that died with the task in its
+%% Each task runs in a process of its own, started when a slot is free and
+%% monitored from its start. At most Size tasks run at once; the others wait,
+%% in the order they were submitted, until a running task exits for any
+%% reason. RabbitMQ's worker_pool, which this replaces, hands a task to a
+%% long-lived worker by message, so a worker that died with the task in its
 %% mailbox, or idle workers that never rejoined a restarted pool, lost tasks
 %% without anything reporting them. Here a task is only ever held by the pool
 %% until its process starts.
@@ -21,16 +21,17 @@
 %% one of its workers; the migration's transactions keep running inline, as
 %% they did in worker_pool's workers.
 %%
-%% Tasks are linked to the pool, which traps exits:
-%%   * A shutdown from the supervisor asks each running task to stop, kills
-%%     any still running after ?TASK_SHUTDOWN_MS, and waits for them all.
-%%   * A crash of the pool unlinks the running tasks, which finish on their
-%%     own, as worker_pool's workers outlived a crashed worker_pool. The tasks
-%%     still waiting are lost with the pool. Callers that need to know watch
-%%     the pool process: the migration's node watch and the listener guard
-%%     do. A pool started again does not know the tasks that survived, so
-%%     until they end up to twice Size tasks can run.
-%%   * A pool killed outright takes its running tasks with it.
+%% The task processes are children of an rqm_pool_task_sup registered under
+%% tasks_name(Name), which child_specs/2 starts before the pool:
+%%   * A shutdown stops the pool first, then the task supervisor, which asks
+%%     each running task to stop and kills any still running after its
+%%     shutdown time.
+%%   * A pool that crashes, or is killed, leaves its running tasks running.
+%%     The tasks still waiting are lost with it. Callers that need to know
+%%     watch the pool process: the migration's node watch and the listener
+%%     guard do. A pool started again adopts the tasks still running, so
+%%     they count towards its Size.
+%%   * A pool whose task supervisor exits stops too.
 %%
 %% Unexpected requests and messages are logged and ignored rather than
 %% crashing the pool, as each restart counts against the plugin supervisor's
@@ -44,7 +45,8 @@
 
 -export([
     start_link/2,
-    child_spec/2,
+    child_specs/2,
+    tasks_name/1,
     submit_async/2
 ]).
 
@@ -52,44 +54,55 @@
     init/1,
     handle_call/3,
     handle_cast/2,
-    handle_info/2,
-    terminate/2
+    handle_info/2
 ]).
 
 -ifdef(TEST).
--export([status/1, crash/1, task_shutdown_ms/0]).
--endif.
-
-%% How long a shutdown waits for running tasks to stop before killing them.
-%% The child spec's shutdown allows twice that, so terminate/2 can also wait
-%% for the killed tasks before the supervisor kills the pool.
--ifdef(TEST).
--define(TASK_SHUTDOWN_MS, 500).
--else.
--define(TASK_SHUTDOWN_MS, 5000).
+-export([status/1, crash/1]).
 -endif.
 
 -record(state, {
     size :: pos_integer(),
+    tasks :: atom(),
+    tasks_ref :: reference(),
     %% The running tasks, each with the monitor on it.
     running = #{} :: #{pid() => reference()},
     waiting = queue:new() :: queue:queue(fun(() -> term()))
 }).
 
+%% Starts pool Name. Its task supervisor, tasks_name(Name), must be running.
 -spec start_link(atom(), pos_integer()) -> {ok, pid()} | {error, term()}.
 start_link(Name, Size) when is_atom(Name), is_integer(Size), Size >= 1 ->
-    gen_server:start_link({local, Name}, ?MODULE, Size, []).
+    gen_server:start_link({local, Name}, ?MODULE, {tasks_name(Name), Size}, []).
 
--spec child_spec(atom(), pos_integer()) -> supervisor:child_spec().
-child_spec(Name, Size) ->
-    #{
-        id => Name,
-        start => {?MODULE, start_link, [Name, Size]},
-        restart => transient,
-        shutdown => 2 * ?TASK_SHUTDOWN_MS,
-        type => worker,
-        modules => [?MODULE]
-    }.
+%% The task supervisor and the pool, in the order a supervisor must start
+%% them.
+-spec child_specs(atom(), pos_integer()) -> [supervisor:child_spec()].
+child_specs(Name, Size) ->
+    Tasks = tasks_name(Name),
+    [
+        #{
+            id => Tasks,
+            start => {rqm_pool_task_sup, start_link, [Tasks]},
+            restart => transient,
+            shutdown => infinity,
+            type => supervisor,
+            modules => [rqm_pool_task_sup]
+        },
+        #{
+            id => Name,
+            start => {?MODULE, start_link, [Name, Size]},
+            restart => transient,
+            shutdown => 5000,
+            type => worker,
+            modules => [?MODULE]
+        }
+    ].
+
+%% The registered name of pool Name's task supervisor.
+-spec tasks_name(atom()) -> atom().
+tasks_name(Name) ->
+    list_to_atom(atom_to_list(Name) ++ "_tasks").
 
 %% Runs Fun in a task process of pool Pool, a name or a pid, as soon as a
 %% slot is free. Returns ok even when no such pool runs, as
@@ -102,21 +115,33 @@ submit_async(Pool, Fun) when is_function(Fun, 0) ->
 status(Pool) ->
     gen_server:call(Pool, status).
 
-%% Crashes the pool from inside a callback, so that terminate/2 runs for a
-%% crash; an exit signal from another process is ignored, as exits are
-%% trapped.
+%% Crashes the pool from inside a callback; an exit signal from another
+%% process is ignored, as exits are trapped.
 crash(Pool) ->
     gen_server:cast(Pool, crash).
-
-task_shutdown_ms() ->
-    ?TASK_SHUTDOWN_MS.
 -endif.
 
-init(Size) ->
+init({Tasks, Size}) ->
+    case whereis(Tasks) of
+        undefined -> {stop, {no_task_supervisor, Tasks}};
+        TasksPid -> init(Tasks, TasksPid, Size)
+    end.
+
+init(Tasks, TasksPid, Size) ->
     process_flag(trap_exit, true),
+    TasksRef = erlang:monitor(process, TasksPid),
+    %% The tasks a pool that ended before this one left running.
+    Running = maps:from_list([
+        {Pid, erlang:monitor(process, Pid)}
+     || {_, Pid, _, _} <- supervisor:which_children(TasksPid), is_pid(Pid)
+    ]),
     %% The line worker_pool_sup logged for the pool this replaces.
     ?LOG_INFO("Starting worker pool '~tp' with ~tp processes in it", [registered_name(), Size]),
-    {ok, #state{size = Size}}.
+    case map_size(Running) of
+        0 -> ok;
+        N -> ?LOG_INFO("rqm: worker pool adopted ~b running tasks", [N])
+    end,
+    {ok, #state{size = Size, tasks = Tasks, tasks_ref = TasksRef, running = Running}}.
 
 -ifdef(TEST).
 handle_call(status, _From, #state{size = Size, running = Running, waiting = Waiting} = State) ->
@@ -155,6 +180,8 @@ unexpected_cast(Msg, State) ->
     ?LOG_WARNING("rqm: worker pool ignored the message ~tp", [Msg]),
     {noreply, State}.
 
+handle_info({'DOWN', TasksRef, process, _, Reason}, #state{tasks_ref = TasksRef} = State) ->
+    {stop, {task_supervisor_down, Reason}, State};
 handle_info({'DOWN', MRef, process, Pid, _Reason}, #state{running = Running} = State) ->
     case Running of
         #{Pid := MRef} ->
@@ -164,32 +191,16 @@ handle_info({'DOWN', MRef, process, Pid, _Reason}, #state{running = Running} = S
             {noreply, State}
     end;
 handle_info({'EXIT', _Pid, _Reason}, State) ->
-    %% Each task's link reports its exit too; the monitor's 'DOWN' is what
-    %% frees its slot. The supervisor's exit never gets here: gen_server
-    %% terminates on its parent's exit itself.
+    %% The pool links to nothing but its parent, whose exit gen_server
+    %% handles itself; an exit signal from any other process is ignored.
     {noreply, State};
 handle_info(Info, State) ->
     ?LOG_WARNING("rqm: worker pool ignored the message ~tp", [Info]),
     {noreply, State}.
 
-terminate(Reason, #state{running = Running}) when
-    Reason =:= normal;
-    Reason =:= shutdown;
-    is_tuple(Reason), tuple_size(Reason) =:= 2, element(1, Reason) =:= shutdown
-->
-    stop_tasks(Running);
-terminate(_Reason, #state{running = Running}) ->
-    _ = [unlink(Pid) || Pid <- maps:keys(Running)],
-    ok.
-
-start_task(Fun, #state{running = Running} = State) ->
-    {Pid, MRef} = proc_lib:spawn_opt(
-        fun() ->
-            put(worker_pool_worker, true),
-            Fun()
-        end,
-        [link, monitor]
-    ),
+start_task(Fun, #state{tasks = Tasks, running = Running} = State) ->
+    {ok, Pid} = supervisor:start_child(Tasks, [Fun]),
+    MRef = erlang:monitor(process, Pid),
     State#state{running = Running#{Pid => MRef}}.
 
 start_waiting(#state{size = Size, running = Running, waiting = Waiting0} = State) when
@@ -204,34 +215,6 @@ start_waiting(#state{size = Size, running = Running, waiting = Waiting0} = State
     end;
 start_waiting(State) ->
     State.
-
-%% Asks each running task to stop, kills any still running after
-%% ?TASK_SHUTDOWN_MS, then waits for the killed ones, which cannot refuse.
-stop_tasks(Running) ->
-    _ = [exit(Pid, shutdown) || Pid <- maps:keys(Running)],
-    Deadline = erlang:monotonic_time(millisecond) + ?TASK_SHUTDOWN_MS,
-    Left = await_down(Running, Deadline),
-    _ = [exit(Pid, kill) || Pid <- maps:keys(Left)],
-    #{} = await_down(Left, infinity),
-    ok.
-
-await_down(Tasks, _Deadline) when map_size(Tasks) =:= 0 ->
-    Tasks;
-await_down(Tasks, Deadline) ->
-    receive
-        {'DOWN', MRef, process, Pid, _Reason} when is_map_key(Pid, Tasks) ->
-            case Tasks of
-                #{Pid := MRef} -> await_down(maps:remove(Pid, Tasks), Deadline);
-                _ -> await_down(Tasks, Deadline)
-            end
-    after timeout(Deadline) ->
-        Tasks
-    end.
-
-timeout(infinity) ->
-    infinity;
-timeout(Deadline) ->
-    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 registered_name() ->
     case process_info(self(), registered_name) of

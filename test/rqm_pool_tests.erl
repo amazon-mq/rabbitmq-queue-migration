@@ -3,9 +3,9 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% EUnit tests for rqm_pool (#301). Each test starts a pool of its own under a
-%% unique name, unlinked from the test process so that a pool crash does not
-%% end the test, and stops it afterwards.
+%% EUnit tests for rqm_pool (#301). Each test starts a pool of its own, and
+%% its task supervisor, under a unique name, unlinked from the test process so
+%% that a pool crash does not end the test, and stops both afterwards.
 
 -module(rqm_pool_tests).
 
@@ -25,16 +25,26 @@ pool_test_(Title, Size, Test) ->
 
 start_pool(Size) ->
     Name = list_to_atom("rqm_pool_test_" ++ integer_to_list(erlang:unique_integer([positive]))),
-    {ok, Pid} = rqm_pool:start_link(Name, Size),
-    true = unlink(Pid),
+    {ok, Tasks} = rqm_pool_task_sup:start_link(rqm_pool:tasks_name(Name)),
+    true = unlink(Tasks),
+    ok = restart_pool(Name, Size),
     Name.
 
-stop_pool(Pool) ->
-    case whereis(Pool) of
-        undefined -> ok;
-        _ -> catch gen_server:stop(Pool)
-    end,
+restart_pool(Name, Size) ->
+    {ok, Pid} = rqm_pool:start_link(Name, Size),
+    true = unlink(Pid),
     ok.
+
+%% Stops the pool, then its task supervisor, which ends the tasks left.
+stop_pool(Pool) ->
+    _ = [
+        catch gen_server:stop(P)
+     || P <- [Pool, rqm_pool:tasks_name(Pool)], whereis(P) =/= undefined
+    ],
+    ok.
+
+task_pids(Pool) ->
+    [Pid || {_, Pid, _, _} <- supervisor:which_children(rqm_pool:tasks_name(Pool))].
 
 %% A task that reports its start and then waits to be released.
 blocker(Id) ->
@@ -251,57 +261,75 @@ pool_crash_keeps_running_tasks_and_drops_waiting_ones_test_() ->
             PoolRef = erlang:monitor(process, whereis(Pool)),
             ok = rqm_pool:crash(Pool),
             ?assertMatch({crash_for_test, _}, await_down(PoolRef)),
-            %% The running task outlives the pool, and finishes on its own.
-            ?assert(is_process_alive(P1)),
+            %% The running task outlives the pool, still supervised, and
+            %% finishes on its own.
+            ?assertEqual([P1], task_pids(Pool)),
             ok = release(1, P1),
             ?assertEqual(normal, await_down(TaskRef)),
             ok = refute_started(2, 50)
         end
     ).
 
-restarted_pool_runs_at_full_size_test_() ->
-    pool_test_("a pool started again runs new tasks at once beside survivors", 1, fun(Pool) ->
+restarted_pool_adopts_running_tasks_test_() ->
+    pool_test_("a pool started again counts the tasks still running towards its size", 1, fun(
+        Pool
+    ) ->
         ok = rqm_pool:submit_async(Pool, blocker(1)),
         P1 = await_started(1),
         PoolRef = erlang:monitor(process, whereis(Pool)),
         ok = rqm_pool:crash(Pool),
         _ = await_down(PoolRef),
-        {ok, New} = rqm_pool:start_link(Pool, 1),
-        true = unlink(New),
-        %% The survivor is not counted: a new task starts while it runs.
+        ok = restart_pool(Pool, 1),
+        ?assertMatch(#{running := 1, waiting := 0}, rqm_pool:status(Pool)),
+        %% The survivor holds the only slot, so a new task waits for it.
         ok = rqm_pool:submit_async(Pool, blocker(2)),
-        P2 = await_started(2),
-        ?assert(is_process_alive(P1)),
-        %% The new pool still caps its own tasks.
-        ok = rqm_pool:submit_async(Pool, blocker(3)),
-        ok = refute_started(3, 50),
-        ok = release(2, P2),
-        P3 = await_started(3),
-        ok = release(3, P3),
+        ok = refute_started(2, 100),
         ok = release(1, P1),
+        P2 = await_started(2),
+        ok = release(2, P2),
         ok = wait_idle(Pool)
     end).
 
-killed_pool_takes_running_tasks_test_() ->
-    pool_test_("a pool killed outright takes its running tasks with it", 2, fun(Pool) ->
+killed_pool_leaves_running_tasks_test_() ->
+    pool_test_("a pool killed outright leaves its running tasks to the next pool", 2, fun(Pool) ->
         ok = rqm_pool:submit_async(Pool, blocker(1)),
         ok = rqm_pool:submit_async(Pool, blocker(2)),
-        Refs = [erlang:monitor(process, await_started(Id)) || Id <- [1, 2]],
+        ok = rqm_pool:submit_async(Pool, blocker(3)),
+        Tasks = [await_started(Id) || Id <- [1, 2]],
+        PoolRef = erlang:monitor(process, whereis(Pool)),
         true = exit(whereis(Pool), kill),
-        ?assertEqual([killed, killed], [await_down(R) || R <- Refs])
+        ?assertEqual(killed, await_down(PoolRef)),
+        ?assertEqual(lists:sort(Tasks), lists:sort(task_pids(Pool))),
+        ok = restart_pool(Pool, 2),
+        ?assertMatch(#{running := 2, waiting := 0}, rqm_pool:status(Pool)),
+        %% The waiting task was lost with the pool.
+        ok = refute_started(3, 50),
+        _ = [release(Id, P) || {Id, P} <- lists:zip([1, 2], Tasks)],
+        ok = wait_idle(Pool)
     end).
 
-stop_ends_running_tasks_test_() ->
-    pool_test_("stopping the pool ends its running tasks before it returns", 2, fun(Pool) ->
+stopping_the_pool_leaves_running_tasks_test_() ->
+    pool_test_("stopping the pool alone leaves its running tasks running", 2, fun(Pool) ->
+        ok = rqm_pool:submit_async(Pool, blocker(1)),
+        P1 = await_started(1),
+        ok = gen_server:stop(Pool),
+        ?assert(is_process_alive(P1)),
+        ?assertEqual([P1], task_pids(Pool))
+    end).
+
+task_supervisor_stop_ends_running_tasks_test_() ->
+    pool_test_("stopping the task supervisor ends the running tasks before it returns", 2, fun(
+        Pool
+    ) ->
         ok = rqm_pool:submit_async(Pool, blocker(1)),
         ok = rqm_pool:submit_async(Pool, blocker(2)),
         Tasks = [await_started(Id) || Id <- [1, 2]],
-        ok = gen_server:stop(Pool),
+        ok = gen_server:stop(rqm_pool:tasks_name(Pool)),
         ?assertEqual([false, false], [is_process_alive(P) || P <- Tasks])
     end).
 
-stop_kills_a_task_that_traps_exits_test_() ->
-    pool_test_("stopping the pool kills a task that ignores the shutdown", 1, fun(Pool) ->
+task_supervisor_kills_a_task_that_traps_exits_test_() ->
+    pool_test_("the task supervisor kills a task that ignores the shutdown", 1, fun(Pool) ->
         Self = self(),
         ok = rqm_pool:submit_async(Pool, fun() ->
             process_flag(trap_exit, true),
@@ -314,7 +342,9 @@ stop_kills_a_task_that_traps_exits_test_() ->
             end
         end),
         P1 = await_started(1),
-        ok = gen_server:stop(Pool),
+        TaskRef = erlang:monitor(process, P1),
+        Began = erlang:monotonic_time(millisecond),
+        ok = gen_server:stop(rqm_pool:tasks_name(Pool)),
         ?assertEqual(
             ok,
             receive
@@ -322,25 +352,60 @@ stop_kills_a_task_that_traps_exits_test_() ->
             after ?WAIT_MS -> not_asked
             end
         ),
-        ?assertNot(is_process_alive(P1))
+        ?assertEqual(killed, await_down(TaskRef)),
+        ?assert(erlang:monotonic_time(millisecond) - Began >= rqm_pool_task_sup:task_shutdown_ms())
     end).
 
+task_supervisor_exit_stops_the_pool_test_() ->
+    pool_test_("a pool whose task supervisor exits stops too", 1, fun(Pool) ->
+        ok = rqm_pool:submit_async(Pool, blocker(1)),
+        P1 = await_started(1),
+        TaskRef = erlang:monitor(process, P1),
+        PoolRef = erlang:monitor(process, whereis(Pool)),
+        true = exit(whereis(rqm_pool:tasks_name(Pool)), kill),
+        ?assertEqual(killed, await_down(TaskRef)),
+        ?assertEqual({task_supervisor_down, killed}, await_down(PoolRef))
+    end).
+
+pool_needs_its_task_supervisor_test() ->
+    Self = self(),
+    _ = spawn(fun() ->
+        process_flag(trap_exit, true),
+        Self ! {start_result, rqm_pool:start_link(rqm_pool_test_no_tasks, 1)}
+    end),
+    ?assertEqual(
+        {error, {no_task_supervisor, rqm_pool_test_no_tasks_tasks}},
+        receive
+            {start_result, R} -> R
+        after ?WAIT_MS -> timeout
+        end
+    ).
+
 supervisor_shutdown_ends_running_tasks_test() ->
-    {ok, Sup} = supervisor:start_link(
-        rqm_pool_tests_sup, rqm_pool:child_spec(rqm_pool_sup_test, 2)
-    ),
+    Pool = rqm_pool_sup_test,
+    {ok, Sup} = supervisor:start_link(rqm_pool_tests_sup, rqm_pool:child_specs(Pool, 2)),
     true = unlink(Sup),
     try
-        ok = rqm_pool:submit_async(rqm_pool_sup_test, blocker(1)),
+        ok = rqm_pool:submit_async(Pool, blocker(1)),
         P1 = await_started(1),
-        ok = supervisor:terminate_child(Sup, rqm_pool_sup_test),
+        ok = gen_server:stop(Sup),
         ?assertNot(is_process_alive(P1))
     after
-        exit(Sup, shutdown)
+        catch gen_server:stop(Sup)
     end.
 
-child_spec_allows_terminate_to_finish_test() ->
-    Spec = rqm_pool:child_spec(some_pool, 3),
+child_specs_start_the_task_supervisor_first_test() ->
+    [TasksSpec, PoolSpec] = rqm_pool:child_specs(some_pool, 3),
+    ?assertMatch(
+        #{
+            id := some_pool_tasks,
+            start := {rqm_pool_task_sup, start_link, [some_pool_tasks]},
+            restart := transient,
+            shutdown := infinity,
+            type := supervisor
+        },
+        TasksSpec
+    ),
     ?assertMatch(
         #{
             id := some_pool,
@@ -348,11 +413,9 @@ child_spec_allows_terminate_to_finish_test() ->
             restart := transient,
             type := worker
         },
-        Spec
+        PoolSpec
     ),
-    %% terminate/2 waits up to task_shutdown_ms/0, then for the killed tasks;
-    %% the supervisor must not kill the pool before that.
-    ?assert(maps:get(shutdown, Spec) > rqm_pool:task_shutdown_ms()).
+    ?assertEqual(some_pool_tasks, rqm_pool:tasks_name(some_pool)).
 
 %% ---------------------------------------------------------------------------
 %% What a task process looks like to RabbitMQ
