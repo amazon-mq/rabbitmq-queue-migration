@@ -5834,7 +5834,7 @@ unanswered_queue_info_times_out_test(_Config) ->
     try
         ?assertEqual(
             timeout,
-            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
         ),
         receive
             {asked, _} -> ok
@@ -5882,7 +5882,7 @@ gone_queue_info_unreachable_test(_Config) ->
     Q = queue_with_pid(<<"q">>, dead_pid()),
     ?assertEqual(
         unreachable,
-        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
     ).
 
 %% The disk check refuses a start, naming the queue, when a queue's process

@@ -51,7 +51,7 @@
 %% Exported for testing
 -ifdef(TEST).
 -export([
-    queue_info/2,
+    queue_info/3,
     estimate_queues_disk_usage/1,
     check_balance/3,
     determine_insufficient_space_reason/4,
@@ -646,10 +646,14 @@ estimate_queues_disk_usage(Queues) ->
 queues_disk_usage(Queues) ->
     Ref = make_ref(),
     Self = self(),
+    %% A queue asked again after it could not be asked has only what is left
+    %% of one call timeout, so that its answer still arrives before the
+    %% deadline below.
+    AskDeadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS,
     Askers = maps:from_list([
         begin
             {Pid, MRef} = spawn_monitor(fun() ->
-                Self ! {Ref, self(), get_queue_disk_usage(Queue)}
+                Self ! {Ref, self(), get_queue_disk_usage(Queue, AskDeadline)}
             end),
             {Pid, {Index, amqqueue:get_name(Queue), MRef}}
         end
@@ -729,15 +733,15 @@ estimate_peak_usage(QueueCount, TotalUsage) ->
 %% be asked is looked up again by name, since it may have been deleted or
 %% moved since the queue list was read: a deleted queue counts as 0 bytes,
 %% and a moved one is asked again (#317).
--spec get_queue_disk_usage(amqqueue:amqqueue()) ->
+-spec get_queue_disk_usage(amqqueue:amqqueue(), integer()) ->
     non_neg_integer() | {unanswered, rabbit_types:r(queue), unanswered_cause()}.
-get_queue_disk_usage(Queue) ->
-    case queue_disk_usage(Queue) of
-        unreachable -> reread_queue_disk_usage(Queue);
+get_queue_disk_usage(Queue, AskDeadline) ->
+    case queue_disk_usage(Queue, ?CHECK_CALL_TIMEOUT_MS) of
+        unreachable -> reread_queue_disk_usage(Queue, AskDeadline);
         Usage -> Usage
     end.
 
-reread_queue_disk_usage(Queue) ->
+reread_queue_disk_usage(Queue, AskDeadline) ->
     QueueName = amqqueue:get_name(Queue),
     case rabbit_amqqueue:lookup(QueueName) of
         {error, not_found} ->
@@ -746,9 +750,10 @@ reread_queue_disk_usage(Queue) ->
             ]),
             0;
         {ok, Current} ->
-            case amqqueue:get_pid(Current) =:= amqqueue:get_pid(Queue) of
+            Left = AskDeadline - erlang:monotonic_time(millisecond),
+            case amqqueue:get_pid(Current) =:= amqqueue:get_pid(Queue) orelse Left =< 0 of
                 true -> {unanswered, QueueName, unreachable};
-                false -> unanswered_cause(QueueName, queue_disk_usage(Current))
+                false -> unanswered_cause(QueueName, queue_disk_usage(Current, Left))
             end
     end.
 
@@ -757,10 +762,10 @@ unanswered_cause(QueueName, unreachable) ->
 unanswered_cause(_QueueName, Usage) ->
     Usage.
 
-queue_disk_usage(Queue) ->
+queue_disk_usage(Queue, Timeout) ->
     QueueName = amqqueue:get_name(Queue),
     % Get queue information including message count and message bytes usage
-    case queue_info(Queue, [messages, message_bytes]) of
+    case queue_info(Queue, [messages, message_bytes], Timeout) of
         timeout ->
             {unanswered, QueueName, timeout};
         unreachable ->
@@ -779,10 +784,11 @@ queue_disk_usage(Queue) ->
 %% no timeout, but returns `timeout' if it does not answer in time (#213), and
 %% `unreachable' if the call exits otherwise, for example because the queue's
 %% process or node is gone (#254).
--spec queue_info(amqqueue:amqqueue(), [atom()]) -> [{atom(), term()}] | timeout | unreachable.
-queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
+-spec queue_info(amqqueue:amqqueue(), [atom()], timeout()) ->
+    [{atom(), term()}] | timeout | unreachable.
+queue_info(Queue, Items, Timeout) when ?amqqueue_is_classic(Queue) ->
     QPid = amqqueue:get_pid(Queue),
-    try delegate:invoke(QPid, {gen_server2, call, [{info, Items}, ?CHECK_CALL_TIMEOUT_MS]}) of
+    try delegate:invoke(QPid, {gen_server2, call, [{info, Items}, Timeout]}) of
         {ok, Result} -> Result;
         {error, _} -> [];
         Result when is_list(Result) -> Result
@@ -790,7 +796,7 @@ queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
         exit:{timeout, _} ->
             ?LOG_WARNING(
                 "rqm: disk: queue ~ts did not report its size within ~b ms",
-                [rabbit_misc:rs(amqqueue:get_name(Queue)), ?CHECK_CALL_TIMEOUT_MS]
+                [rabbit_misc:rs(amqqueue:get_name(Queue)), Timeout]
             ),
             timeout;
         exit:Reason ->
@@ -800,7 +806,7 @@ queue_info(Queue, Items) when ?amqqueue_is_classic(Queue) ->
             ),
             unreachable
     end;
-queue_info(Queue, Items) ->
+queue_info(Queue, Items, _Timeout) ->
     rabbit_amqqueue:info(Queue, Items).
 
 %% @doc Check if current disk space is sufficient for migration
