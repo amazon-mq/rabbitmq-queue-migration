@@ -290,6 +290,14 @@ stop_from_other_node(VHost, ShovelName, [Node | Rest]) ->
         ok -> ok;
         no_supervisor -> stop_from_other_node(VHost, ShovelName, Rest)
     catch
+        error:{erpc, timeout} ->
+            %% The stop may still be running there, for example waiting for
+            %% the shovel lock; a second one elsewhere would race it.
+            ?LOG_WARNING(
+                "rqm: stopping shovel ~ts from node ~tp did not finish in time; "
+                "it may still be stopping",
+                [ShovelName, Node]
+            );
         Class:Reason ->
             ?LOG_WARNING(
                 "rqm: could not stop shovel ~ts from node ~tp: ~tp:~tp",
@@ -316,7 +324,17 @@ stop_if_running_here(VHost, ShovelName) ->
                 [_ | _] ->
                     stop_running_child(Name)
             end;
-        {'EXIT', {noproc, _}} ->
+        {'EXIT', {Reason, _}} when
+            Reason =:= noproc;
+            Reason =:= normal;
+            Reason =:= shutdown;
+            Reason =:= killed;
+            Reason =:= nodedown;
+            element(1, Reason) =:= shutdown;
+            element(1, Reason) =:= nodedown
+        ->
+            %% As mirrored_supervisor takes a supervisor that is gone, or
+            %% going.
             no_supervisor;
         Failed ->
             ?LOG_WARNING(
