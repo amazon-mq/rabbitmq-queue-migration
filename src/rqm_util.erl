@@ -602,10 +602,16 @@ suspend_listener_with_logging(
     Acc
 ) when Node =:= node() ->
     RanchRef = rabbit_networking:ranch_ref(Addr, Port),
-    case ranch:suspend_listener(RanchRef) of
+    case ranch_call(fun ranch:suspend_listener/1, RanchRef) of
         ok ->
             ?LOG_DEBUG("rqm: suspended ~p listener on ~s:~p", [Protocol, Host, Port]),
             [ok | Acc];
+        unknown_ref ->
+            ?LOG_WARNING(
+                "rqm: not suspending ~p listener on ~s:~p: ranch has no listener ~tp",
+                [Protocol, Host, Port, RanchRef]
+            ),
+            Acc;
         Error ->
             ?LOG_WARNING(
                 "rqm: failed to suspend ~p listener on ~s:~p: ~p",
@@ -630,10 +636,16 @@ resume_listener_with_logging(
     Acc
 ) when Node =:= node() ->
     RanchRef = rabbit_networking:ranch_ref(Addr, Port),
-    case ranch:resume_listener(RanchRef) of
+    case ranch_call(fun ranch:resume_listener/1, RanchRef) of
         ok ->
             ?LOG_DEBUG("rqm: resumed ~p listener on ~s:~p", [Protocol, Host, Port]),
             [ok | Acc];
+        unknown_ref ->
+            ?LOG_WARNING(
+                "rqm: not resuming ~p listener on ~s:~p: ranch has no listener ~tp",
+                [Protocol, Host, Port, RanchRef]
+            ),
+            Acc;
         Error ->
             ?LOG_WARNING(
                 "queue_migration: failed to resume ~p listener on ~s:~p: ~p",
@@ -643,6 +655,28 @@ resume_listener_with_logging(
     end;
 resume_listener_with_logging(#listener{node = _OtherNode}, Acc) ->
     Acc.
+
+%% A node can record a listener that has no ranch listener of its own: Web
+%% MQTT and Web STOMP with no `ip' set record one for every address of a
+%% dual-stack host, but start one ranch listener for all of them. Ranch raises
+%% badarg for a ref it does not know; such a listener is skipped (#323).
+ranch_call(Fun, RanchRef) ->
+    try
+        Fun(RanchRef)
+    catch
+        error:badarg:Stack ->
+            case is_known_ranch_ref(RanchRef) of
+                true -> erlang:raise(error, badarg, Stack);
+                false -> unknown_ref
+            end
+    end.
+
+is_known_ranch_ref(RanchRef) ->
+    try
+        lists:keymember(RanchRef, 1, ranch_server:get_listener_sups())
+    catch
+        error:badarg -> false
+    end.
 
 %% @doc Helper function to accumulate errors, returning the first error encountered
 %% Returns ok if all operations succeeded, or the first error

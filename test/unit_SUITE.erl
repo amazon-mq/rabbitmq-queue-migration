@@ -188,6 +188,8 @@
     guard_submits_to_counted_pool_test/1,
     guard_keeps_partial_suspend_while_draining_test/1,
     suspend_each_reports_suspended_test/1,
+    unknown_ranch_listener_skipped_test/1,
+    known_ranch_listener_badarg_raises_test/1,
     guard_drops_work_of_exited_process_test/1,
     guard_ignores_task_without_pool_test/1,
     guard_exit_does_not_skip_task_test/1,
@@ -535,6 +537,8 @@ groups() ->
             guard_submits_to_counted_pool_test,
             guard_keeps_partial_suspend_while_draining_test,
             suspend_each_reports_suspended_test,
+            unknown_ranch_listener_skipped_test,
+            known_ranch_listener_badarg_raises_test,
             guard_drops_work_of_exited_process_test,
             guard_ignores_task_without_pool_test,
             guard_exit_does_not_skip_task_test,
@@ -7650,6 +7654,56 @@ suspend_each_reports_suspended_test(_Config) ->
     ?assertEqual({error, {error, failed}}, rqm_util:suspend_non_http_listeners()),
     ?assertEqual(6, meck:num_calls(ranch, suspend_listener, '_')).
 
+%% Two recorded listeners of a dual-stack Web MQTT listener with no `ip' set,
+%% which share one ranch listener, the first one's.
+dual_stack_web_listeners() ->
+    [
+        #listener{
+            node = node(), protocol = 'http/web-mqtt', host = "h", ip_address = Ip, port = 15675
+        }
+     || Ip <- [{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0}]
+    ].
+
+mock_ranch_listeners(KnownRefs) ->
+    ok = meck:new(ranch_server, [no_link]),
+    ok = meck:expect(ranch_server, get_listener_sups, fun() ->
+        [{Ref, self()} || Ref <- KnownRefs]
+    end),
+    ok = meck:new(ranch, [no_link]),
+    Known = fun(Ref) ->
+        case lists:member(Ref, KnownRefs) of
+            true -> ok;
+            false -> error(badarg)
+        end
+    end,
+    ok = meck:expect(ranch, suspend_listener, Known),
+    ok = meck:expect(ranch, resume_listener, Known).
+
+%% A recorded listener that has no ranch listener of its own is skipped when
+%% listeners are suspended and resumed, instead of failing them (#323).
+unknown_ranch_listener_skipped_test(_Config) ->
+    [L1, L2] = Listeners = dual_stack_web_listeners(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> Listeners end),
+    Ref1 = rabbit_networking:ranch_ref(L1#listener.ip_address, 15675),
+    Ref2 = rabbit_networking:ranch_ref(L2#listener.ip_address, 15675),
+    ok = mock_ranch_listeners([Ref1]),
+    ?assertEqual({ok, Listeners}, rqm_util:suspend_each_non_http_listener()),
+    ?assertEqual({ok, Listeners}, rqm_util:resume_non_http_listeners(Listeners)),
+    ?assert(meck:called(ranch, suspend_listener, [Ref1])),
+    ?assert(meck:called(ranch, suspend_listener, [Ref2])),
+    ?assert(meck:called(ranch, resume_listener, [Ref1])).
+
+%% A badarg for a ref that ranch does know is not taken as a missing listener.
+known_ranch_listener_badarg_raises_test(_Config) ->
+    [L1, _L2] = Listeners = dual_stack_web_listeners(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> Listeners end),
+    Ref1 = rabbit_networking:ranch_ref(L1#listener.ip_address, 15675),
+    ok = mock_ranch_listeners([Ref1]),
+    ok = meck:expect(ranch, suspend_listener, fun(_) -> error(badarg) end),
+    ?assertError(badarg, rqm_util:suspend_each_non_http_listener()).
+
 %% A drained node keeps the listeners a failed suspension suspended.
 guard_keeps_partial_suspend_while_draining_test(_Config) ->
     Guard = start_listener_guard(),
@@ -7984,7 +8038,7 @@ guard_resumes_raised_suspend_on_done_test(_Config) ->
     ok = meck:new(ranch, [no_link]),
     Ref2 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 2),
     ok = meck:expect(ranch, suspend_listener, fun
-        (Ref) when Ref =:= Ref2 -> error(badarg);
+        (Ref) when Ref =:= Ref2 -> error(raised);
         (_) -> ok
     end),
     ok = meck:expect(ranch, resume_listener, fun(Ref) ->
@@ -7996,7 +8050,7 @@ guard_resumes_raised_suspend_on_done_test(_Config) ->
     try
         Coordinator = coordinator(),
         Owner = {Coordinator, migration_id(1)},
-        ?assertEqual({error, {error, badarg}}, rqm_listener_guard:suspend(Owner)),
+        ?assertEqual({error, {error, raised}}, rqm_listener_guard:suspend(Owner)),
         ?assertNot(meck:called(ranch, resume_listener, '_')),
         ok = rqm_listener_guard:coordinator_done(Owner),
         Ref1 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 1),
