@@ -49,6 +49,7 @@
     close_local_client_connections/0,
     local_client_connections/0,
     close_client_connections/1,
+    close_listener_connections/1,
     resume_non_http_listeners/1,
     resume_all_non_http_listeners/0,
     format_iso8601_utc/0,
@@ -554,6 +555,66 @@ close_client_connection({stream, Pid}) ->
     %% As the management plugin closes a stream connection.
     Pid ! {shutdown, ?CLOSE_REASON},
     ok.
+
+%% @doc Kill every connection process still under these listeners of this
+%% node, of the client protocols close_local_client_connections/0 closes, and
+%% return how many were killed (#331). Called once the connection
+%% wait has ended: a client accepted before its listener was suspended that
+%% registers only after it authenticates (MQTT, Web MQTT, AMQP 1.0) can still
+%% be authenticating then, and close_local_client_connections/0 does not see
+%% it. Ranch lists each connection the listener accepted, registered or not.
+%% Such a client is closed without a protocol close. Other listeners, such as
+%% Prometheus', keep their connections, as before. A listener whose
+%% connections cannot be listed is logged and skipped.
+-spec close_listener_connections([rabbit_types:listener()]) -> non_neg_integer().
+close_listener_connections(Listeners) ->
+    Procs = lists:append([
+        listener_connection_procs(Listener)
+     || #listener{node = Node, protocol = Protocol} = Listener <- Listeners,
+        Node =:= node(),
+        lists:member(Protocol, client_listener_protocols())
+    ]),
+    _ = [exit(Pid, kill) || Pid <- Procs],
+    length(Procs).
+
+%% The listener protocols of the client connections that
+%% close_local_client_connections/0 closes; AMQP 1.0 shares AMQP's listeners.
+client_listener_protocols() ->
+    [
+        amqp,
+        'amqp/ssl',
+        mqtt,
+        'mqtt/ssl',
+        'http/web-mqtt',
+        'https/web-mqtt',
+        stomp,
+        'stomp/ssl',
+        'http/web-stomp',
+        'https/web-stomp',
+        stream,
+        'stream/ssl'
+    ].
+
+listener_connection_procs(#listener{protocol = Protocol, port = Port} = Listener) ->
+    try ranch_call(fun(Ref) -> ranch:procs(Ref, connections) end, Listener) of
+        shared ->
+            [];
+        {error, Reason} ->
+            log_listener_connections_unknown(Protocol, Port, Reason),
+            [];
+        Procs ->
+            Procs
+    catch
+        Class:Reason ->
+            log_listener_connections_unknown(Protocol, Port, {Class, Reason}),
+            []
+    end.
+
+log_listener_connections_unknown(Protocol, Port, Reason) ->
+    ?LOG_WARNING(
+        "rqm: could not list the connections of the ~tp listener on port ~b: ~tp",
+        [Protocol, Port, Reason]
+    ).
 
 %% @doc Resume previously suspended non-HTTP listeners
 %% This function resumes listeners that were suspended by suspend_non_http_listeners/0

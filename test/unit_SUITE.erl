@@ -86,7 +86,10 @@
     failed_listing_leaves_close_unverified_test/1,
     late_connection_closed_test/1,
     lingering_amqp10_reader_killed_test/1,
-    failed_amqp091_close_does_not_stop_others_test/1
+    failed_amqp091_close_does_not_stop_others_test/1,
+    listener_connections_killed_test/1,
+    listener_connections_listing_failure_skipped_test/1,
+    preparation_closes_listener_connections_after_wait_test/1
 ]).
 
 -export([
@@ -504,7 +507,10 @@ groups() ->
             shared_web_stomp_listener_connections_listed_test,
             late_connection_closed_test,
             lingering_amqp10_reader_killed_test,
-            failed_amqp091_close_does_not_stop_others_test
+            failed_amqp091_close_does_not_stop_others_test,
+            listener_connections_killed_test,
+            listener_connections_listing_failure_skipped_test,
+            preparation_closes_listener_connections_after_wait_test
         ]},
         {lost_node, [], [
             count_wait_reports_lost_node_test,
@@ -2837,6 +2843,98 @@ with_plugins(Apps, Fun) ->
          || App <- Apps
         ]
     end.
+
+%% Every connection still under the given listeners of this node is killed,
+%% registered or not, such as a client still authenticating (#331). A
+%% listener of another node, and one sharing another address's ranch
+%% listener, list nothing, and a listener of another protocol, such as
+%% Prometheus', keeps its connections.
+listener_connections_killed_test(_Config) ->
+    [Mqtt1, Mqtt2, Stomp] = Procs = [connection() || _ <- [1, 2, 3]],
+    MqttV4 = #listener{node = node(), protocol = mqtt, ip_address = {0, 0, 0, 0}, port = 1883},
+    MqttV6 = MqttV4#listener{ip_address = {0, 0, 0, 0, 0, 0, 0, 0}},
+    StompL = #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+    Remote = StompL#listener{node = 'other@nowhere'},
+    Prometheus = #listener{
+        node = node(), protocol = 'http/prometheus', ip_address = {0, 0, 0, 0}, port = 15692
+    },
+    Known = [
+        rabbit_networking:ranch_ref({0, 0, 0, 0}, 1883),
+        rabbit_networking:ranch_ref({0, 0, 0, 0}, 61613)
+    ],
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) ->
+        [MqttV4, MqttV6, StompL]
+    end),
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun
+        ({acceptor, {0, 0, 0, 0}, 1883}, connections) -> [Mqtt1, Mqtt2];
+        ({acceptor, {0, 0, 0, 0}, 61613}, connections) -> [Stomp];
+        (_, connections) -> error(badarg)
+    end),
+    ok = meck:new(ranch_server, [no_link]),
+    ok = meck:expect(ranch_server, get_listener_sups, fun() -> [{R, self()} || R <- Known] end),
+    Refs = [erlang:monitor(process, P) || P <- Procs],
+    ?assertEqual(
+        3, rqm_util:close_listener_connections([MqttV4, MqttV6, StompL, Remote, Prometheus])
+    ),
+    ?assertEqual(
+        [killed, killed, killed],
+        [
+            receive
+                {'DOWN', R, process, _, Reason} -> Reason
+            after 5000 -> not_down
+            end
+         || R <- Refs
+        ]
+    ),
+    ?assertEqual(3, meck:num_calls(ranch, procs, '_')).
+
+%% A listener whose connections cannot be listed is skipped, and the other
+%% listeners' connections are still killed.
+listener_connections_listing_failure_skipped_test(_Config) ->
+    Conn = connection(),
+    Bad = #listener{node = node(), protocol = mqtt, ip_address = {0, 0, 0, 0}, port = 1883},
+    Good = #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun
+        ({acceptor, {0, 0, 0, 0}, 1883}, connections) -> exit(timeout);
+        ({acceptor, {0, 0, 0, 0}, 61613}, connections) -> [Conn]
+    end),
+    MRef = erlang:monitor(process, Conn),
+    ?assertEqual(1, rqm_util:close_listener_connections([Bad, Good])),
+    receive
+        {'DOWN', MRef, process, Conn, Reason} -> ?assertEqual(killed, Reason)
+    after 5000 -> ct:fail(connection_not_killed)
+    end.
+
+%% Preparation closes the connections still on the listeners it suspended,
+%% after the connection wait has ended (#331).
+preparation_closes_listener_connections_after_wait_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], make_ref()} end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, close_local_client_connections, fun() ->
+        Self ! wait_ended,
+        {2, true}
+    end),
+    ok = meck:expect(rqm_util, close_listener_connections, fun(Listeners) ->
+        Self ! {listener_connections_closed, Listeners},
+        1
+    end),
+    {ok, State} = rqm:prepare_node_connections(<<"/">>, {self(), 1}),
+    ?assertMatch(#{closed_connections := 2, suspended_listeners := [listener_1]}, State),
+    ?assertEqual(
+        [wait_ended, {listener_connections_closed, [listener_1]}],
+        [
+            receive
+                M -> M
+            after 0 -> missing
+            end
+         || _ <- [1, 2]
+        ]
+    ).
 
 %% A stand-in connection process. Asked to close, it reports how and exits.
 connection() ->

@@ -3565,12 +3565,23 @@ prepare_node_connections(VHost, Owner) ->
         end,
 
     % Step 2: Close existing client connections, of every protocol, and wait
-    % for them to close (#300). If that fails, the listeners are resumed at
-    % once: the failure does not reach the restore that a later failure gets
-    % (#290).
+    % for them to close (#300). Then close any connection still on the
+    % suspended listeners, such as a client still authenticating, which
+    % registers too late for that wait (#331). If either fails, the listeners
+    % are resumed at once: the failure does not reach the restore that a
+    % later failure gets (#290).
     {NConnections, AllClosed} =
         try
-            rqm_util:close_local_client_connections()
+            {NClosed, Closed} = rqm_util:close_local_client_connections(),
+            NKilled = rqm_util:close_listener_connections(SuspendedListeners),
+            _ =
+                NKilled > 0 andalso
+                    ?LOG_INFO(
+                        "rqm: connection preparation: closed ~b connections still on the "
+                        "suspended listeners",
+                        [NKilled]
+                    ),
+            {NClosed, Closed}
         catch
             Class:Reason:Stack ->
                 SuspendedState = #{
