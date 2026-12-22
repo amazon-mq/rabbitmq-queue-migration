@@ -2,12 +2,12 @@ package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
 import com.amazon.mq.rabbitmq.ClusterTopology;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.MessageProperties;
 import com.rabbitmq.http.client.Client;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.rabbitmq.http.client.domain.PolicyInfo;
 import com.rabbitmq.http.client.domain.QueueInfo;
 import java.io.IOException;

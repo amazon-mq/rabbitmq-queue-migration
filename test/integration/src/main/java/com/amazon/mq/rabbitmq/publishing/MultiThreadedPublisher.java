@@ -119,18 +119,17 @@ public class MultiThreadedPublisher {
 
     // Complete when all threads finish
     CompletableFuture.allOf(threadFutures.toArray(new CompletableFuture[0]))
-        .whenComplete(
-            (unused, throwable) -> {
-              if (throwable != null) {
-                logger.error("Publishing failed", throwable);
-                cleanup();
-                completionFuture.completeExceptionally(throwable);
-              } else {
-                logger.debug("All publishing threads completed successfully");
-                cleanup();
-                completionFuture.complete(null);
-              }
-            });
+        .whenComplete((unused, throwable) -> {
+          if (throwable != null) {
+            logger.error("Publishing failed", throwable);
+            cleanup();
+            completionFuture.completeExceptionally(throwable);
+          } else {
+            logger.debug("All publishing threads completed successfully");
+            cleanup();
+            completionFuture.complete(null);
+          }
+        });
 
     return result;
   }

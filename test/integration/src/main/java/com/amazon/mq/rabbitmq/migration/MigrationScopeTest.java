@@ -250,8 +250,7 @@ public class MigrationScopeTest {
       valid = false;
     }
     if (valid) {
-      logger.info(
-          "✅ Migrated only {} (skip_unsuitable_queues={})", queueName, skipUnsuitable);
+      logger.info("✅ Migrated only {} (skip_unsuitable_queues={})", queueName, skipUnsuitable);
     }
     return valid;
   }
