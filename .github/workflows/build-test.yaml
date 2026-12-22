@@ -77,6 +77,9 @@ jobs:
         # cancelled job is given.
         timeout-minutes: 2
         run: |
+          # Without a shell key, run steps get bash -e but not pipefail, which
+          # the full-log pipeline below needs for its failure to count.
+          set -o pipefail
           mkdir -p ${{ github.workspace }}/broker-logs
           # Keep going when one node's logs cannot be read, so the others are
           # still collected, and name those nodes at the end.
