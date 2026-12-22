@@ -37,6 +37,7 @@
     update_migration_completed_count/1,
     update_migration_skipped_count/1,
     update_migration_snapshots/2,
+    add_kept_snapshots/2,
     get_migration/1,
     get_all_migrations/0,
     is_current_status/2,
@@ -323,6 +324,20 @@ update_migration_skipped_count(MigrationId) ->
 -spec update_migration_snapshots(term(), list()) -> {ok, #queue_migration{}} | {error, not_found}.
 update_migration_snapshots(MigrationId, Snapshots) ->
     update_migration(MigrationId, fun(M) -> M#queue_migration{snapshots = Snapshots} end).
+
+%% @doc Add snapshots kept after a migration's preparation to its record,
+%% after any already listed (#298)
+-spec add_kept_snapshots(term(), [tuple()]) -> {ok, #queue_migration{}} | {error, not_found}.
+add_kept_snapshots(MigrationId, Entries) ->
+    update_migration(MigrationId, fun(#queue_migration{snapshots = Snapshots0} = M) ->
+        Snapshots1 =
+            case Snapshots0 of
+                undefined -> [];
+                _ -> Snapshots0
+            end,
+        Added = [E || E <- Entries, not lists:member(E, Snapshots1)],
+        M#queue_migration{snapshots = Snapshots1 ++ Added}
+    end).
 
 %% @doc Get migration by ID
 -spec get_migration(term()) -> {ok, #queue_migration{}} | {error, not_found}.

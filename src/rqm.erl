@@ -867,9 +867,13 @@ handle_migration_exception_on_nodes(Nodes, Class, Reason, MigrationId) ->
     ]),
     ok = end_migration_on_nodes(Nodes, MigrationId).
 
+%% Each node deletes the snapshot it took for the migration unless queue work
+%% may have started (#298), which only this node's copy of the migration
+%% record is sure to show.
 end_migration_on_nodes(Nodes, MigrationId) ->
+    Started = rqm_prep_snapshots:queue_work_may_have_started(MigrationId),
     {Results, BadNodes} = rpc:multicall(
-        Nodes, rqm_listener_guard, coordinator_done, [{self(), MigrationId}]
+        Nodes, rqm_listener_guard, coordinator_done, [{self(), MigrationId}, Started]
     ),
     BadNodes =/= [] andalso
         ?LOG_WARNING("rqm: failed to restore listeners on nodes: ~tp", [BadNodes]),
@@ -1154,7 +1158,7 @@ collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) -
         Lost ->
             ?LOG_WARNING(
                 "rqm: node(s) ~tp went down during migration preparation, any snapshot "
-                "they take is not cleaned up",
+                "they take is left to their own listener guards",
                 [Lost]
             )
     end,
@@ -1191,7 +1195,7 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
         exit:Reason ->
             ?LOG_WARNING(
                 "rqm: ~b node(s) did not finish migration preparation, any snapshot "
-                "they take is not cleaned up: ~tp",
+                "they take is left to their own listener guards: ~tp",
                 [Count, Reason]
             ),
             Acc
@@ -1227,10 +1231,12 @@ clean_up_preparation_snapshots(PreparationState0) ->
                 [PreparationState],
                 ?PREPARATION_CLEANUP_TIMEOUT_MS
             ),
-            lists:foreach(
+            Kept = lists:filtermap(
                 fun
                     ({_Node, {ok, ok}}) ->
-                        ok;
+                        false;
+                    ({Node, {ok, kept}}) ->
+                        {true, Node};
                     ({Node, Failure}) ->
                         ?LOG_WARNING(
                             "rqm: could not clean up the snapshot ~ts taken on ~tp: ~tp",
@@ -1242,10 +1248,29 @@ clean_up_preparation_snapshots(PreparationState0) ->
                                 Node,
                                 Failure
                             ]
-                        )
+                        ),
+                        {true, Node}
                 end,
                 lists:zip(Nodes, Results)
+            ),
+            %% Listed in the migration's status, so that an operator can
+            %% delete them. A node that was only cut off may still delete its
+            %% own, through its listener guard, once it is back (#298).
+            rqm_prep_snapshots:record_kept(
+                preparation_migration_id(PreparationState),
+                [
+                    rqm_prep_snapshots:entry(
+                        Node, maps:get(ebs_snapshot_state, maps:get(Node, PreparationState))
+                    )
+                 || Node <- Kept
+                ]
             )
+    end.
+
+preparation_migration_id(PreparationState) ->
+    case [Id || #{migration_id := Id} <- maps:values(PreparationState)] of
+        [Id | _] -> Id;
+        [] -> undefined
     end.
 
 %% The snapshot ids, or tar archive paths, that preparation took on the nodes
@@ -1261,9 +1286,19 @@ preparation_snapshot_ids(PreparationState) ->
     ].
 
 %% Called on each node that prepared, by clean_up_preparation_snapshots/1.
--spec clean_up_preparation_snapshot(map()) -> ok.
+%% Returns kept if the snapshot is kept. The node's listener guard may have
+%% handled the snapshot already, as when the failed migration told it so.
+-spec clean_up_preparation_snapshot(map()) -> ok | kept.
 clean_up_preparation_snapshot(PreparationState) ->
-    cleanup_node_snapshots(maps:get(node(), PreparationState)).
+    #{ebs_snapshot_state := SnapshotState} = NodeState = maps:get(node(), PreparationState),
+    ConnectionPreparationState = maps:get(connection_preparation_state, NodeState, #{}),
+    case rqm_listener_guard:take_snapshot(guard_token(ConnectionPreparationState)) of
+        handled -> ok;
+        _ -> rqm_prep_snapshots:delete(SnapshotState)
+    end.
+
+guard_token(ConnectionPreparationState) ->
+    maps:get(guard_token, ConnectionPreparationState, undefined).
 
 start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, MigrationId) ->
     %% This process coordinates the migration. Each node resumes its own
@@ -1318,14 +1353,20 @@ start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
             ok = rqm_gatherer:finish(PrepGatherer)
     end.
 
-do_migration_preparation(VHost, Owner) ->
+do_migration_preparation(VHost, {_Coordinator, MigrationId} = Owner) ->
     {ok, ConnectionPreparationState} = prepare_node_connections(VHost, Owner),
     try
         {ok, _EbsPreparationState} = quiesce_and_flush_node(VHost),
         case rqm_snapshot:create_snapshot(VHost) of
             {ok, EbsSnapshotState} ->
+                %% So that this node deletes the snapshot if the migration is
+                %% lost before its queue work starts (#298, #335).
+                ok = rqm_listener_guard:snapshot_taken(
+                    guard_token(ConnectionPreparationState), Owner, EbsSnapshotState
+                ),
                 MigrationPreparationState = #{
                     vhost => VHost,
+                    migration_id => MigrationId,
                     connection_preparation_state => ConnectionPreparationState,
                     ebs_snapshot_state => EbsSnapshotState,
                     preparation_timestamp => erlang:system_time(millisecond)
