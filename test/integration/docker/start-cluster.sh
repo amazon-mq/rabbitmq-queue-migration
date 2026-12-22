@@ -20,19 +20,38 @@ compose() {
     docker compose --file "$script_dir/docker-compose.yml" "$@"
 }
 
-# Wait until the service's log contains the message. Fail if the service
-# stops running first, or the message has not appeared after max_attempts
-# checks.
+# Wait until the service's log, since its container last started, contains
+# the message. Fail if the service stops running first, or the message has
+# not appeared after max_attempts checks.
+#
+# `up` restarts containers that were stopped but not removed, and their logs
+# still hold the earlier boot's lines, so only lines from the current boot
+# count. The start time comes from the Docker daemon, whose clock also
+# timestamps the log lines.
 wait_for_message() {
     local -r service="$1"
     local -r message="$2"
     local -i attempt=1
+    local container
+    local started_at
     local logs
     local running
 
+    if ! container="$(compose ps --quiet "$service" 2>&1)" || [[ -z "$container" ]]
+    then
+        echo "[ERROR] could not find the container of $service: $container" >&2
+        exit 1
+    fi
+
+    if ! started_at="$(docker inspect --format '{{.State.StartedAt}}' "$container" 2>&1)"
+    then
+        echo "[ERROR] could not read the start time of $service: $started_at" >&2
+        exit 1
+    fi
+
     while true
     do
-        if ! logs="$(compose logs "$service" 2>&1)"
+        if ! logs="$(compose logs --since "$started_at" "$service" 2>&1)"
         then
             echo "[ERROR] could not read the logs of $service:" >&2
             echo "$logs" >&2

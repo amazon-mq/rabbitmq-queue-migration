@@ -2,7 +2,7 @@
 .PHONY: clean compile debug run run-example
 
 SRC_DIRS := $(CURDIR)/src/main/java/com/amazon/mq/rabbitmq
-SRCS := $(wildcard $(SRC_DIRS)/**/*.java)
+SRCS := $(shell find $(SRC_DIRS) -name '*.java')
 JAR := $(CURDIR)/target/migration-test-setup-1.0.0.jar
 
 clean:
