@@ -102,6 +102,7 @@
     coordinator_cleanup_lists_kept_snapshots_test/1,
     queue_work_may_have_started_test/1,
     kept_prep_snapshots_not_restorable_test/1,
+    kept_prep_snapshot_handed_to_cleanup_test/1,
     every_protocol_closed_and_waited_for_test/1,
     stopped_plugins_not_touched_test/1,
     closing_connection_supervisor_skipped_test/1,
@@ -641,7 +642,8 @@ groups() ->
             released_prep_snapshot_unknown_test,
             coordinator_cleanup_lists_kept_snapshots_test,
             queue_work_may_have_started_test,
-            kept_prep_snapshots_not_restorable_test
+            kept_prep_snapshots_not_restorable_test,
+            kept_prep_snapshot_handed_to_cleanup_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -10379,7 +10381,8 @@ late_prep_snapshot_deleted_after_done_test(_Config) ->
     end.
 
 %% A migration whose suspension a newer one replaced is no longer watched,
-%% so a snapshot registered for it later is kept.
+%% so a snapshot registered for it later is kept, until the migration says
+%% that no queue work of it started.
 superseded_prep_snapshot_kept_test(_Config) ->
     Guard = start_listener_guard(),
     mock_snapshot_cleanup(),
@@ -10389,8 +10392,10 @@ superseded_prep_snapshot_kept_test(_Config) ->
         {ok, [l1], Token} = rqm_listener_guard:suspend(Owner),
         {ok, [l1], _} = rqm_listener_guard:suspend({coordinator(), migration_id(2)}),
         ok = rqm_listener_guard:snapshot_taken(Token, Owner, ?PREP_SNAPSHOT),
+        assert_snapshot_not_deleted(),
         ok = rqm_listener_guard:coordinator_done(Owner, false),
-        assert_snapshot_not_deleted()
+        assert_snapshot_deleted(),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token))
     after
         stop_listener_guard(Guard)
     end.
@@ -10508,3 +10513,31 @@ kept_prep_snapshots_not_restorable_test(_Config) ->
         element(2, rqm_db:get_migration(migration_id(1)))
     ),
     ?assertMatch(#{snapshot_id := <<"snap-prep">>, kept_after_preparation := true}, Formatted).
+
+%% A snapshot the guard kept, because its node lost the connection to the
+%% coordinator, is still handed to the cleanup of the failed preparation,
+%% which runs only when no queue work started.
+kept_prep_snapshot_handed_to_cleanup_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, undefined),
+        {Coordinator, _, Token} = prep_suspend_and_register(1),
+        MRef = guard_monitor(),
+        Guard ! {'DOWN', MRef, process, Coordinator, noconnection},
+        ok = wait_for_new_guard_monitor(MRef, 50),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        assert_snapshot_not_deleted(),
+        State = #{
+            node() => #{
+                ebs_snapshot_state => ?PREP_SNAPSHOT,
+                connection_preparation_state => #{guard_token => Token}
+            }
+        },
+        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        assert_snapshot_deleted(),
+        ?assertEqual(unknown, rqm_listener_guard:take_snapshot(Token))
+    after
+        stop_listener_guard(Guard)
+    end.

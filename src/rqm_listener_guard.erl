@@ -160,7 +160,11 @@
     %% ended, including one registered later (#335).
     verdicts = [] :: [{{pid(), term()}, rqm_prep_snapshots:verdict(), string()}],
     %% Tokens whose snapshot this process has handled.
-    handled = [] :: [reference()]
+    handled = [] :: [reference()],
+    %% Snapshots this process kept, by token, with their migration: a later
+    %% word that no queue work started, from the migration or its
+    %% preparation cleanup, still deletes them.
+    kept = [] :: [{reference(), {pid(), term()}, term()}]
 }).
 
 -define(WHY_STARTED, "its queue work may have started").
@@ -427,14 +431,21 @@ handle_call({coordinator_done, Owner, Started}, _From, State) ->
         })};
 handle_call({snapshot_taken, Token, Owner, SnapshotState}, _From, State) ->
     {reply, ok, snapshot_taken(Token, Owner, SnapshotState, State)};
-handle_call({take_snapshot, Token}, _From, #state{snapshots = Snapshots} = State) ->
+handle_call({take_snapshot, Token}, _From, #state{snapshots = Snapshots, kept = Kept} = State) ->
     case maps:take(Token, Snapshots) of
         {{_Owner, SnapshotState}, Rest} ->
             {reply, {ok, SnapshotState}, handled(Token, State#state{snapshots = Rest})};
         error ->
-            case lists:member(Token, State#state.handled) of
-                true -> {reply, handled, State};
-                false -> {reply, unknown, State}
+            %% The cleanup of a failed preparation runs only when no queue
+            %% work started, so a snapshot this process kept is handed over.
+            case lists:keytake(Token, 1, Kept) of
+                {value, {Token, _Owner, SnapshotState}, Rest} ->
+                    {reply, {ok, SnapshotState}, State#state{kept = Rest}};
+                false ->
+                    case lists:member(Token, State#state.handled) of
+                        true -> {reply, handled, State};
+                        false -> {reply, unknown, State}
+                    end
             end
     end;
 handle_call({owns, Token}, _From, #state{suspension = S, resumed = Resumed} = State) ->
@@ -673,12 +684,29 @@ decide(Owner, Decision, #state{verdicts = Verdicts} = State) ->
         false -> decide_final(Owner, Decision, State)
     end.
 
-decide_final(Owner, {Verdict, Why}, #state{verdicts = Verdicts0, snapshots = Snapshots} = State0) ->
+decide_final(
+    Owner,
+    {Verdict, Why},
+    #state{verdicts = Verdicts0, snapshots = Snapshots0, kept = Kept0} = State0
+) ->
     Verdicts1 = lists:keydelete(Owner, 1, Verdicts0),
     Verdicts = lists:sublist([{Owner, Verdict, Why} | Verdicts1], ?LOST_REMEMBERED),
+    %% A snapshot kept under an earlier decision is deleted now if the
+    %% migration says no queue work of it started.
+    {Snapshots, Kept} =
+        case Verdict of
+            delete ->
+                {Revived, Kept1} = lists:partition(fun({_, O, _}) -> O =:= Owner end, Kept0),
+                {
+                    maps:merge(Snapshots0, maps:from_list([{T, {O, S}} || {T, O, S} <- Revived])),
+                    Kept1
+                };
+            _ ->
+                {Snapshots0, Kept0}
+        end,
     Mine = maps:filter(fun(_Token, {O, _}) -> O =:= Owner end, Snapshots),
     Rest = maps:without(maps:keys(Mine), Snapshots),
-    State1 = State0#state{verdicts = Verdicts, snapshots = Rest},
+    State1 = State0#state{verdicts = Verdicts, snapshots = Rest, kept = Kept},
     maps:fold(
         fun(Token, {_, SnapshotState}, Acc) ->
             dispose(Token, Owner, SnapshotState, {Verdict, Why}, Acc)
@@ -703,15 +731,28 @@ snapshot_taken(Token, Owner, SnapshotState, #state{verdicts = Verdicts} = State)
 
 %% Deleting a snapshot, and reading the migration record, can take long or
 %% fail, so they run in a process of their own.
-dispose(Token, Owner, SnapshotState, {Verdict, Why}, State) ->
-    _ = spawn(rqm_prep_snapshots, dispose, [Verdict, Owner, SnapshotState, Why]),
+%% A snapshot kept only because this process could not tell whether queue
+%% work started stays available to a later word that none did.
+dispose(Token, Owner, SnapshotState, {keep, Why} = Decision, #state{kept = Kept} = State) when
+    Why =/= ?WHY_STARTED
+->
+    ok = spawn_dispose(Owner, SnapshotState, Decision),
+    State#state{
+        kept = lists:sublist([{Token, Owner, SnapshotState} | Kept], ?LOST_REMEMBERED)
+    };
+dispose(Token, Owner, SnapshotState, Decision, State) ->
+    ok = spawn_dispose(Owner, SnapshotState, Decision),
     handled(Token, State).
+
+spawn_dispose(Owner, SnapshotState, {Verdict, Why}) ->
+    _ = spawn(rqm_prep_snapshots, dispose, [Verdict, Owner, SnapshotState, Why]),
+    ok.
 
 handled(Token, #state{handled = Handled} = State) ->
     State#state{handled = lists:sublist([Token | Handled], ?LOST_REMEMBERED)}.
 
-forget_snapshot(Token, #state{snapshots = Snapshots} = State) ->
-    State#state{snapshots = maps:remove(Token, Snapshots)}.
+forget_snapshot(Token, #state{snapshots = Snapshots, kept = Kept} = State) ->
+    State#state{snapshots = maps:remove(Token, Snapshots), kept = lists:keydelete(Token, 1, Kept)}.
 
 terminate(_Reason, #state{suspension = #suspension{orphaned = true, listeners = Listeners}}) ->
     resume_lost(Listeners);
