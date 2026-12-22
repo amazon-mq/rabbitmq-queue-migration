@@ -238,8 +238,6 @@ check_no_orphaned_in_progress(LockHeld) ->
             end
     end.
 
-%% A node that does not answer is left to check_plugin_ready_on_all_nodes/0
-%% and check_cluster_partitions/0, which refuse the start.
 check_no_earlier_migration_work(LockHeld) ->
     case {nodes_with_migration_work(), migration_shovels()} of
         {[], []} ->
@@ -251,25 +249,80 @@ check_no_earlier_migration_work(LockHeld) ->
             end
     end.
 
+%% A node that does not answer may have work, so it is listed too.
 nodes_with_migration_work() ->
     Nodes = rabbit_nodes:list_running(),
     Results = erpc:multicall(Nodes, rqm_listener_guard, has_work, [], ?CHECK_CALL_TIMEOUT_MS),
-    [Node || {Node, {ok, true}} <- lists:zip(Nodes, Results)].
+    [Node || {Node, Result} <- lists:zip(Nodes, Results), Result =/= {ok, false}].
 
-%% Named as rqm:create_migration_shovel_name/2 names them.
+%% Shovel parameters with a migration shovel's name and definition, and
+%% dynamic shovels with a migration shovel's name still running after their
+%% parameter was deleted (#214). A shovel of the user's own named like one
+%% does not count, as it moves no messages through a temporary queue.
 migration_shovels() ->
-    lists:sort([
-        {VHost, Name}
+    Stored = [
+        {{VHost, Name}, Value}
      || Param <- rabbit_runtime_parameters:list_component(<<"shovel">>),
         {vhost, VHost} <- [lists:keyfind(vhost, 1, Param)],
         {name, Name} <- [lists:keyfind(name, 1, Param)],
-        is_migration_shovel_name(Name)
-    ]).
+        {value, Value} <- [lists:keyfind(value, 1, Param)]
+    ],
+    FromParameters = [Key || {{_, Name} = Key, Value} <- Stored, is_migration_shovel(Name, Value)],
+    Running =
+        case rqm_shovel:running_dynamic_shovels() of
+            {ok, Shovels} -> Shovels;
+            %% check_shovel_plugin/0 refuses the start.
+            unknown -> []
+        end,
+    WithoutParameter = [
+        Key
+     || {_, Name} = Key <- Running,
+        not lists:keymember(Key, 1, Stored),
+        migration_shovel_queue(Name) =/= error
+    ],
+    lists:usort(FromParameters ++ WithoutParameter).
 
-is_migration_shovel_name(<<"migration_", Rest/binary>>) when byte_size(Rest) > 3 ->
-    Suffix = binary:part(Rest, byte_size(Rest), -3),
-    Suffix =:= <<"_p1">> orelse Suffix =:= <<"_p2">>;
-is_migration_shovel_name(_) ->
+%% As rqm:create_migration_shovel_name/2 names it, and moving from the queue
+%% to its temporary queue (phase one) or back (phase two), as
+%% rqm_shovel:build_definition/4 defines it.
+is_migration_shovel(Name, Value) ->
+    case migration_shovel_queue(Name) of
+        {ok, Queue, phase_one} ->
+            definition(<<"src-queue">>, Value) =:= Queue andalso
+                is_temp_name(definition(<<"dest-queue">>, Value), Queue);
+        {ok, Queue, phase_two} ->
+            is_temp_name(definition(<<"src-queue">>, Value), Queue) andalso
+                definition(<<"dest-queue">>, Value) =:= Queue;
+        error ->
+            false
+    end.
+
+migration_shovel_queue(<<"migration_", Rest/binary>>) when byte_size(Rest) > 3 ->
+    Size = byte_size(Rest) - 3,
+    case Rest of
+        <<Queue:Size/binary, "_p1">> -> {ok, Queue, phase_one};
+        <<Queue:Size/binary, "_p2">> -> {ok, Queue, phase_two};
+        _ -> error
+    end;
+migration_shovel_queue(_) ->
+    error.
+
+definition(Key, Value) when is_map(Value) ->
+    maps:get(Key, Value, undefined);
+definition(Key, Value) when is_list(Value) ->
+    proplists:get_value(Key, Value);
+definition(_Key, _Value) ->
+    undefined.
+
+%% As rqm_queue_naming:add_temp_prefix/2 names it: tmp_<timestamp>_<queue>.
+is_temp_name(<<"tmp_", Rest/binary>>, Queue) ->
+    case binary:split(Rest, <<"_">>) of
+        [Timestamp, Queue] when Timestamp =/= <<>> ->
+            lists:all(fun(C) -> C >= $0 andalso C =< $9 end, binary_to_list(Timestamp));
+        _ ->
+            false
+    end;
+is_temp_name(_, _Queue) ->
     false.
 
 %% A migration is only known to have lost its coordinator when nothing runs
@@ -1875,9 +1928,11 @@ format_orphaned_in_progress_error(Migrations) ->
 format_earlier_migration_work_error(#{nodes := Nodes, shovels := Shovels}) ->
     Parts =
         [
-            rqm_util:unicode_format("migration tasks are still running on ~ts", [
-                lists:join(", ", [atom_to_list(N) || N <- Nodes])
-            ])
+            rqm_util:unicode_format(
+                "migration tasks are still running, or did not answer, on ~ts", [
+                    lists:join(", ", [atom_to_list(N) || N <- Nodes])
+                ]
+            )
          || Nodes =/= []
         ] ++
             [

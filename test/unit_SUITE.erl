@@ -460,6 +460,7 @@
     cleanup_survives_failed_lookup_test/1,
     completed_after_budget_survives_mnesia_fault_test/1,
     unanswered_shovel_supervisor_skipped_test/1,
+    running_dynamic_shovels_test/1,
     failed_tar_removes_partial_archive_test/1,
     crashed_child_reports_once_test/1,
     late_child_result_is_kept_test/1,
@@ -1007,6 +1008,7 @@ groups() ->
             cleanup_survives_failed_lookup_test,
             completed_after_budget_survives_mnesia_fault_test,
             unanswered_shovel_supervisor_skipped_test,
+            running_dynamic_shovels_test,
             failed_tar_removes_partial_archive_test,
             crashed_child_reports_once_test,
             late_child_result_is_kept_test,
@@ -5602,6 +5604,34 @@ shovel_stop_timeout_not_retried_test(_Config) ->
         exit(Running, kill)
     end.
 
+%% Running dynamic shovels are listed by vhost and name, whichever form their
+%% child id takes; one not running, or a supervisor not answering, is not.
+running_dynamic_shovels_test(_Config) ->
+    Running = spawn(fun() -> timer:sleep(infinity) end),
+    ok = meck:new(mirrored_supervisor, [no_link]),
+    ok = meck:expect(
+        mirrored_supervisor,
+        which_children,
+        1,
+        meck:seq([
+            [
+                {{<<"/">>, <<"b">>}, Running, worker, []},
+                {{tag, {<<"v">>, <<"a">>}}, Running, worker, []},
+                {{<<"/">>, <<"stopped">>}, undefined, worker, []},
+                {other, Running, worker, []}
+            ],
+            meck:raise(exit, {noproc, {gen_server, call, []}})
+        ])
+    ),
+    try
+        ?assertEqual(
+            {ok, [{<<"/">>, <<"b">>}, {<<"v">>, <<"a">>}]}, rqm_shovel:running_dynamic_shovels()
+        ),
+        ?assertEqual(unknown, rqm_shovel:running_dynamic_shovels())
+    after
+        exit(Running, kill)
+    end.
+
 %% A supervisor that does not answer is given up on, and nothing raises.
 unanswered_shovel_supervisor_skipped_test(_Config) ->
     ok = meck:new(mirrored_supervisor, [no_link]),
@@ -6873,23 +6903,39 @@ mock_validation_chain() ->
 
 %% The plugin's state on this node, as rqm_checks:local_plugin_status/0
 %% reports it.
-%% The shovel parameters in every vhost, as {VHost, Name}, on a cluster of
-%% this node alone.
+%% The shovel parameters in every vhost, on a cluster of this node alone with
+%% no dynamic shovel running. Each is {VHost, Name, Definition}, or
+%% {VHost, Name} for a migration shovel's own definition.
 mock_migration_shovels(Shovels) ->
     [
         case catch meck:new(M, [passthrough, no_link]) of
             ok -> ok;
             {'EXIT', {{already_started, _}, _}} -> ok
         end
-     || M <- [rabbit_runtime_parameters, rabbit_nodes]
+     || M <- [rabbit_runtime_parameters, rabbit_nodes, rqm_shovel]
     ],
     ok = meck:expect(rabbit_nodes, list_running, 0, [node()]),
+    ok = meck:expect(rqm_shovel, running_dynamic_shovels, 0, {ok, []}),
     meck:expect(rabbit_runtime_parameters, list_component, fun(<<"shovel">>) ->
         [
-            [{vhost, VHost}, {component, <<"shovel">>}, {name, Name}, {value, []}]
-         || {VHost, Name} <- Shovels
+            [{vhost, VHost}, {component, <<"shovel">>}, {name, Name}, {value, Value}]
+         || Shovel <- Shovels,
+            {VHost, Name, Value} <- [migration_shovel_parameter(Shovel)]
         ]
     end).
+
+migration_shovel_parameter({VHost, Name, Value}) ->
+    {VHost, Name, Value};
+migration_shovel_parameter({VHost, <<"migration_", Rest/binary>> = Name}) ->
+    Size = byte_size(Rest) - 3,
+    <<Queue:Size/binary, Phase/binary>> = Rest,
+    Tmp = <<"tmp_1700000000000_", Queue/binary>>,
+    {Src, Dest} =
+        case Phase of
+            <<"_p1">> -> {Queue, Tmp};
+            <<"_p2">> -> {Tmp, Queue}
+        end,
+    {VHost, Name, rqm_shovel:build_definition(Src, Dest, 0, VHost)}.
 
 mock_local_plugin_status(Status) ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
@@ -7277,7 +7323,8 @@ orphaned_in_progress_blocks_start_test(_Config) ->
 
 %% Once a lost coordinator's migration is marked, its tasks on other nodes and
 %% its shovels can still be going on, so a start is refused until they end
-%% (#293). Only shovels named as migration shovels count.
+%% (#293). Only shovels a migration made count: named, and for parameters
+%% defined, as a migration names and defines them.
 earlier_migration_work_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
     {atomic, ok} = mnesia:clear_table(queue_migration),
@@ -7287,8 +7334,15 @@ earlier_migration_work_blocks_start_test(_Config) ->
     ok = mock_migration_shovels([
         {<<"orders">>, <<"migration_q1_p1">>},
         {<<"/">>, <<"migration_q2_p2">>},
-        {<<"/">>, <<"migration_q3">>},
-        {<<"/">>, <<"my_shovel_p1">>}
+        %% Named like migration shovels, but the user's own.
+        {<<"/">>, <<"migration_q3">>, []},
+        {<<"/">>, <<"my_shovel_p1">>, []},
+        {<<"/">>, <<"migration_q4_p1">>, #{
+            <<"src-queue">> => <<"q4">>, <<"dest-queue">> => <<"elsewhere">>
+        }},
+        {<<"/">>, <<"migration_q5_p2">>, #{
+            <<"src-queue">> => <<"tmp_x_q5">>, <<"dest-queue">> => <<"q5">>
+        }}
     ]),
     ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
     ok = meck:expect(rqm_listener_guard, has_work, 0, false),
@@ -7297,8 +7351,28 @@ earlier_migration_work_blocks_start_test(_Config) ->
         {error, {earlier_migration_work, #{nodes => [], shovels => Shovels}}},
         rqm_checks:check_no_rollback_pending(true)
     ),
+    %% A migration shovel still running after its parameter was deleted
+    %% (#214), but not one whose parameter is the user's own.
+    ok = mock_migration_shovels([{<<"/">>, <<"migration_q4_p1">>, []}]),
+    ok = meck:expect(
+        rqm_shovel,
+        running_dynamic_shovels,
+        0,
+        {ok, [{<<"/">>, <<"migration_q4_p1">>}, {<<"/">>, <<"migration_q6_p2">>}]}
+    ),
+    ?assertEqual(
+        {error,
+            {earlier_migration_work, #{nodes => [], shovels => [{<<"/">>, <<"migration_q6_p2">>}]}}},
+        rqm_checks:check_no_rollback_pending(true)
+    ),
     ok = mock_migration_shovels([]),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    %% A node whose guard does not answer may have work.
+    ok = meck:expect(rqm_listener_guard, has_work, fun() -> error(busy) end),
+    ?assertEqual(
+        {error, {earlier_migration_work, #{nodes => [node()], shovels => []}}},
+        rqm_checks:check_no_rollback_pending(true)
+    ),
     ok = meck:expect(rqm_listener_guard, has_work, 0, true),
     Tasks = {error, {earlier_migration_work, #{nodes => [node()], shovels => []}}},
     ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
@@ -7325,7 +7399,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
             }}}
     ),
     Has = fun(Part) -> binary:match(Message, Part) =/= nomatch end,
-    ?assert(Has(<<"migration tasks are still running on rabbit@node2">>)),
+    ?assert(Has(<<"migration tasks are still running, or did not answer, on rabbit@node2">>)),
     ?assert(Has(<<"migration_q1_p1 in vhost orders">>)),
     ?assert(Has(<<"Coordinator Stopped">>)).
 
