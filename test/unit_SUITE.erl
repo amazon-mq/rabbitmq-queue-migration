@@ -5291,17 +5291,22 @@ unanswered_shovel_supervisor_skipped_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1)).
 
 %% cleanup/2 runs in after clauses, so a lookup that raises is logged, not
-%% raised (#269).
+%% raised, and the clear is still tried (#269).
 cleanup_survives_failed_lookup_test(_Config) ->
     ok = meck:new(rabbit_runtime_parameters, [no_link]),
     ok = meck:expect(rabbit_runtime_parameters, lookup, fun(_, _, _) ->
         exit({aborted, mnesia_fault})
     end),
-    ?assertEqual(ok, rqm_shovel:cleanup(<<"s">>, <<"/">>)).
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, ok),
+    ?assertEqual(ok, rqm_shovel:cleanup(<<"s">>, <<"/">>)),
+    ?assert(
+        meck:called(rabbit_runtime_parameters, clear, [<<"/">>, <<"shovel">>, <<"s">>, '_'])
+    ).
 
-%% A Mnesia fault while checking for a late completion reports the timeout,
-%% whose handling clears the queue's shovels, rather than crashing the worker
-%% (#269).
+%% A Mnesia fault while checking for a late completion does not crash the
+%% worker (#269). If the status cannot be read, the timeout is reported, whose
+%% handling clears the queue's shovels; once it reads completed, the queue is
+%% reported completed even if writing it again fails.
 completed_after_budget_survives_mnesia_fault_test(_Config) ->
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
     Timeout = {error, Resource, timeout},
@@ -5314,7 +5319,10 @@ completed_after_budget_survives_mnesia_fault_test(_Config) ->
     ok = meck:expect(rqm_db, update_queue_status_completed, fun(_, _) ->
         exit({aborted, mnesia_fault})
     end),
-    ?assertEqual(Timeout, rqm:completed_after_budget(Timeout, Resource, {1, node()})).
+    ?assertEqual(
+        {ok, Resource, rabbit_misc:rs(Resource)},
+        rqm:completed_after_budget(Timeout, Resource, {1, node()})
+    ).
 
 %% A clear that deletes the parameter and then fails to stop the shovel
 %% leaves it running with no parameter; cleanup then stops it (#214).

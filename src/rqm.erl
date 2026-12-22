@@ -2343,37 +2343,51 @@ kill_child_with_worker(PPid, CPid) ->
 %% A child can complete its queue after the budget ends but before it
 %% reports. Its queue then exists as a quorum queue and is marked completed,
 %% so report it so (#181). complete_queue/2 counts the queue after marking it;
-%% mark and count again in case the child was killed in between. If Mnesia
-%% raises meanwhile, the timeout is reported, so that the queue's shovels are
-%% still cleared (#269).
+%% mark and count again in case the child was killed in between. A Mnesia
+%% fault does not crash the worker (#269): if the status cannot be read, the
+%% timeout is reported, so that the queue's shovels are still cleared; once
+%% it reads completed, the queue is reported completed even if writing it
+%% again fails.
 completed_after_budget({error, _, timeout} = Timeout, Resource, MigrationId) ->
+    case read_queue_status(Resource, MigrationId) of
+        {ok, #queue_migration_status{status = completed}} ->
+            ?LOG_WARNING(
+                "rqm: ~ts completed just as its time ran out; reporting it completed",
+                [rabbit_misc:rs(Resource)]
+            ),
+            ok = mark_completed_again(Resource, MigrationId),
+            {ok, Resource, rabbit_misc:rs(Resource)};
+        _ ->
+            Timeout
+    end;
+completed_after_budget(Reported, _Resource, _MigrationId) ->
+    Reported.
+
+read_queue_status(Resource, MigrationId) ->
     try
-        completed_after_budget_now(Timeout, Resource, MigrationId)
+        rqm_db:get_queue_status(Resource, MigrationId)
     catch
         Class:Reason ->
             ?LOG_WARNING(
                 "rqm: could not tell whether ~ts completed as its time ran out: ~tp:~tp",
                 [rabbit_misc:rs(Resource), Class, Reason]
             ),
-            Timeout
-    end;
-completed_after_budget(Reported, _Resource, _MigrationId) ->
-    Reported.
+            {error, Reason}
+    end.
 
-completed_after_budget_now(Timeout, Resource, MigrationId) ->
-    case rqm_db:get_queue_status(Resource, MigrationId) of
-        {ok, #queue_migration_status{status = completed}} ->
+%% Written again: the child can be killed after writing this node's copy of
+%% the record and before the others.
+mark_completed_again(Resource, MigrationId) ->
+    try
+        {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
+        {ok, _} = rqm_db:update_migration_completed_count(MigrationId),
+        ok
+    catch
+        Class:Reason ->
             ?LOG_WARNING(
-                "rqm: ~ts completed just as its time ran out; reporting it completed",
-                [rabbit_misc:rs(Resource)]
-            ),
-            %% Written again: the child can be killed after writing this
-            %% node's copy of the record and before the others.
-            {ok, _} = rqm_db:update_queue_status_completed(Resource, MigrationId),
-            {ok, _} = rqm_db:update_migration_completed_count(MigrationId),
-            {ok, Resource, rabbit_misc:rs(Resource)};
-        _ ->
-            Timeout
+                "rqm: could not mark ~ts completed again after its time ran out: ~tp:~tp",
+                [rabbit_misc:rs(Resource), Class, Reason]
+            )
     end.
 
 queue_budget_ms() ->

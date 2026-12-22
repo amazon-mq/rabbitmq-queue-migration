@@ -212,14 +212,14 @@ verify_started(VHost, ShovelName, Attempts, Delay) ->
 %% @doc Clean up a migration shovel. Never raises.
 -spec cleanup(binary(), binary()) -> ok.
 cleanup(ShovelName, VHost) ->
-    try rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+    case lookup_for_cleanup(VHost, ShovelName) of
         not_found ->
             ?LOG_ERROR(
                 "rqm: shovel ~ts not found during cleanup - this indicates a problem",
                 [ShovelName]
             ),
             stop_if_running(VHost, ShovelName);
-        _Value ->
+        _FoundOrUnknown ->
             case
                 in_own_process(fun() ->
                     rabbit_runtime_parameters:clear(
@@ -244,12 +244,20 @@ cleanup(ShovelName, VHost) ->
                     ]),
                     stop_if_cleared_but_running(VHost, ShovelName)
             end
+    end.
+
+%% cleanup/2 runs in after clauses, so it must not raise (#269). A lookup
+%% that raises cannot tell whether the parameter exists, so the clear is
+%% still tried: a shovel left declared would go on moving messages.
+lookup_for_cleanup(VHost, ShovelName) ->
+    try
+        rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName)
     catch
-        %% It runs in after clauses, so it must not raise (#269).
         Class:Reason ->
             ?LOG_WARNING("rqm: could not look up shovel ~ts during cleanup: ~tp:~tp", [
                 ShovelName, Class, Reason
-            ])
+            ]),
+            unknown
     end.
 
 %% clear/4 deletes the parameter before it stops the shovel, so a clear that
