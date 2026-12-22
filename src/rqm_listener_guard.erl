@@ -70,7 +70,7 @@
 ]).
 
 -ifdef(TEST).
--export([work_count/0]).
+-export([work_count/0, stranded_count/0]).
 -endif.
 
 -export([
@@ -229,6 +229,10 @@ work_done(Ticket) when is_reference(Ticket) ->
 -ifdef(TEST).
 work_count() ->
     map_size((sys:get_state(?MODULE))#state.work).
+
+stranded_count() ->
+    Work = (sys:get_state(?MODULE))#state.work,
+    map_size(maps:filter(fun(_, W) -> element(1, W) =:= stranded end, Work)).
 -endif.
 
 %% Migration work goes on without the guard if it is not running, or exits

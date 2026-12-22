@@ -7971,11 +7971,17 @@ guard_done_drops_stranded_tasks_test(_Config) ->
         ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
         _ = next_task(),
         exit(Pool, kill),
+        %% The guard learns of the pool's exit from a monitor, so wait until
+        %% it has marked the task stranded: otherwise the task still counts as
+        %% queued, and only the stranded-task grace period resumes the listeners.
+        ok = wait_until(fun() -> rqm_listener_guard:stranded_count() =:= 1 end, 250),
         ?assertEqual(1, rqm_listener_guard:work_count()),
         ok = rqm_listener_guard:coordinator_done(Owner),
+        %% The guard resumes the listeners before it replies, so the message
+        %% is already here.
         receive
             {resumed, [l1]} -> ok
-        after 200 -> ct:fail(not_resumed_at_once)
+        after 0 -> ct:fail(not_resumed_at_once)
         end
     after
         stop_fake_pool(Pool),
