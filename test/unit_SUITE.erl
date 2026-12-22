@@ -181,6 +181,8 @@
     message_ttl_opts_without_flag_test/1,
     failed_preparation_cleans_up_snapshots_test/1,
     preparation_missing_result_fails_test/1,
+    preparation_dispatch_failure_cleans_up_test/1,
+    failed_connection_close_resumes_listeners_test/1,
     guard_resumes_when_coordinator_lost_test/1,
     guard_waits_for_local_work_test/1,
     guard_drops_tasks_of_exited_pool_test/1,
@@ -570,6 +572,8 @@ groups() ->
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
             preparation_missing_result_fails_test,
+            preparation_dispatch_failure_cleans_up_test,
+            failed_connection_close_resumes_listeners_test,
             reported_node_down_waits_for_others_test,
             preparation_cleanup_counts_each_node_once_test,
             late_preparation_listeners_resumed_under_lock_test,
@@ -7037,6 +7041,60 @@ preparation_missing_result_fails_test(_Config) ->
     ),
     meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
     ?assertEqual([<<"snap-1">>], cleaned_up_snapshots()).
+
+%% A dispatch whose round trip to the gatherer times out fails preparation,
+%% and still starts the preparation cleanup, which stops the gatherer (#291).
+preparation_dispatch_failure_cleans_up_test(_Config) ->
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, fork, fun(_) ->
+        receive
+            never -> ok
+        end
+    end),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    GatherMRef = erlang:monitor(process, Gatherer),
+    ?assertMatch(
+        {'EXIT', {wait_for_processes_timeout, _}},
+        from_other_process(fun() ->
+            catch rqm:dispatch_migration_preparation(
+                [node()], Gatherer, <<"/">>, 1, test_lock()
+            )
+        end)
+    ),
+    receive
+        {'DOWN', GatherMRef, process, Gatherer, _} -> ok
+    after 5000 ->
+        ct:fail(gatherer_not_stopped)
+    end.
+
+%% Listeners suspended for a preparation whose connection close fails are
+%% resumed at once, and the failure is raised (#290).
+failed_connection_close_resumes_listeners_test(_Config) ->
+    Self = self(),
+    Token = make_ref(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], Token} end),
+    ok = meck:expect(rqm_listener_guard, release, fun(T) ->
+        Self ! {released, T},
+        ok
+    end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, close_local_client_connections, fun() -> exit(noproc) end),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    receive
+        {resumed, Resumed} -> ?assertEqual([listener_1], Resumed)
+    after 0 ->
+        ct:fail(listeners_not_resumed)
+    end,
+    receive
+        {released, Released} -> ?assertEqual(Token, Released)
+    after 0 ->
+        ct:fail(guard_not_released)
+    end.
 
 %% A node that prepares after another failed has suspended its listeners.
 %% The cleanup resumes them, and holds the migration lock until then, so it

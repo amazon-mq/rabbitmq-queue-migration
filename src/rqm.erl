@@ -39,6 +39,11 @@
 -else.
 -define(RESTORE_WAIT_MS, 300000).
 -endif.
+-ifdef(TEST).
+-define(PREPARATION_DISPATCH_TIMEOUT_MS, 1000).
+-else.
+-define(PREPARATION_DISPATCH_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-endif.
 
 -export([
     start/1,
@@ -64,6 +69,8 @@
     start_with_lock/3,
     compute_node_allocations/2,
     collect_preparation_results/3,
+    dispatch_migration_preparation/5,
+    prepare_node_connections/2,
     clean_up_preparation_snapshots/1,
     do_migration/3,
     wait_for_migration/4,
@@ -954,8 +961,8 @@ pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
     Watch = start_node_watch(PrepGatherer, Nodes),
     {ok, PreparationState} =
         try
-            ok = start_migration_preparation_on_each_node(
-                Nodes, PrepGatherer, VHost, MigrationId
+            ok = dispatch_migration_preparation(
+                Nodes, PrepGatherer, VHost, MigrationId, {LockId, Nodes}
             ),
             ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
             collect_preparation_results(PrepGatherer, length(Nodes), {LockId, Nodes})
@@ -969,6 +976,20 @@ pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
     ?LOG_DEBUG("rqm: migration preparation duration ~w seconds", [PrepDuration]),
 
     {ok, PreparationState}.
+
+%% A dispatch that fails, for example because a node's round trip to the
+%% gatherer times out, still runs the cleanup a failed preparation runs: the
+%% nodes it reached can go on to prepare, suspending their listeners and taking
+%% snapshots, after the migration has failed (#291).
+dispatch_migration_preparation(Nodes, Gatherer, VHost, MigrationId, Lock) ->
+    try
+        start_migration_preparation_on_each_node(Nodes, Gatherer, VHost, MigrationId)
+    catch
+        Class:Reason:Stack ->
+            ?LOG_ERROR("rqm: dispatching migration preparation failed: ~tp:~tp", [Class, Reason]),
+            ok = start_preparation_cleanup(Gatherer, length(Nodes), #{}, [], Lock),
+            erlang:raise(Class, Reason, Stack)
+    end.
 
 %% Collects each node's preparation result. When a node fails, the
 %% snapshots the other nodes took are cleaned up. No migration work has started,
@@ -1233,7 +1254,7 @@ start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, MigrationId
     {ok, PidsAndRefs} = start_migration_preparation_on_each_node(
         Nodes, PrepGatherer, VHost, Owner, []
     ),
-    ok = wait_for_monitored_processes(PidsAndRefs).
+    ok = wait_for_monitored_processes(PidsAndRefs, ?PREPARATION_DISPATCH_TIMEOUT_MS).
 
 start_migration_preparation_on_each_node([], _PrepGatherer, _VHost, _Owner, Acc) ->
     {ok, Acc};
@@ -1298,15 +1319,18 @@ do_migration_preparation(VHost, Owner) ->
         end
     catch
         Class:Reason:Stack ->
-            case catch restore_connection_listeners(ConnectionPreparationState) of
-                {ok, _} ->
-                    ok;
-                Error0 ->
-                    ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
-                        VHost, Error0
-                    ])
-            end,
+            ok = restore_connection_listeners_after_failure(ConnectionPreparationState),
             erlang:raise(Class, Reason, Stack)
+    end.
+
+restore_connection_listeners_after_failure(#{vhost := VHost} = ConnectionPreparationState) ->
+    case catch restore_connection_listeners(ConnectionPreparationState) of
+        {ok, _} ->
+            ok;
+        Error ->
+            ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
+                VHost, Error
+            ])
     end.
 
 post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
@@ -3519,8 +3543,23 @@ prepare_node_connections(VHost, Owner) ->
         end,
 
     % Step 2: Close existing client connections, of every protocol, and wait
-    % for them to close (#300)
-    {NConnections, AllClosed} = rqm_util:close_local_client_connections(),
+    % for them to close (#300). If that fails, the listeners are resumed at
+    % once: the failure does not reach the restore that a later failure gets
+    % (#290).
+    {NConnections, AllClosed} =
+        try
+            rqm_util:close_local_client_connections()
+        catch
+            Class:Reason:Stack ->
+                SuspendedState = #{
+                    node => node(),
+                    vhost => VHost,
+                    suspended_listeners => SuspendedListeners,
+                    guard_token => GuardToken
+                },
+                ok = restore_connection_listeners_after_failure(SuspendedState),
+                erlang:raise(Class, Reason, Stack)
+        end,
     case AllClosed of
         true ->
             ?LOG_DEBUG("rqm: connection preparation: verified no local connections");
