@@ -119,7 +119,7 @@ The plugin sets up its Mnesia tables asynchronously when the broker starts, and 
 }
 ```
 
-The plugin is still attempting to set up its tables, or to run the one-time fix. The retry budget is 10 attempts of 30 seconds each (5 minutes total). Subsequent requests may succeed once the plugin transitions to `ready`. Callers can poll any endpoint until they receive a 2xx response.
+The plugin is still attempting to set up its tables, or to run the one-time fix. The retry budget is 10 attempts. An attempt that waits for the plugin's tables waits up to `mnesia_table_loading_retry_timeout` (30 seconds by default), and the next attempt starts 30 seconds after one fails, so the plugin can stay `initializing` for about 10 minutes before it reports `failed`. Subsequent requests may succeed once the plugin transitions to `ready`. Callers can poll any endpoint until they receive a 2xx response.
 
 ### `503` body when the plugin failed to initialise
 

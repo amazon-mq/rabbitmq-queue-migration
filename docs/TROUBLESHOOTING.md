@@ -205,7 +205,7 @@ The error term lists the affected nodes and what each reported, e.g.:
 
 **Solution:**
 
-For nodes reporting `initializing`, wait up to 5 minutes for the plugin's table-setup retry budget to complete and try again.
+For nodes reporting `initializing`, wait up to about 10 minutes after the broker started for the plugin's table-setup retry budget to run out (see [While `initializing`](#while-initializing)) and try again.
 
 For nodes reporting `failed`, recover by running on each affected node:
 
@@ -301,7 +301,7 @@ How to recover depends on your cluster's `cluster_partition_handling` strategy a
 
 #### While `initializing`
 
-The plugin is still attempting to create and load its Mnesia tables, or, once they are loaded, to run the one-time fix of records left by an earlier version. The retry budget is 10 attempts of 30 seconds each, totalling 5 minutes. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
+The plugin is still attempting to create and load its Mnesia tables, or, once they are loaded, to run the one-time fix of records left by an earlier version. The retry budget is 10 attempts. An attempt that waits for the plugin's tables waits up to `mnesia_table_loading_retry_timeout` (30 seconds by default), and the next attempt starts 30 seconds after one fails, so the plugin can stay `initializing` for about 10 minutes before it reports `failed`. No operator action is needed; subsequent requests will succeed once the plugin transitions to `ready`.
 
 The most common reasons for the plugin to spend time in `initializing`:
 
@@ -319,7 +319,7 @@ The plugin exhausted its retry budget without completing a setup attempt (loadin
 
 1. **The broker is using Khepri instead of Mnesia.** This plugin is incompatible with Khepri. Confirm the metadata store with `rabbitmq-diagnostics status` and check the `Metadata Store` field. If the broker is on Khepri, the plugin should be disabled.
 2. **Peer Mnesia replicas are permanently unreachable.** A node was forgotten from the cluster but its hostname remains in this node's Mnesia schema, or DNS for cluster peers is broken. Investigate cluster membership with `rabbitmqctl cluster_status`. If a node that held the plugin's tables cannot come back, see [A node holding the plugin's tables cannot come back](#a-node-holding-the-plugins-tables-cannot-come-back).
-3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[warning] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed.
+3. **Mnesia schema is in an inconsistent state.** Examine the broker logs around the plugin start time for `[warning] rqm: schema setup attempt N/10 failed: ...` entries. The error term is the exact `rabbit_table:create/2` or `rabbit_table:wait/1` failure, or `{earlier_version_fix_failed, Reason}` when the tables were ready but the [one-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version) failed. Once the attempts run out, the plugin logs `` [error] rqm: schema setup failed after 10 attempts; plugin entering `failed` state. Last error: ... `` with the last attempt's error.
 4. **The plugin failed to start at broker boot.** The body has `attempts` and `max_attempts` both 1, and `error` points to the broker log. The broker keeps running, and its log has an `[error] rqm: the plugin failed to start and is unavailable` entry, preceded by the error that caused it (`rqm: rqm_sup:start_link/0 returned ...` or `rqm: application start raised ...`). On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. (On `rabbitmq-plugins enable` on a running broker, a failed start makes the command fail with `could_not_start` instead.)
 
 **Recovery:** Once the underlying issue is resolved (peer replicas are reachable, schema is consistent, etc.), retry initialisation by running:
