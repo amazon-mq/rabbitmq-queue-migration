@@ -507,7 +507,8 @@ curl -u guest:guest \
 ```
 
 **Response Fields:**
-- `migration` - Migration record (same as status list)
+- `migration` - Migration record (same as status list), with:
+  - `orphaned` - `true` when the migration is `in_progress`, or `interrupted` without `completed_at`, while no migration is running and every cluster node is up and connected: its coordinator stopped, and it will not finish (see Coordinator Stopped in the troubleshooting guide). `false` otherwise, including while a node is down or partitioned
 - `queues` - Array of per-queue status records
 
 **Queue Status Fields:**
@@ -949,15 +950,36 @@ declare -r url="http://localhost:15672/api/queue-migration/status/$1"
 declare -ri interval=5
 declare -ri timeout=3600
 declare -i http_code
+status=unknown
 
 while true
 do
-    # -w appends the HTTP status on a line of its own, after the body.
-    response=$(curl -sS -u guest:guest -w '\n%{http_code}' "$url")
+    if (( SECONDS >= timeout ))
+    then
+        echo "Timed out after $timeout seconds, status: $status" >&2
+        exit 1
+    fi
+
+    # -w appends the HTTP status on a line of its own, after the body. A
+    # refused connection, as while a node restarts, is retried until the
+    # deadline.
+    if ! response=$(curl -sS -u guest:guest -w '\n%{http_code}' "$url")
+    then
+        echo 'Request failed, retrying' >&2
+        sleep "$interval"
+        continue
+    fi
     http_code="${response##*$'\n'}"
     body="${response%$'\n'*}"
 
-    if (( http_code != 200 ))
+    # The plugin answers 503 while it is initializing or unavailable, for
+    # example after a node restart, which is temporary.
+    if (( http_code == 503 ))
+    then
+        echo "Plugin not ready: $(jq -r '.status' <<< "$body"), retrying" >&2
+        sleep "$interval"
+        continue
+    elif (( http_code != 200 ))
     then
         echo "Failed with HTTP $http_code: $body" >&2
         exit 1
@@ -976,11 +998,9 @@ do
     then
         echo "Migration did not complete: $status" >&2
         exit 1
-    fi
-
-    if (( SECONDS >= timeout ))
+    elif [[ "$(jq -r '.migration.orphaned' <<< "$body")" == true ]]
     then
-        echo "Timed out after $timeout seconds, status: $status" >&2
+        echo "Migration will not finish: its coordinator stopped (status: $status)" >&2
         exit 1
     fi
 
@@ -989,6 +1009,8 @@ do
     sleep "$interval"
 done
 ```
+
+The script retries a refused connection and a `503` until its deadline, since both are temporary while a node restarts. It stops early when the migration is `orphaned`: its coordinator stopped, so it will not finish.
 
 ## Error Handling
 
