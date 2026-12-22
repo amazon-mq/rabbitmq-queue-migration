@@ -407,8 +407,8 @@ handle_check_queue_suitability({error, {unsuitable_queues, _}} = Error, _Opts) -
 handle_check_disk_space({ok, sufficient}, Opts) ->
     pre_migration_validation(active_alarms, Opts);
 handle_check_disk_space(
-    {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error, _Opts
-) ->
+    {error, {insufficient_disk_space, #{reason := Reason}}} = Error, _Opts
+) when Reason =:= disk_space_unknown; Reason =:= queue_size_unknown ->
     ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
     Error;
 handle_check_disk_space({error, {insufficient_disk_space, Details}}, _Opts) ->
@@ -438,7 +438,10 @@ handle_check_memory_usage({error, {memory_usage_too_high, Details}}, _Opts) ->
         "Reduce memory usage before migration.",
         [NodeCount, MaxPercent]
     ),
-    {error, {memory_usage_too_high, Details}}.
+    {error, {memory_usage_too_high, Details}};
+handle_check_memory_usage({error, {memory_usage_unknown, _}} = Error, _Opts) ->
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_plugin_ready_on_all_nodes(ok, Opts) ->
     pre_migration_validation(cluster_partitions, Opts);

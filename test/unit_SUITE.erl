@@ -73,6 +73,10 @@
     quorum_count_read_retried_test/1,
     quorum_count_retry_uses_current_leader_test/1,
     quorum_count_read_failure_raises_test/1,
+    failed_disk_reading_reported_as_unknown_test/1,
+    failed_memory_reading_reported_as_unknown_test/1,
+    memory_over_limit_reported_before_unknown_test/1,
+    failed_boot_answer_counts_as_not_booted_test/1,
     all/0,
     groups/0,
     init_per_suite/1,
@@ -482,6 +486,7 @@ all() ->
         {group, cors_preflight},
         {group, shovel_verification},
         {group, quorum_message_count},
+        {group, resource_readings},
         {group, eligible_queue_count},
         {group, migration_queue_scope},
         {group, queue_count_limit},
@@ -765,6 +770,12 @@ groups() ->
             quorum_count_read_retried_test,
             quorum_count_retry_uses_current_leader_test,
             quorum_count_read_failure_raises_test
+        ]},
+        {resource_readings, [], [
+            failed_disk_reading_reported_as_unknown_test,
+            failed_memory_reading_reported_as_unknown_test,
+            memory_over_limit_reported_before_unknown_test,
+            failed_boot_answer_counts_as_not_booted_test
         ]},
         {shovel_verification, [], [
             verify_started_accepts_starting_shovel_test,
@@ -9727,3 +9738,60 @@ quorum_count_read_failure_raises_test(_Config) ->
         rqm_db:get_message_count(quorum_queue_for_count())
     ),
     ?assertEqual(4, meck:num_calls(ra, local_query, '_')).
+
+%% =============================================================================
+%% Disk, memory and boot readings (#315, #316)
+%% =============================================================================
+
+mock_local_node_only() ->
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:expect(rabbit_nodes, list_members, fun() -> [node()] end).
+
+%% A node whose disk reading fails is reported as unknown, not as short of
+%% disk space.
+failed_disk_reading_reported_as_unknown_test(_Config) ->
+    mock_classic_queues([]),
+    mock_local_node_only(),
+    ok = meck:new(rabbit_disk_monitor, [non_strict, no_link]),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free, fun() -> erlang:error(boom) end),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free_limit, fun() -> 0 end),
+    Result = rqm_checks:check_disk_space(<<"/">>, undefined, []),
+    ?assertMatch({error, {insufficient_disk_space, #{reason := disk_space_unknown}}}, Result),
+    ?assertEqual(
+        <<"Unable to determine free disk space on one or more cluster nodes.">>,
+        rqm_checks:format_validation_error(Result)
+    ).
+
+%% A node whose memory reading fails is reported as unknown, naming it, not
+%% as over the memory limit.
+failed_memory_reading_reported_as_unknown_test(_Config) ->
+    mock_local_node_only(),
+    ok = meck:new(vm_memory_monitor, [non_strict, no_link]),
+    ok = meck:expect(vm_memory_monitor, get_rss_memory, fun() -> erlang:error(boom) end),
+    ok = meck:expect(vm_memory_monitor, get_total_memory, fun() -> 100 end),
+    Result = rqm_checks:check_memory_usage(),
+    ?assertMatch({error, {memory_usage_unknown, #{nodes := [{_, {error, _}}]}}}, Result),
+    Text = rqm_checks:format_validation_error(Result),
+    ?assertMatch({match, _}, re:run(Text, "could not be read on 1 node\\(s\\)")),
+    ?assertMatch({match, _}, re:run(Text, atom_to_list(node()))).
+
+%% Usage over the limit is still reported as such.
+memory_over_limit_reported_before_unknown_test(_Config) ->
+    mock_local_node_only(),
+    ok = meck:new(vm_memory_monitor, [non_strict, no_link]),
+    ok = meck:expect(vm_memory_monitor, get_rss_memory, fun() -> 99 end),
+    ok = meck:expect(vm_memory_monitor, get_total_memory, fun() -> 100 end),
+    ?assertMatch(
+        {error, {memory_usage_too_high, #{problematic_nodes := [{_, {ok, 99, 99, 100}}]}}},
+        rqm_checks:check_memory_usage()
+    ).
+
+%% A node whose boot state cannot be read counts as not booted.
+failed_boot_answer_counts_as_not_booted_test(_Config) ->
+    mock_local_node_only(),
+    ok = meck:new(rabbit_node_monitor, [no_link, passthrough]),
+    ok = meck:expect(rabbit_node_monitor, partitions, fun() -> [] end),
+    ok = meck:new(rabbit, [no_link, passthrough]),
+    ok = meck:expect(rabbit, is_booted, fun() -> erlang:error(boom) end),
+    ?assertEqual({error, nodes_not_booted}, rqm_checks:check_cluster_partitions()).

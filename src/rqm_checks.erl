@@ -38,6 +38,8 @@
     format_validation_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
+    local_disk_readings/0,
+    local_memory_readings/0,
     vhost_queues/1,
     migration_queues/2,
     select_migration_queues/2,
@@ -512,16 +514,12 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
 check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
     %% A start holds the migration lock while it is checked, so every call
-    %% here has a finite timeout (#213).
-    FreeResults = erpc:multicall(
-        RunningNodes, rabbit_disk_monitor, get_disk_free, [], ?CHECK_CALL_TIMEOUT_MS
+    %% here has a finite timeout (#213). Both readings come from one call per
+    %% node, so that a node that stalls costs one timeout, not two (#315).
+    Readings = erpc:multicall(
+        RunningNodes, ?MODULE, local_disk_readings, [], ?CHECK_CALL_TIMEOUT_MS
     ),
-    LimitResults = erpc:multicall(
-        RunningNodes, rabbit_disk_monitor, get_disk_free_limit, [], ?CHECK_CALL_TIMEOUT_MS
-    ),
-
-    % Pair each node with its free/limit results
-    NodeResults = lists:zip3(RunningNodes, FreeResults, LimitResults),
+    NodeResults = lists:zipwith(fun node_disk_results/2, RunningNodes, Readings),
 
     % Find the node with the least available space (worst case)
     case find_most_constrained_node(NodeResults) of
@@ -560,6 +558,17 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
                         }}}
             end
     end.
+
+%% @doc This node's free disk space and its free disk space limit, read
+%% together for check_disk_space/4.
+-spec local_disk_readings() -> {term(), term()}.
+local_disk_readings() ->
+    {rabbit_disk_monitor:get_disk_free(), rabbit_disk_monitor:get_disk_free_limit()}.
+
+node_disk_results(Node, {ok, {Free, Limit}}) ->
+    {Node, {ok, Free}, {ok, Limit}};
+node_disk_results(Node, Error) ->
+    {Node, Error, Error}.
 
 %% @doc Find the node with the least available disk space.
 %% Returns {MinFree, CorrespondingLimit} or unknown if any node's data is unavailable.
@@ -880,7 +889,13 @@ check_cluster_partitions() ->
         {true, []} ->
             % All nodes running and no partitions, now check if all are fully booted
             RunningNodes = sets:to_list(R),
-            AllBooted = lists:all(fun(Node) -> rabbit:is_booted(Node) end, RunningNodes),
+            %% Bounded, like every other call the start makes while it
+            %% holds the migration lock; a failed answer counts as not booted
+            %% (#316).
+            AllBooted = lists:all(
+                fun(Result) -> Result =:= {ok, true} end,
+                erpc:multicall(RunningNodes, rabbit, is_booted, [], ?CHECK_CALL_TIMEOUT_MS)
+            ),
             case AllBooted of
                 true ->
                     {ok, RunningNodes};
@@ -1059,56 +1074,60 @@ check_active_alarms() ->
 
 %% @doc Check memory usage across all cluster nodes
 %% Returns {ok, sufficient} if all nodes are under the memory threshold,
-%% {error, {memory_usage_too_high, Details}} otherwise
--spec check_memory_usage() -> {ok, sufficient} | {error, {memory_usage_too_high, map()}}.
+%% {error, {memory_usage_too_high, Details}} if any is over it, and
+%% {error, {memory_usage_unknown, Details}} if a node's usage could not be read
+-spec check_memory_usage() ->
+    {ok, sufficient}
+    | {error, {memory_usage_too_high, map()}}
+    | {error, {memory_usage_unknown, map()}}.
 check_memory_usage() ->
     MaxPercent = rqm_config:max_memory_usage_percent(),
     RunningNodes = rabbit_nodes:list_running(),
 
-    RssResults = erpc:multicall(
-        RunningNodes, vm_memory_monitor, get_rss_memory, [], ?CHECK_CALL_TIMEOUT_MS
-    ),
-    TotalResults = erpc:multicall(
-        RunningNodes, vm_memory_monitor, get_total_memory, [], ?CHECK_CALL_TIMEOUT_MS
+    %% Both readings come from one call per node, so that a node that
+    %% stalls costs one timeout, not two (#315).
+    Readings = erpc:multicall(
+        RunningNodes, ?MODULE, local_memory_readings, [], ?CHECK_CALL_TIMEOUT_MS
     ),
 
-    Results = lists:zipwith3(
-        fun(Node, RssResult, TotalResult) ->
-            case {RssResult, TotalResult} of
-                {{ok, Rss}, {ok, Total}} when is_integer(Rss), is_integer(Total), Total > 0 ->
-                    UsagePercent = round((Rss / Total) * 100),
-                    {Node, {ok, UsagePercent, Rss, Total}};
-                _ ->
-                    {Node, {error, {rss_result, RssResult, total_result, TotalResult}}}
-            end
+    Results = lists:zipwith(
+        fun
+            (Node, {ok, {Rss, Total}}) when is_integer(Rss), is_integer(Total), Total > 0 ->
+                UsagePercent = round((Rss / Total) * 100),
+                {Node, {ok, UsagePercent, Rss, Total}};
+            (Node, Reading) ->
+                {Node, {error, Reading}}
         end,
         RunningNodes,
-        RssResults,
-        TotalResults
+        Readings
     ),
 
-    % Check if any node exceeds the threshold
-    case
-        lists:filter(
-            fun({_Node, Result}) ->
-                case Result of
-                    {ok, UsagePercent, _Rss, _Total} -> UsagePercent > MaxPercent;
-                    {error, _} -> true
-                end
-            end,
-            Results
-        )
-    of
-        [] ->
+    TooHigh = [
+        R
+     || {_Node, {ok, UsagePercent, _Rss, _Total}} = R <- Results, UsagePercent > MaxPercent
+    ],
+    %% A node whose reading failed is not reported as over the limit: its
+    %% usage is unknown, and the start is refused for that instead (#315).
+    Unknown = [R || {_Node, {error, _}} = R <- Results],
+    case {TooHigh, Unknown} of
+        {[], []} ->
             {ok, sufficient};
-        ProblematicNodes ->
+        {[_ | _], _} ->
             Details = #{
                 max_allowed_percent => MaxPercent,
-                problematic_nodes => ProblematicNodes,
+                problematic_nodes => TooHigh,
                 all_results => Results
             },
-            {error, {memory_usage_too_high, Details}}
+            {error, {memory_usage_too_high, Details}};
+        {[], [_ | _]} ->
+            {error, {memory_usage_unknown, #{nodes => Unknown, all_results => Results}}}
     end.
+
+%% @doc This node's resident memory and total memory, read together for
+%% check_memory_usage/0.
+-spec local_memory_readings() -> {term(), term()}.
+local_memory_readings() ->
+    {vm_memory_monitor:get_rss_memory(), vm_memory_monitor:get_total_memory()}.
 
 %% @doc Determine the specific reason for insufficient disk space
 -spec determine_insufficient_space_reason(
@@ -1629,6 +1648,15 @@ format_validation_error({error, {memory_usage_too_high, Details}}) ->
             lists:join(", ", [atom_to_list(N) || {N, _} <- Nodes])
         ]
     );
+format_validation_error({error, {memory_usage_unknown, Details}}) ->
+    Nodes = maps:get(nodes, Details, []),
+    rqm_util:unicode_format(
+        "Memory usage could not be read on ~b node(s): ~ts. Check that these nodes are responsive "
+        "before migration.",
+        [length(Nodes), lists:join(", ", [atom_to_list(N) || {N, _} <- Nodes])]
+    );
+format_validation_error({error, {insufficient_disk_space, #{reason := disk_space_unknown}}}) ->
+    <<"Unable to determine free disk space on one or more cluster nodes.">>;
 format_validation_error({error, {snapshot_in_progress, Details}}) ->
     rqm_util:unicode_format(
         "EBS snapshot ~ts is in progress for volume ~ts~ts (state: ~ts). "
@@ -1854,13 +1882,9 @@ check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues) ->
                 status => passed,
                 message => <<"Sufficient disk space available for migration">>
             };
-        {error, {insufficient_disk_space, #{reason := disk_space_unknown}}} ->
-            #{
-                check_type => disk_space,
-                status => failed,
-                message => <<"Unable to determine free disk space on one or more cluster nodes.">>
-            };
-        {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error ->
+        {error, {insufficient_disk_space, #{reason := Reason}}} = Error when
+            Reason =:= disk_space_unknown; Reason =:= queue_size_unknown
+        ->
             #{
                 check_type => disk_space,
                 status => failed,
