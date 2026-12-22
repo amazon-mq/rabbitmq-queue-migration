@@ -1041,9 +1041,17 @@ start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
     _ = spawn(fun() ->
         Held = take_cleanup_lock(Lock),
         Self ! {Ref, cleanup_started},
+        %% The migration's own node watch stops when the failure reaches it.
+        %% A node that goes down while the cleanup waits for it must still be
+        %% reported, so that the cleanup, and its hold on the migration lock,
+        %% do not wait out the whole deadline for it. This node is not
+        %% watched: the cleanup ends with it.
+        {_LockId, LockNodes} = Lock,
+        Watch = start_node_watch(Gatherer, LockNodes -- [node()]),
         try
             clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held)
         after
+            stop_node_watch(Watch),
             release_cleanup_lock(Lock, Held)
         end
     end),
@@ -1323,14 +1331,28 @@ do_migration_preparation(VHost, Owner) ->
             erlang:raise(Class, Reason, Stack)
     end.
 
+%% A preparation that fails resumes the listeners it suspended only while its
+%% suspension is still the one the listener guard watches: a newer migration
+%% may have suspended them since, or the guard resumes them itself once the
+%% node's work ends.
 restore_connection_listeners_after_failure(#{vhost := VHost} = ConnectionPreparationState) ->
-    case catch restore_connection_listeners(ConnectionPreparationState) of
-        {ok, _} ->
-            ok;
-        Error ->
-            ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
-                VHost, Error
-            ])
+    Token = maps:get(guard_token, ConnectionPreparationState, undefined),
+    case rqm_listener_guard:release_if_current(Token) of
+        true ->
+            case catch restore_connection_listeners(ConnectionPreparationState) of
+                {ok, _} ->
+                    ok;
+                Error ->
+                    ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
+                        VHost, Error
+                    ])
+            end;
+        false ->
+            ?LOG_WARNING(
+                "rqm: not resuming listeners for vhost ~ts after a failed preparation: "
+                "a newer migration suspended them, or the listener guard resumes them",
+                [VHost]
+            )
     end.
 
 post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when

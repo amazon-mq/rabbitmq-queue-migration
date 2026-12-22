@@ -183,6 +183,8 @@
     preparation_missing_result_fails_test/1,
     preparation_dispatch_failure_cleans_up_test/1,
     failed_connection_close_resumes_listeners_test/1,
+    failed_preparation_leaves_superseded_listeners_test/1,
+    guard_release_if_current_test/1,
     guard_resumes_when_coordinator_lost_test/1,
     guard_waits_for_local_work_test/1,
     guard_drops_tasks_of_exited_pool_test/1,
@@ -574,6 +576,8 @@ groups() ->
             preparation_missing_result_fails_test,
             preparation_dispatch_failure_cleans_up_test,
             failed_connection_close_resumes_listeners_test,
+            failed_preparation_leaves_superseded_listeners_test,
+            guard_release_if_current_test,
             reported_node_down_waits_for_others_test,
             preparation_cleanup_counts_each_node_once_test,
             late_preparation_listeners_resumed_under_lock_test,
@@ -7094,6 +7098,47 @@ failed_connection_close_resumes_listeners_test(_Config) ->
         {released, Released} -> ?assertEqual(Token, Released)
     after 0 ->
         ct:fail(guard_not_released)
+    end.
+
+%% A failed preparation whose suspension is no longer the guard's current one
+%% leaves the listeners suspended: a newer migration suspended them, or the
+%% guard resumes them itself (#290).
+failed_preparation_leaves_superseded_listeners_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], make_ref()} end),
+    ok = meck:expect(rqm_listener_guard, release_if_current, fun(_) -> false end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, close_local_client_connections, fun() -> exit(noproc) end),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    receive
+        {resumed, Resumed} -> ct:fail({resumed, Resumed})
+    after 0 ->
+        ok
+    end.
+
+%% release_if_current/1 releases only the suspension the guard watches, and
+%% only once; a token it replaced with a newer migration's is not current.
+guard_release_if_current_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        First = coordinator(),
+        {ok, [l1], Token1} = rqm_listener_guard:suspend({First, migration_id(1)}),
+        Second = coordinator(),
+        {ok, [l1], Token2} = rqm_listener_guard:suspend({Second, migration_id(2)}),
+        ?assertNot(rqm_listener_guard:release_if_current(Token1)),
+        ?assert(rqm_listener_guard:release_if_current(Token2)),
+        ?assertNot(rqm_listener_guard:release_if_current(Token2)),
+        ?assert(rqm_listener_guard:release_if_current(undefined)),
+        ok = stop_coordinator(First),
+        ok = stop_coordinator(Second),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
     end.
 
 %% A node that prepares after another failed has suspended its listeners.
