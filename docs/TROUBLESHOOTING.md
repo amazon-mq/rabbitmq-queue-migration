@@ -51,6 +51,8 @@ rabbitmq-plugins list | grep shovel
 
 **Cause:** Not enough free disk space for snapshots and message transfer
 
+If a node's free disk space could not be read within 30 seconds, the refusal says `Unable to determine free disk space on one or more cluster nodes.` instead. That is not a shortage: check that every node is responsive, then start again. Likewise, a node whose memory usage could not be read refuses the start with `Memory usage could not be read on <n> node(s): <nodes>`, not as over the memory limit.
+
 **Understanding Disk Space Requirements:**
 
 Disk usage rises during migration because pre-migration snapshots, the new quorum queues created alongside the classic ones, and messages living in both source and destination during transfer all coexist until garbage collection reclaims the classic segments. The plugin calculates the space it requires as:

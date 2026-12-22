@@ -301,7 +301,9 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 reason => Message
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {insufficient_disk_space, #{reason := queue_size_unknown}}} = Error ->
+        {error, {insufficient_disk_space, #{reason := Reason}}} = Error when
+            Reason =:= disk_space_unknown; Reason =:= queue_size_unknown
+        ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks:format_validation_error(Error)
