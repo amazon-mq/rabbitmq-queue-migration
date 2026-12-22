@@ -513,6 +513,7 @@ function fmt_issue_type(type) {
         'unsynchronized': 'Unsynchronized Mirrors',
         'queue_expires': 'Queue Expiry',
         'message_ttl': 'Message TTL',
+        'quorum_length_limit': 'Quorum Queue Length Limit',
         'too_many_queues': 'Too Many Queues',
         'interrupted': 'Interrupted'
     };

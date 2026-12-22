@@ -169,7 +169,21 @@ curl -u guest:guest -X POST \
 
 ---
 
-### 5. `interrupted`
+### 5. `quorum_length_limit`
+
+**Cause:** A policy or operator policy would give the queue's quorum queue a `max-length` or `max-length-bytes` limit that the classic queue does not already have, at the same or a lower value. This happens with a policy that applies only to quorum queues (`apply-to: quorum_queues`). It also happens with a lower-priority policy that takes over once the queue's `ha-mode` policy, which does not apply to quorum queues, no longer does. The check looks at the quorum queue with the queue's own name and at the temporary one, `tmp_<timestamp>_<name>`, each with the policy RabbitMQ would give it. It does not depend on how many messages the queue holds.
+
+**Why Unsuitable:** The quorum queue would enforce the limit during the migration. With the default overflow, `drop-head`, it drops the oldest messages beyond the limit, and with `reject-publish` it refuses them. The migration then fails verification and is left `rollback_pending`.
+
+**Resolution:**
+
+**Option A:** Change the policies, then check again. Either have the limit apply to the classic queue too, for example with a queue argument or the same limit in its `ha-mode` policy, or keep it from matching the quorum queue until the migration has finished.
+
+**Option B:** Skip the queue, and migrate it once the policies allow it.
+
+---
+
+### 6. `interrupted`
 
 **Cause:** Migration was manually interrupted
 

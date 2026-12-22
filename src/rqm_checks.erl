@@ -1396,9 +1396,12 @@ collect_all_suitability_issues(Queues, Opts) ->
             false -> collect_message_ttl_issues(Queues)
         end,
 
+    % Check for a length limit that only the quorum queue would get (#427)
+    QuorumLengthLimitIssues = collect_quorum_length_limit_issues(Queues),
+
     % Combine all issues. The queue count limit applies to the run, not to
     % each queue: see check_queue_count/3.
-    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues.
+    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ QuorumLengthLimitIssues.
 
 %% @doc Collect reject-publish-dlx issues from queues
 -spec collect_reject_publish_dlx_issues([amqqueue:amqqueue()]) -> list().
@@ -1493,6 +1496,96 @@ has_message_ttl_policy(Queue) ->
         _ ->
             false
     end.
+
+%% @doc Collect queues whose quorum queue would get a length limit that the
+%% classic queue does not have, at the same or a lower value (#427). A policy
+%% that applies only to quorum queues, or one that replaces the classic
+%% queue's policy because that one does not apply to quorum queues (as an
+%% ha-mode policy does not), would make the quorum queue drop or refuse the
+%% messages beyond the limit. Both the quorum queue with the queue's own name
+%% and the temporary one (tmp_<timestamp>_<name>) are checked, each with the
+%% policy and operator policy RabbitMQ would give it.
+-spec collect_quorum_length_limit_issues([amqqueue:amqqueue()]) -> list().
+collect_quorum_length_limit_issues(Queues) ->
+    %% The migration's own timestamp is not known yet; a policy pattern is
+    %% not expected to depend on it.
+    TmpId = {erlang:system_time(millisecond), node()},
+    lists:filtermap(
+        fun(Queue) ->
+            #resource{name = Name} = Resource = amqqueue:get_name(Queue),
+            TmpResource = Resource#resource{name = rqm_queue_naming:add_temp_prefix(Name, TmpId)},
+            Limits = lists:usort(
+                quorum_length_limits(Queue, Resource) ++ quorum_length_limits(Queue, TmpResource)
+            ),
+            case Limits of
+                [] ->
+                    false;
+                _ ->
+                    {true, #unsuitable_queue{
+                        resource = Resource,
+                        reason = quorum_length_limit,
+                        details = #{limits => Limits}
+                    }}
+            end
+        end,
+        Queues
+    ).
+
+%% The length limits a quorum queue named Resource, declared as the migration
+%% declares it from Queue, would get beyond those Queue already has.
+quorum_length_limits(Queue, Resource) ->
+    %% The migration keeps the length limit arguments (rqm:convert_args/1),
+    %% and no other argument changes which policy applies.
+    Args = [
+        {<<"x-queue-type">>, longstr, <<"quorum">>}
+        | [
+            A
+         || {K, _, _} = A <- amqqueue:get_arguments(Queue),
+            K =:= <<"x-max-length">> orelse K =:= <<"x-max-length-bytes">>
+        ]
+    ],
+    QQ0 = amqqueue:new(
+        Resource,
+        none,
+        true,
+        false,
+        none,
+        Args,
+        Resource#resource.virtual_host,
+        #{},
+        rabbit_quorum_queue
+    ),
+    QQ1 = rabbit_policy:set(QQ0),
+    [
+        #{limit => Key, value => QuorumLimit}
+     || Key <- [<<"max-length">>, <<"max-length-bytes">>],
+        QuorumLimit <- [effective_length_limit(Key, QQ1)],
+        is_integer(QuorumLimit),
+        not within_limit(effective_length_limit(Key, Queue), QuorumLimit)
+    ].
+
+%% A queue's limit is the lower of its argument and its policy's, as both
+%% classic and quorum queues apply them.
+effective_length_limit(Key, Queue) ->
+    Arg =
+        case rabbit_misc:table_lookup(amqqueue:get_arguments(Queue), <<"x-", Key/binary>>) of
+            {_, V} when is_integer(V) -> V;
+            _ -> undefined
+        end,
+    Policy =
+        case rabbit_policy:get(Key, Queue) of
+            P when is_integer(P) -> P;
+            _ -> undefined
+        end,
+    case {Arg, Policy} of
+        {undefined, _} -> Policy;
+        {_, undefined} -> Arg;
+        _ -> min(Arg, Policy)
+    end.
+
+%% Whether the classic queue's limit is already the quorum queue's, or lower.
+within_limit(undefined, _QuorumLimit) -> false;
+within_limit(ClassicLimit, QuorumLimit) -> ClassicLimit =< QuorumLimit.
 
 %% @doc Run all system-level migration readiness checks
 %% Returns list of all check results (both passed and failed)
