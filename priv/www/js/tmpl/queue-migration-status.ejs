@@ -149,7 +149,7 @@ SPDX-License-Identifier: Apache-2.0
               <td><%= fmt_string(queue_migration_status.migrations[i].started_at) %></td>
               <td><%= fmt_string(queue_migration_status.migrations[i].completed_at) %></td>
               <td>
-                <%= fmt_migration_status(queue_migration_status.migrations[i].status) %>
+                <%= fmt_migration_status(queue_migration_status.migrations[i].status, queue_migration_status.migrations[i].orphaned) %>
                 <% if (queue_migration_status.migrations[i].error) { %>
                   <br/><span class="status-red" style="font-size: 0.9em;"><%= fmt_string(queue_migration_status.migrations[i].error) %></span>
                 <% } %>

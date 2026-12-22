@@ -184,8 +184,12 @@ to_json(ReqData, {rollback_pending, Context}) ->
     end;
 to_json(ReqData, {status_list, Context}) ->
     {ok, Status} = rqm:status(),
+    Detectable = rqm_checks:orphans_detectable(false),
     Migrations = rqm_db:get_all_migrations(),
-    MigrationData = [migration_to_json(M) || M <- Migrations],
+    MigrationData = [
+        (migration_to_json(M))#{orphaned => orphaned(M, Detectable)}
+     || M <- Migrations
+    ],
     Json = rabbit_json:encode(#{
         status => Status,
         version => rqm_util:plugin_version(),
@@ -193,10 +197,13 @@ to_json(ReqData, {status_list, Context}) ->
     }),
     {Json, ReqData, {status_list, Context}};
 to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} = Context) ->
+    %% Before the record, so that a migration ending in between is not shown
+    %% orphaned (#294).
+    Detectable = rqm_checks:orphans_detectable(false),
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
     Json = rabbit_json:encode(#{
         migration => (migration_to_json_detail(Migration))#{
-            orphaned => orphaned(Migration),
+            orphaned => orphaned(Migration, Detectable),
             failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
         },
         queues => [queue_status_to_json(Q) || Q <- QueueStatuses]
@@ -868,8 +875,8 @@ acting_user(_Context) ->
 
 %% A migration left unfinished while no migration runs, and every node is up,
 %% lost its coordinator (#246).
-orphaned(#queue_migration{} = Migration) ->
-    rqm_db:is_unfinished(Migration) andalso rqm_checks:orphans_detectable(false).
+orphaned(#queue_migration{} = Migration, Detectable) ->
+    Detectable andalso rqm_db:is_unfinished(Migration).
 
 %% A migration the one-time fix of records left by an earlier plugin version
 %% marked failed (#365).

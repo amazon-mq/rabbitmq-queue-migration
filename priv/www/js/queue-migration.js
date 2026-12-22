@@ -353,12 +353,19 @@ $(document).on('click', '.interrupt-migration-btn', function() {
 $(document).on('click', '.skip-rollback-btn', function() {
     var migrationId = $(this).data('migration-id');
     var hasSnapshots = String($(this).data('has-snapshots')) === 'true';
+    var orphaned = String($(this).data('orphaned')) === 'true';
     var message = hasSnapshots ?
         'Keep the cluster as this migration left it, without restoring it from ' +
         'its snapshots?\n\nAfter this, restoring from this migration\'s snapshots would ' +
         'undo any later migration.\n\n' :
         'Keep the cluster as this migration left it?\n\n';
-    message += 'A new migration does not recover the failed queues: ' +
+    // An orphan's queues at risk are those it did not finish (#294).
+    message += orphaned ?
+        'A new migration does not recover the queues this one did not finish: ' +
+        'a queue still in progress or failed may have its messages in a temporary queue named ' +
+        'tmp_<timestamp>_<queue name>, and its classic queue may already be deleted. ' +
+        'Wait until its queues stop changing, then check each one and recover its messages by hand.' :
+        'A new migration does not recover the failed queues: ' +
         'a queue that failed may have its messages in a temporary queue named ' +
         'tmp_<timestamp>_<queue name>, and its classic queue may already be deleted. ' +
         'Check each failed queue and recover its messages by hand.';
@@ -393,8 +400,12 @@ setInterval(function() {
     });
 }, 5000);
 
-function fmt_migration_status(status) {
-    if (status === 'in_progress') {
+// An orphaned migration is in_progress, or interrupted, but its coordinator
+// stopped, so it will not finish (#294).
+function fmt_migration_status(status, orphaned) {
+    if (orphaned === true) {
+        return '<span class="status-red">Coordinator Stopped</span>';
+    } else if (status === 'in_progress') {
         return '<span class="status-blue">In Progress</span>';
     } else if (status === 'completed') {
         return '<span class="status-green">Completed</span>';

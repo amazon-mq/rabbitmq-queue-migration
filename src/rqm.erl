@@ -3254,7 +3254,9 @@ mark_rollback_completed_when_ready(_MigrationId, Status) ->
     | {error, {conflict, migration_status(), Running :: boolean()}}.
 end_rollback(MigrationId, To) ->
     Running = rqm:migration_running(),
-    From = rollback_end_from(To, Running) ++ earlier_version_fix_from(MigrationId, Running),
+    From =
+        rollback_end_from(To, Running, MigrationId) ++
+            earlier_version_fix_from(MigrationId, Running),
     Result0 = rqm_db:transition_migration_status(MigrationId, From, To),
     case retry_if_fixed_meanwhile(Result0, MigrationId, From, To, Running) of
         {error, {conflict, Status}} ->
@@ -3270,19 +3272,34 @@ end_rollback(MigrationId, To) ->
 %% in_progress or interrupted can also be marked rollback_completed: a cluster
 %% restored from a migration's snapshots has that migration's record as it was
 %% when the snapshot was taken. One left in_progress whose coordinator is
-%% gone, or interrupted, can also be marked rollback_skipped, to keep the
-%% cluster as it is (#246).
-rollback_end_from(_To, true) ->
+%% gone, or interrupted before its coordinator finished it, can also be
+%% marked rollback_skipped, to keep the cluster as it is (#246). One whose
+%% coordinator finished its interrupt has its outcome, which skipping would
+%% overwrite (#294).
+rollback_end_from(_To, true, _MigrationId) ->
     [];
-rollback_end_from(rollback_completed, false) ->
+rollback_end_from(rollback_completed, false, _MigrationId) ->
     [rollback_pending, in_progress, interrupted];
-rollback_end_from(rollback_skipped, false) ->
+rollback_end_from(rollback_skipped, false, MigrationId) ->
     %% One left in_progress or interrupted is only known to be orphaned when
     %% every node is up and connected: across a partition its coordinator may
     %% still be running on the far side.
     case rqm_checks:orphans_detectable(true) of
-        true -> [rollback_pending, in_progress, interrupted];
+        true -> [rollback_pending, in_progress] ++ unfinished_interrupt_from(MigrationId);
         false -> [rollback_pending]
+    end.
+
+%% No migration is running, so an unfinished interrupt stays unfinished
+%% until it is marked.
+unfinished_interrupt_from(MigrationId) ->
+    case rqm_db:get_migration(MigrationId) of
+        {ok, #queue_migration{status = interrupted} = Migration} ->
+            case rqm_db:is_unfinished(Migration) of
+                true -> [interrupted];
+                false -> []
+            end;
+        _ ->
+            []
     end.
 
 %% A migration the one-time fix of records left by an earlier plugin version

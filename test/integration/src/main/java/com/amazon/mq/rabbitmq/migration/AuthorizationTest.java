@@ -186,7 +186,9 @@ public class AuthorizationTest {
       check(
           "completed".equals(storedStatus(migrationId)),
           "rollback_completed was stored for a completed migration");
-      // Only a rollback_pending migration's rollback can be skipped.
+      // rollback_skipped is accepted only from rollback_pending, or from in_progress or an
+      // unfinished interrupted while its coordinator is known to have stopped; this one
+      // completed.
       expectConflict(statusPath, "{\"status\":\"rollback_skipped\"}", "completed");
       check(
           "completed".equals(storedStatus(migrationId)),

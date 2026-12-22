@@ -187,7 +187,8 @@ validation_checks() ->
     [
         {shovel_plugin, fun rqm_checks:check_shovel_plugin/0},
         {khepri_disabled, fun rqm_checks:check_khepri_disabled/0},
-        {no_rollback_pending, fun rqm_checks:check_no_rollback_pending/0},
+        {no_rollback_pending, fun(Opts) ->
+            rqm_checks:check_no_rollback_pending(Opts#migration_opts.lock_held) end},
         {relaxed_checks, fun rqm_checks:check_relaxed_checks_setting/0},
         {leader_balance, fun(Opts) ->
             rqm_checks:check_leader_balance(Opts#migration_opts.vhost,

@@ -32,7 +32,7 @@ SPDX-License-Identifier: Apache-2.0
       </tr>
       <tr>
         <th>Status:</th>
-        <td><%= fmt_migration_status(queue_migration_detail_status.migration.status) %></td>
+        <td><%= fmt_migration_status(queue_migration_detail_status.migration.status, queue_migration_detail_status.migration.orphaned) %></td>
       </tr>
       <% if (queue_migration_detail_status.migration.error) { %>
       <tr>
@@ -87,20 +87,21 @@ SPDX-License-Identifier: Apache-2.0
       restarted while it ran. Other nodes may still be migrating the queues they were given, so
       its queues can keep changing. Mark it first, wait until its queues stop changing, then
       follow Coordinator Stopped in the plugin's troubleshooting guide before you touch any
-      temporary queue.
+      temporary queue. If the cluster was just restored from a migration's snapshots, this
+      record came back with them: mark it <code>rollback_completed</code> through the HTTP API.
       <% } %>
       No other migration can start until this one's rollback is resolved.
       <% if (rqmHasSnapshots) { %>
-      If no migration has completed since this one failed, you can restore the cluster from this
+      If no migration has completed since this one <%= rqmOrphaned ? 'stopped' : 'failed' %>, you can restore the cluster from this
       migration's snapshots and then mark it <code>rollback_completed</code> through the HTTP API.
       Restoring from a migration's snapshots undoes every later migration.
       <% } %>
-      <%= rqmHasSnapshots ? 'Otherwise keep' : 'Keep' %> the cluster as it is. A new migration does not recover this migration's failed
-      queues: check each one, and recover any messages left in its temporary queue
+      <%= rqmHasSnapshots ? 'Otherwise keep' : 'Keep' %> the cluster as it is. A new migration does not recover this migration's <%= rqmOrphaned ? 'unfinished queues (those still in progress or failed)' : 'failed queues' %>:
+      check each one, and recover any messages left in its temporary queue
       (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>) by hand. See the plugin's troubleshooting guide.
       <% } %>
     </p>
-    <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>" data-has-snapshots="<%= rqmHasSnapshots %>">Keep Cluster As Is (Skip Rollback)</button>
+    <button type="button" class="skip-rollback-btn" data-migration-id="<%= queue_migration_detail_status.migration.id %>" data-has-snapshots="<%= rqmHasSnapshots %>" data-orphaned="<%= rqmOrphaned %>">Keep Cluster As Is (Skip Rollback)</button>
   </div>
   <% } %>
   </div>
