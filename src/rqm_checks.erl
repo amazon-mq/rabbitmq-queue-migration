@@ -38,8 +38,6 @@
     format_validation_error/1,
     check_active_alarms/0,
     check_memory_usage/0,
-    local_disk_readings/0,
-    local_memory_readings/0,
     vhost_queues/1,
     migration_queues/2,
     select_migration_queues/2,
@@ -514,12 +512,16 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
 check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
     RunningNodes = rabbit_nodes:list_running(),
     %% A start holds the migration lock while it is checked, so every call
-    %% here has a finite timeout (#213). Both readings come from one call per
-    %% node, so that a node that stalls costs one timeout, not two (#315).
-    Readings = erpc:multicall(
-        RunningNodes, ?MODULE, local_disk_readings, [], ?CHECK_CALL_TIMEOUT_MS
+    %% here has a finite timeout (#213). Both readings are asked for at
+    %% once, so that a node that stalls costs one timeout, not two (#315).
+    {FreeResults, LimitResults} = multicall_both(
+        RunningNodes,
+        {rabbit_disk_monitor, get_disk_free},
+        {rabbit_disk_monitor, get_disk_free_limit}
     ),
-    NodeResults = lists:zipwith(fun node_disk_results/2, RunningNodes, Readings),
+
+    % Pair each node with its free/limit results
+    NodeResults = lists:zip3(RunningNodes, FreeResults, LimitResults),
 
     % Find the node with the least available space (worst case)
     case find_most_constrained_node(NodeResults) of
@@ -559,16 +561,26 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
             end
     end.
 
-%% @doc This node's free disk space and its free disk space limit, read
-%% together for check_disk_space/4.
--spec local_disk_readings() -> {term(), term()}.
-local_disk_readings() ->
-    {rabbit_disk_monitor:get_disk_free(), rabbit_disk_monitor:get_disk_free_limit()}.
-
-node_disk_results(Node, {ok, {Free, Limit}}) ->
-    {Node, {ok, Free}, {ok, Limit}};
-node_disk_results(Node, Error) ->
-    {Node, Error, Error}.
+%% Makes both erpc:multicall/5 calls at once, each with the check timeout,
+%% and returns both results. Only RabbitMQ's own functions are called on the
+%% other nodes, so a node where this plugin is not running gets its own
+%% readiness refusal from a later check.
+multicall_both(Nodes, {M1, F1}, {M2, F2}) ->
+    Self = self(),
+    Ref = make_ref(),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        Self ! {Ref, erpc:multicall(Nodes, M2, F2, [], ?CHECK_CALL_TIMEOUT_MS)}
+    end),
+    First = erpc:multicall(Nodes, M1, F1, [], ?CHECK_CALL_TIMEOUT_MS),
+    Second =
+        receive
+            {Ref, Results} ->
+                erlang:demonitor(MRef, [flush]),
+                Results;
+            {'DOWN', MRef, process, Pid, Reason} ->
+                [{error, {exception, Reason, []}} || _ <- Nodes]
+        end,
+    {First, Second}.
 
 %% @doc Find the node with the least available disk space.
 %% Returns {MinFree, CorrespondingLimit} or unknown if any node's data is unavailable.
@@ -1084,22 +1096,25 @@ check_memory_usage() ->
     MaxPercent = rqm_config:max_memory_usage_percent(),
     RunningNodes = rabbit_nodes:list_running(),
 
-    %% Both readings come from one call per node, so that a node that
-    %% stalls costs one timeout, not two (#315).
-    Readings = erpc:multicall(
-        RunningNodes, ?MODULE, local_memory_readings, [], ?CHECK_CALL_TIMEOUT_MS
+    %% Both readings are asked for at once, so that a node that stalls costs
+    %% one timeout, not two (#315).
+    {RssResults, TotalResults} = multicall_both(
+        RunningNodes,
+        {vm_memory_monitor, get_rss_memory},
+        {vm_memory_monitor, get_total_memory}
     ),
 
-    Results = lists:zipwith(
+    Results = lists:zipwith3(
         fun
-            (Node, {ok, {Rss, Total}}) when is_integer(Rss), is_integer(Total), Total > 0 ->
+            (Node, {ok, Rss}, {ok, Total}) when is_integer(Rss), is_integer(Total), Total > 0 ->
                 UsagePercent = round((Rss / Total) * 100),
                 {Node, {ok, UsagePercent, Rss, Total}};
-            (Node, Reading) ->
-                {Node, {error, Reading}}
+            (Node, RssResult, TotalResult) ->
+                {Node, {error, {rss_result, RssResult, total_result, TotalResult}}}
         end,
         RunningNodes,
-        Readings
+        RssResults,
+        TotalResults
     ),
 
     TooHigh = [
@@ -1122,12 +1137,6 @@ check_memory_usage() ->
         {[], [_ | _]} ->
             {error, {memory_usage_unknown, #{nodes => Unknown, all_results => Results}}}
     end.
-
-%% @doc This node's resident memory and total memory, read together for
-%% check_memory_usage/0.
--spec local_memory_readings() -> {term(), term()}.
-local_memory_readings() ->
-    {vm_memory_monitor:get_rss_memory(), vm_memory_monitor:get_total_memory()}.
 
 %% @doc Determine the specific reason for insufficient disk space
 -spec determine_insufficient_space_reason(
