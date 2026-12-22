@@ -39,9 +39,9 @@ The snapshot archive holds the contents of one node's data directory, so
 --data-dir must be that node's data directory, not a directory that holds
 several nodes: the script refuses a directory, or an archive, without that
 node's $node_marker. The archive is first extracted into a temporary
-directory beside the data directory, so the data directory's volume needs
-room for both. Only when that succeeds is the data directory's content,
-hidden files included, replaced with it.
+directory inside the data directory, so its volume needs room for both the
+current content and the extracted archive. Only when that succeeds is the
+data directory's content, hidden files included, replaced with it.
 
 Example:
   $0 \\
@@ -182,7 +182,7 @@ then
 fi
 
 trap remove_staging_dir EXIT
-staging_dir="$(mktemp -d "$data_dir.restore.XXXXXX")"
+staging_dir="$(mktemp -d "$data_dir/.restore_snapshot_test.XXXXXX")"
 
 log_info 'Extracting snapshot archive...'
 if ! tar -xzf "$snapshot_file" -C "$staging_dir"
@@ -191,13 +191,26 @@ then
     exit 1
 fi
 
+# From here on, a failure leaves the data directory partly replaced, so keep
+# the extracted copy for the user instead of deleting it.
+trap - EXIT
+
 log_info 'Wiping data directory...'
-find "$data_dir" -mindepth 1 -delete
+if ! find "$data_dir" -mindepth 1 -maxdepth 1 ! -path "$staging_dir" -exec rm -rf -- {} +
+then
+    log_error "Failed to wipe the data directory; the extracted snapshot is in $staging_dir"
+    exit 1
+fi
 
 log_info 'Moving the extracted snapshot into place...'
 shopt -s dotglob nullglob
-mv -- "$staging_dir"/* "$data_dir"/
+if ! mv -- "$staging_dir"/* "$data_dir"/
+then
+    log_error "Failed to move the extracted snapshot into place; what is left of it is in $staging_dir"
+    exit 1
+fi
 shopt -u dotglob nullglob
+rmdir -- "$staging_dir"
 
 log_info 'Snapshot restoration complete!'
 log_info 'You can now start RabbitMQ to test the restored state.'
