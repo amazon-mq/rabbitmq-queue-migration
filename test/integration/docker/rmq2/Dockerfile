@@ -15,9 +15,10 @@ RUN set -eux; \
 # RabbitMQ 3.13.7 lacks rabbitmq/rabbitmq-server#15229: concurrent deletes of a
 # shovel's mirrored_supervisor child can crash the node's dynamic shovel
 # supervisor for good. No 3.13 release will carry the fix, so the tests run on
-# 3.13.7 with it applied. mirrored_supervisor.erl is the v3.13.7 file with
-# #15229's change. The build fails if that change is missing or the module is unchanged.
-COPY mirrored_supervisor.erl /tmp/mirrored_supervisor.erl
+# 3.13.7 with it applied. mirrored_supervisor.erl.src is the v3.13.7 file with
+# #15229's change, named .src so that the plugin's test build does not compile it.
+# The build fails if that change is missing or the module is unchanged.
+COPY mirrored_supervisor.erl.src /tmp/mirrored_supervisor.erl
 
 RUN set -eux; \
     ebin=/opt/rabbitmq/plugins/rabbit-3.13.7/ebin; \
