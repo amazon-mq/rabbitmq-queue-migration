@@ -420,6 +420,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `close_local_client_connections/0` - Close the client connections of every protocol whose plugin runs (not shovels or other direct connections), and wait for them to go; returns how many were asked to close and whether all were seen to close
 - `local_client_connections/0` - The client connections of those protocols, and the protocols whose connections could not be listed
 - `close_client_connections/1` - Ask each of these connections to close, without waiting
+- `close_and_list_client_connections/0` - As `close_local_client_connections/0`, but returns the connection processes it asked to close
+- `close_listener_connections/2` - After that wait, kill every connection still on the given suspended client listeners (not Prometheus'), with its supervisor's children, such as a client still authenticating, which registers too late to be seen; connections the wait asked to close are left to finish, so MQTT Wills are still published (#331)
 - `resume_all_non_http_listeners/0` - Resume all non-HTTP listeners on current node
 - `format_iso8601_utc/0` - Format current time as ISO8601 UTC string
 

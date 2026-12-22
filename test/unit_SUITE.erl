@@ -95,7 +95,12 @@
     failed_listing_leaves_close_unverified_test/1,
     late_connection_closed_test/1,
     lingering_amqp10_reader_killed_test/1,
-    failed_amqp091_close_does_not_stop_others_test/1
+    failed_amqp091_close_does_not_stop_others_test/1,
+    listener_connections_killed_test/1,
+    listener_connections_listing_failure_skipped_test/1,
+    listener_connection_supervisor_tree_killed_test/1,
+    listener_connections_asked_to_close_left_test/1,
+    preparation_closes_listener_connections_after_wait_test/1
 ]).
 
 -export([
@@ -193,6 +198,10 @@
     message_ttl_opts_without_flag_test/1,
     failed_preparation_cleans_up_snapshots_test/1,
     preparation_missing_result_fails_test/1,
+    preparation_dispatch_failure_cleans_up_test/1,
+    failed_connection_close_resumes_listeners_test/1,
+    failed_preparation_leaves_superseded_listeners_test/1,
+    guard_release_if_current_test/1,
     guard_resumes_when_coordinator_lost_test/1,
     guard_waits_for_local_work_test/1,
     guard_drops_tasks_of_exited_pool_test/1,
@@ -207,6 +216,10 @@
     plugin_supervisor_runs_rqm_pool_test/1,
     guard_keeps_partial_suspend_while_draining_test/1,
     suspend_each_reports_suspended_test/1,
+    unknown_ranch_listener_skipped_test/1,
+    known_ranch_listener_badarg_raises_test/1,
+    lone_unknown_ranch_listener_fails_test/1,
+    shared_web_stomp_listener_connections_listed_test/1,
     guard_drops_work_of_exited_process_test/1,
     guard_ignores_task_without_pool_test/1,
     guard_exit_does_not_skip_task_test/1,
@@ -515,9 +528,15 @@ groups() ->
             stopped_plugins_not_touched_test,
             closing_connection_supervisor_skipped_test,
             failed_listing_leaves_close_unverified_test,
+            shared_web_stomp_listener_connections_listed_test,
             late_connection_closed_test,
             lingering_amqp10_reader_killed_test,
-            failed_amqp091_close_does_not_stop_others_test
+            failed_amqp091_close_does_not_stop_others_test,
+            listener_connections_killed_test,
+            listener_connections_listing_failure_skipped_test,
+            listener_connection_supervisor_tree_killed_test,
+            listener_connections_asked_to_close_left_test,
+            preparation_closes_listener_connections_after_wait_test
         ]},
         {lost_node, [], [
             count_wait_reports_lost_node_test,
@@ -566,6 +585,9 @@ groups() ->
             guard_submits_to_counted_pool_test,
             guard_keeps_partial_suspend_while_draining_test,
             suspend_each_reports_suspended_test,
+            unknown_ranch_listener_skipped_test,
+            known_ranch_listener_badarg_raises_test,
+            lone_unknown_ranch_listener_fails_test,
             guard_drops_work_of_exited_process_test,
             guard_ignores_task_without_pool_test,
             guard_exit_does_not_skip_task_test,
@@ -601,6 +623,10 @@ groups() ->
         {preparation_failure, [], [
             failed_preparation_cleans_up_snapshots_test,
             preparation_missing_result_fails_test,
+            preparation_dispatch_failure_cleans_up_test,
+            failed_connection_close_resumes_listeners_test,
+            failed_preparation_leaves_superseded_listeners_test,
+            guard_release_if_current_test,
             reported_node_down_waits_for_others_test,
             preparation_cleanup_counts_each_node_once_test,
             late_preparation_listeners_resumed_under_lock_test,
@@ -2752,6 +2778,29 @@ failed_listing_leaves_close_unverified_test(_Config) ->
         ?assertEqual([{amqp091, ?CLOSE_REASON}], closed_connections())
     end).
 
+%% The connections of a dual-stack Web STOMP listener with no `ip' set are
+%% listed through the address whose ranch listener they share; the other
+%% address's record lists nothing of its own (#323).
+shared_web_stomp_listener_connections_listed_test(_Config) ->
+    Conn = connection(),
+    with_plugins([rabbitmq_web_stomp], fun() ->
+        mock_connections(#{web_stomp => [Conn]}, #{}),
+        Listeners = [
+            #listener{node = node(), protocol = 'http/web-stomp', ip_address = Ip, port = 15674}
+         || Ip <- [{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0}]
+        ],
+        ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> Listeners end),
+        Known = rabbit_networking:ranch_ref({0, 0, 0, 0, 0, 0, 0, 0}, 15674),
+        Sup = connection_sup(cowboy_clear, Conn),
+        ok = meck:expect(ranch, procs, fun
+            (Ref, connections) when Ref =:= Known -> [Sup];
+            (_, connections) -> error(badarg)
+        end),
+        ok = meck:new(ranch_server, [no_link]),
+        ok = meck:expect(ranch_server, get_listener_sups, fun() -> [{Known, self()}] end),
+        ?assertEqual({[{web_stomp, Conn}], []}, rqm_util:local_client_connections())
+    end).
+
 %% A connection that registers after the first pass is closed too.
 late_connection_closed_test(_Config) ->
     Late = connection(),
@@ -2847,6 +2896,128 @@ with_plugins(Apps, Fun) ->
          || App <- Apps
         ]
     end.
+
+%% Every connection still under the given listeners of this node is killed,
+%% registered or not, such as a client still authenticating (#331). A
+%% listener of another node, and one sharing another address's ranch
+%% listener, list nothing, and a listener of another protocol, such as
+%% Prometheus', keeps its connections.
+listener_connections_killed_test(_Config) ->
+    [Mqtt1, Mqtt2, Stomp] = Procs = [connection() || _ <- [1, 2, 3]],
+    MqttV4 = #listener{node = node(), protocol = mqtt, ip_address = {0, 0, 0, 0}, port = 1883},
+    MqttV6 = MqttV4#listener{ip_address = {0, 0, 0, 0, 0, 0, 0, 0}},
+    StompL = #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+    Remote = StompL#listener{node = 'other@nowhere'},
+    Prometheus = #listener{
+        node = node(), protocol = 'http/prometheus', ip_address = {0, 0, 0, 0}, port = 15692
+    },
+    Known = [
+        rabbit_networking:ranch_ref({0, 0, 0, 0}, 1883),
+        rabbit_networking:ranch_ref({0, 0, 0, 0}, 61613)
+    ],
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) ->
+        [MqttV4, MqttV6, StompL]
+    end),
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun
+        ({acceptor, {0, 0, 0, 0}, 1883}, connections) -> [Mqtt1, Mqtt2];
+        ({acceptor, {0, 0, 0, 0}, 61613}, connections) -> [Stomp];
+        (_, connections) -> error(badarg)
+    end),
+    ok = meck:new(ranch_server, [no_link]),
+    ok = meck:expect(ranch_server, get_listener_sups, fun() -> [{R, self()} || R <- Known] end),
+    Refs = [erlang:monitor(process, P) || P <- Procs],
+    ?assertEqual(
+        3, rqm_util:close_listener_connections([MqttV4, MqttV6, StompL, Remote, Prometheus], [])
+    ),
+    ?assertEqual(
+        [killed, killed, killed],
+        [
+            receive
+                {'DOWN', R, process, _, Reason} -> Reason
+            after 5000 -> not_down
+            end
+         || R <- Refs
+        ]
+    ),
+    ?assertEqual(3, meck:num_calls(ranch, procs, '_')).
+
+%% A listener whose connections cannot be listed is skipped, and the other
+%% listeners' connections are still killed.
+listener_connections_listing_failure_skipped_test(_Config) ->
+    Conn = connection(),
+    Bad = #listener{node = node(), protocol = mqtt, ip_address = {0, 0, 0, 0}, port = 1883},
+    Good = #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun
+        ({acceptor, {0, 0, 0, 0}, 1883}, connections) -> exit(timeout);
+        ({acceptor, {0, 0, 0, 0}, 61613}, connections) -> [Conn]
+    end),
+    MRef = erlang:monitor(process, Conn),
+    ?assertEqual(1, rqm_util:close_listener_connections([Bad, Good], [])),
+    receive
+        {'DOWN', MRef, process, Conn, Reason} -> ?assertEqual(killed, Reason)
+    after 5000 -> ct:fail(connection_not_killed)
+    end.
+
+%% A connection supervisor is killed with its children: its reader traps
+%% exits, so it would outlive its supervisor, as a reader blocked in
+%% authentication does.
+listener_connection_supervisor_tree_killed_test(_Config) ->
+    {Sup, Reader} = rqm_test_connection_sup:start(),
+    Stomp = #listener{node = node(), protocol = stomp, ip_address = {0, 0, 0, 0}, port = 61613},
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun({acceptor, {0, 0, 0, 0}, 61613}, connections) -> [Sup] end),
+    ?assertEqual(1, rqm_util:close_listener_connections([Stomp], [])),
+    ?assertEqual([false, false], [is_process_alive(P) || P <- [Sup, Reader]]).
+
+%% A connection the wait asked to close is left to finish closing, so that an
+%% MQTT client's Will is still published; the others are killed.
+listener_connections_asked_to_close_left_test(_Config) ->
+    [Closing, Unseen] = [connection(), connection()],
+    {Sup, Reader} = rqm_test_connection_sup:start(),
+    Mqtt = #listener{node = node(), protocol = mqtt, ip_address = {0, 0, 0, 0}, port = 1883},
+    ok = meck:new(ranch, [passthrough, no_link]),
+    ok = meck:expect(ranch, procs, fun({acceptor, {0, 0, 0, 0}, 1883}, connections) ->
+        [Closing, Unseen, Sup]
+    end),
+    %% The supervisor's reader was asked to close, so its tree is left too.
+    ?assertEqual(1, rqm_util:close_listener_connections([Mqtt], [Closing, Reader])),
+    ?assertEqual(
+        [true, false, true, true], [is_process_alive(P) || P <- [Closing, Unseen, Sup, Reader]]
+    ),
+    _ = [exit(P, kill) || P <- [Closing, Sup, Reader]],
+    ok.
+
+%% Preparation closes the connections still on the listeners it suspended,
+%% after the connection wait has ended (#331).
+preparation_closes_listener_connections_after_wait_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], make_ref()} end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    [Asked1, Asked2] = [connection(), connection()],
+    ok = meck:expect(rqm_util, close_and_list_client_connections, fun() ->
+        Self ! wait_ended,
+        {[Asked1, Asked2], true}
+    end),
+    ok = meck:expect(rqm_util, close_listener_connections, fun(Listeners, Asked) ->
+        Self ! {listener_connections_closed, Listeners, Asked},
+        1
+    end),
+    {ok, State} = rqm:prepare_node_connections(<<"/">>, {self(), 1}),
+    ?assertMatch(#{closed_connections := 2, suspended_listeners := [listener_1]}, State),
+    ?assertEqual(
+        [wait_ended, {listener_connections_closed, [listener_1], [Asked1, Asked2]}],
+        [
+            receive
+                M -> M
+            after 0 -> missing
+            end
+         || _ <- [1, 2]
+        ]
+    ).
 
 %% A stand-in connection process. Asked to close, it reports how and exits.
 connection() ->
@@ -7176,6 +7347,101 @@ preparation_missing_result_fails_test(_Config) ->
     meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
     ?assertEqual([<<"snap-1">>], cleaned_up_snapshots()).
 
+%% A dispatch whose round trip to the gatherer times out fails preparation,
+%% and still starts the preparation cleanup, which stops the gatherer (#291).
+preparation_dispatch_failure_cleans_up_test(_Config) ->
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, fork, fun(_) ->
+        receive
+            never -> ok
+        end
+    end),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    GatherMRef = erlang:monitor(process, Gatherer),
+    ?assertMatch(
+        {'EXIT', {wait_for_processes_timeout, _}},
+        from_other_process(fun() ->
+            catch rqm:dispatch_migration_preparation(
+                [node()], Gatherer, <<"/">>, 1, test_lock()
+            )
+        end)
+    ),
+    receive
+        {'DOWN', GatherMRef, process, Gatherer, _} -> ok
+    after 5000 ->
+        ct:fail(gatherer_not_stopped)
+    end.
+
+%% Listeners suspended for a preparation whose connection close fails are
+%% resumed at once, and the failure is raised (#290).
+failed_connection_close_resumes_listeners_test(_Config) ->
+    Self = self(),
+    Token = make_ref(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], Token} end),
+    ok = meck:expect(rqm_listener_guard, release, fun(T) ->
+        Self ! {released, T},
+        ok
+    end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, close_and_list_client_connections, fun() -> exit(noproc) end),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    receive
+        {resumed, Resumed} -> ?assertEqual([listener_1], Resumed)
+    after 0 ->
+        ct:fail(listeners_not_resumed)
+    end,
+    receive
+        {released, Released} -> ?assertEqual(Token, Released)
+    after 0 ->
+        ct:fail(guard_not_released)
+    end.
+
+%% A failed preparation whose suspension is no longer the guard's current one
+%% leaves the listeners suspended: a newer migration suspended them, or the
+%% guard resumes them itself (#290).
+failed_preparation_leaves_superseded_listeners_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], make_ref()} end),
+    ok = meck:expect(rqm_listener_guard, release_if_current, fun(_) -> false end),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, close_and_list_client_connections, fun() -> exit(noproc) end),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    receive
+        {resumed, Resumed} -> ct:fail({resumed, Resumed})
+    after 0 ->
+        ok
+    end.
+
+%% release_if_current/1 releases only the suspension the guard watches, and
+%% only once; a token it replaced with a newer migration's is not current.
+guard_release_if_current_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        First = coordinator(),
+        {ok, [l1], Token1} = rqm_listener_guard:suspend({First, migration_id(1)}),
+        Second = coordinator(),
+        {ok, [l1], Token2} = rqm_listener_guard:suspend({Second, migration_id(2)}),
+        ?assertNot(rqm_listener_guard:release_if_current(Token1)),
+        ?assert(rqm_listener_guard:release_if_current(Token2)),
+        ?assertNot(rqm_listener_guard:release_if_current(Token2)),
+        ?assert(rqm_listener_guard:release_if_current(undefined)),
+        ok = stop_coordinator(First),
+        ok = stop_coordinator(Second),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
 %% A node that prepares after another failed has suspended its listeners.
 %% The cleanup resumes them, and holds the migration lock until then, so it
 %% cannot resume listeners that a later migration suspended (#258).
@@ -7734,26 +8000,34 @@ guard_ignores_task_without_pool_test(_Config) ->
 
 %% A suspension that fails part way resumes the listeners it suspended,
 %% and only those, unless an earlier suspension still watches them (#296).
+%% A listener added since that earlier suspension is not watched by it, so
+%% it is resumed (#301). Listeners are compared by address and port, which
+%% their ranch ref is made of: a watched listener restarted with another
+%% record is still watched.
 guard_undoes_partial_suspend_test(_Config) ->
+    L1 = #listener{node = node(), protocol = amqp, host = "h", ip_address = {0, 0, 0, 0}, port = 1},
+    L1Restarted = L1#listener{host = "other"},
+    L2 = #listener{node = node(), protocol = amqp, host = "h", ip_address = {0, 0, 0, 0}, port = 2},
     Guard = start_listener_guard(),
     try
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
-            {error, failed, [l2]}
+            {error, failed, [L2]}
         end),
         First = coordinator(),
         ?assertEqual({error, failed}, rqm_listener_guard:suspend({First, migration_id(1)})),
-        assert_resumed([l2]),
+        assert_resumed([L2]),
         assert_not_resumed(),
-        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1]} end),
-        {ok, [l1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [L1]} end),
+        {ok, [L1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
-            {error, failed, [l2]}
+            {error, failed, [L1Restarted, L2]}
         end),
         Second = coordinator(),
         ?assertEqual({error, failed}, rqm_listener_guard:suspend({Second, migration_id(3)})),
+        assert_resumed([L2]),
         assert_not_resumed(),
         ok = stop_coordinator(First),
-        assert_resumed([l1])
+        assert_resumed([L1])
     after
         stop_listener_guard(Guard)
     end.
@@ -7787,6 +8061,69 @@ suspend_each_reports_suspended_test(_Config) ->
     ),
     ?assertEqual({error, {error, failed}}, rqm_util:suspend_non_http_listeners()),
     ?assertEqual(6, meck:num_calls(ranch, suspend_listener, '_')).
+
+%% Two recorded listeners of a dual-stack Web MQTT listener with no `ip' set,
+%% which share one ranch listener, the first one's.
+dual_stack_web_listeners() ->
+    [
+        #listener{
+            node = node(), protocol = 'http/web-mqtt', host = "h", ip_address = Ip, port = 15675
+        }
+     || Ip <- [{0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0}]
+    ].
+
+mock_ranch_listeners(KnownRefs) ->
+    ok = meck:new(ranch_server, [no_link]),
+    ok = meck:expect(ranch_server, get_listener_sups, fun() ->
+        [{Ref, self()} || Ref <- KnownRefs]
+    end),
+    ok = meck:new(ranch, [no_link]),
+    Known = fun(Ref) ->
+        case lists:member(Ref, KnownRefs) of
+            true -> ok;
+            false -> error(badarg)
+        end
+    end,
+    ok = meck:expect(ranch, suspend_listener, Known),
+    ok = meck:expect(ranch, resume_listener, Known).
+
+%% A recorded listener that has no ranch listener of its own is skipped when
+%% listeners are suspended and resumed, instead of failing them (#323).
+unknown_ranch_listener_skipped_test(_Config) ->
+    [L1, L2] = Listeners = dual_stack_web_listeners(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> Listeners end),
+    Ref1 = rabbit_networking:ranch_ref(L1#listener.ip_address, 15675),
+    Ref2 = rabbit_networking:ranch_ref(L2#listener.ip_address, 15675),
+    ok = mock_ranch_listeners([Ref1]),
+    ?assertEqual({ok, Listeners}, rqm_util:suspend_each_non_http_listener()),
+    ?assertEqual({ok, Listeners}, rqm_util:resume_non_http_listeners(Listeners)),
+    ?assert(meck:called(ranch, suspend_listener, [Ref1])),
+    ?assert(meck:called(ranch, suspend_listener, [Ref2])),
+    ?assert(meck:called(ranch, resume_listener, [Ref1])).
+
+%% A listener ranch does not know that shares no other listener's ranch
+%% listener fails the suspension, as it could still be accepting clients.
+lone_unknown_ranch_listener_fails_test(_Config) ->
+    [_L1, L2] = dual_stack_web_listeners(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> [L2] end),
+    Ref2 = rabbit_networking:ranch_ref(L2#listener.ip_address, 15675),
+    ok = mock_ranch_listeners([]),
+    ?assertEqual(
+        {error, {error, {unknown_ranch_ref, Ref2}}, []},
+        rqm_util:suspend_each_non_http_listener()
+    ).
+
+%% A badarg for a ref that ranch does know is not taken as a missing listener.
+known_ranch_listener_badarg_raises_test(_Config) ->
+    [L1, _L2] = Listeners = dual_stack_web_listeners(),
+    ok = meck:new(rabbit_networking, [passthrough, no_link]),
+    ok = meck:expect(rabbit_networking, node_client_listeners, fun(_) -> Listeners end),
+    Ref1 = rabbit_networking:ranch_ref(L1#listener.ip_address, 15675),
+    ok = mock_ranch_listeners([Ref1]),
+    ok = meck:expect(ranch, suspend_listener, fun(_) -> error(badarg) end),
+    ?assertError(badarg, rqm_util:suspend_each_non_http_listener()).
 
 %% A drained node keeps the listeners a failed suspension suspended.
 guard_keeps_partial_suspend_while_draining_test(_Config) ->
@@ -8122,7 +8459,7 @@ guard_resumes_raised_suspend_on_done_test(_Config) ->
     ok = meck:new(ranch, [no_link]),
     Ref2 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 2),
     ok = meck:expect(ranch, suspend_listener, fun
-        (Ref) when Ref =:= Ref2 -> error(badarg);
+        (Ref) when Ref =:= Ref2 -> error(raised);
         (_) -> ok
     end),
     ok = meck:expect(ranch, resume_listener, fun(Ref) ->
@@ -8134,7 +8471,7 @@ guard_resumes_raised_suspend_on_done_test(_Config) ->
     try
         Coordinator = coordinator(),
         Owner = {Coordinator, migration_id(1)},
-        ?assertEqual({error, {error, badarg}}, rqm_listener_guard:suspend(Owner)),
+        ?assertEqual({error, {error, raised}}, rqm_listener_guard:suspend(Owner)),
         ?assertNot(meck:called(ranch, resume_listener, '_')),
         ok = rqm_listener_guard:coordinator_done(Owner),
         Ref1 = rabbit_networking:ranch_ref({127, 0, 0, 1}, 1),

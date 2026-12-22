@@ -56,12 +56,14 @@
 -behaviour(gen_server).
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("rabbit_common/include/rabbit.hrl").
 -include("rqm.hrl").
 
 -export([
     start_link/0,
     suspend/1,
     release/1,
+    release_if_current/1,
     coordinator_done/1,
     submit/2,
     work_begin/1,
@@ -160,6 +162,19 @@ release(undefined) ->
     ok;
 release(Token) when is_reference(Token) ->
     call({release, Token}, ok).
+
+%% For a preparation that fails after it suspended the listeners: stops
+%% watching the suspension with Token and returns true only if it is still the
+%% one watched, and its coordinator is not lost, so the caller should resume
+%% the listeners. Otherwise a newer migration's suspension has replaced it, or
+%% this process resumes the listeners once the node's work ends, and it returns
+%% false. With no token, or no running guard, it returns true, as before the
+%% guard.
+-spec release_if_current(reference() | undefined) -> boolean().
+release_if_current(undefined) ->
+    true;
+release_if_current(Token) when is_reference(Token) ->
+    call({release_if_current, Token}, true).
 
 %% The coordinator ended migration Owner, {Coordinator, MigrationId}, without
 %% restoring this node's listeners, as when the migration fails. The node
@@ -301,6 +316,15 @@ handle_call({release, Token}, _From, #state{suspension = #suspension{token = Tok
     {reply, ok, State#state{suspension = undefined}};
 handle_call({release, _Stale}, _From, State) ->
     {reply, ok, State};
+handle_call(
+    {release_if_current, Token},
+    _From,
+    #state{suspension = #suspension{token = Token, orphaned = false} = S} = State
+) ->
+    ok = forget(S),
+    {reply, true, State#state{suspension = undefined}};
+handle_call({release_if_current, _Token}, _From, State) ->
+    {reply, false, State};
 handle_call(
     {coordinator_done, {Coordinator, MigrationId} = Owner},
     _From,
@@ -637,7 +661,8 @@ suspend_listeners() ->
 %% A suspension can fail after suspending some listeners. With no earlier
 %% suspension watched, nothing would resume those, so they are resumed now,
 %% unless this node is being drained. An earlier suspension still watched
-%% covers them.
+%% covers the listeners it saved, but not one added since, which is resumed
+%% now as well (#301).
 undo_partial_suspend(undefined, []) ->
     ok;
 undo_partial_suspend(undefined, Suspended) ->
@@ -654,8 +679,18 @@ undo_partial_suspend(undefined, Suspended) ->
             ]),
             lists:foreach(fun resume_listener/1, Suspended)
     end;
-undo_partial_suspend(#suspension{}, _Suspended) ->
-    ok.
+undo_partial_suspend(#suspension{listeners = Watched}, Suspended) ->
+    %% A listener is suspended and resumed by its address and port, its
+    %% ranch ref, so that is what is compared: a restarted listener's record
+    %% can differ in other fields.
+    WatchedAddrs = [listener_addr(L) || L <- Watched],
+    undo_partial_suspend(undefined, [
+        L
+     || L <- Suspended, not lists:member(listener_addr(L), WatchedAddrs)
+    ]).
+
+listener_addr(#listener{ip_address = Addr, port = Port}) ->
+    {Addr, Port}.
 
 forget(undefined) ->
     ok;
