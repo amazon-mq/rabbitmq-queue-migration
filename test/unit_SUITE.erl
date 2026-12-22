@@ -243,6 +243,7 @@
     late_preparation_listeners_resumed_under_lock_test/1,
     start_retry_refused_while_cleanup_holds_lock_test/1,
     lost_node_fails_preparation_wait_test/1,
+    peer_lost_during_preparation_test/1,
     kept_ebs_snapshot_ids_test/1,
     kept_ebs_snapshot_ids_other_modes_test/1,
     service_available_init_state_timeout_test/1,
@@ -632,6 +633,7 @@ groups() ->
             late_preparation_listeners_resumed_under_lock_test,
             start_retry_refused_while_cleanup_holds_lock_test,
             lost_node_fails_preparation_wait_test,
+            peer_lost_during_preparation_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
             preparation_cleanup_honours_setting_test,
@@ -7550,6 +7552,85 @@ lost_node_fails_preparation_wait_test(_Config) ->
         ok = rqm_gatherer:finish(Gatherer)
     end,
     ok = wait_until_status(not_running, 50).
+
+%% A node that goes down while the coordinator waits for its preparation result
+%% fails the start with node_down, through pre_migration_preparation and its
+%% node watch, and the migration lock is released (#289). The node is a peer
+%% bound to 127.0.0.1, with a stand-in rqm whose preparation forks and never
+%% reports, and a stand-in worker pool.
+peer_lost_during_preparation_test(_Config) ->
+    {ok, Peer, Other} = peer:start_link(#{
+        name => peer:random_name(rqm_lost_peer),
+        args => [
+            "-kernel",
+            "inet_dist_use_interface",
+            "{127,0,0,1}",
+            "-pa",
+            filename:dirname(code:which(rqm_gatherer)),
+            "-pa",
+            filename:dirname(code:which(gen_server2))
+        ]
+    }),
+    try
+        {module, rqm} = erpc:call(Other, code, load_binary, [
+            rqm, "rqm.erl", compile_source(peer_preparation_stand_in())
+        ]),
+        ok = erpc:call(Other, rqm, start_pool, [rqm_config:worker_pool_name()]),
+        true = register(rqm_peer_test, self()),
+        {LockId, _} = test_lock(),
+        {Coordinator, MRef} = spawn_monitor(fun() ->
+            true = global:set_lock(LockId, [node()]),
+            Result =
+                try
+                    catch rqm:pre_migration_preparation(
+                        LockId, [Other], <<"/">>, <<"peer-lost">>
+                    )
+                after
+                    global:del_lock(LockId, [node()])
+                end,
+            exit({result, Result})
+        end),
+        receive
+            {forked, Other} -> ok
+        after 10000 -> ct:fail(peer_did_not_fork)
+        end,
+        %% The coordinator is waiting for the peer's result.
+        ?assert(is_process_alive(Coordinator)),
+        ok = peer:stop(Peer),
+        receive
+            {'DOWN', MRef, process, Coordinator, {result, Result}} ->
+                ?assertEqual({error, {migration_preparation, {node_down, Other}}}, Result)
+        after 10000 -> ct:fail(coordinator_did_not_fail)
+        end,
+        ok = wait_until_status(not_running, 50)
+    after
+        catch unregister(rqm_peer_test),
+        catch peer:stop(Peer)
+    end.
+
+peer_preparation_stand_in() ->
+    "-module(rqm).\n"
+    "-export([start_migration_preparation_on_node/3, start_pool/1]).\n"
+    "start_migration_preparation_on_node(Gatherer, _VHost, _Owner) ->\n"
+    "    ok = rqm_gatherer:fork(Gatherer),\n"
+    "    {rqm_peer_test, node(Gatherer)} ! {forked, node()},\n"
+    "    ok.\n"
+    "start_pool(Name) ->\n"
+    "    true = register(Name, spawn(fun() -> receive stop -> ok end end)),\n"
+    "    ok.\n".
+
+compile_source(Source) ->
+    {ok, Tokens, _} = erl_scan:string(Source),
+    Forms = [Form || Ts <- split_forms(Tokens, []), {ok, Form} <- [erl_parse:parse_form(Ts)]],
+    {ok, _, Bin} = compile:forms(Forms, []),
+    Bin.
+
+split_forms([], []) ->
+    [];
+split_forms([{dot, _} = Dot | Rest], Acc) ->
+    [lists:reverse([Dot | Acc]) | split_forms(Rest, [])];
+split_forms([T | Rest], Acc) ->
+    split_forms(Rest, [T | Acc]).
 
 %% A node that goes down after it reported still fails preparation, but the
 %% cleanup goes on waiting for the node still preparing, and cleans up its
