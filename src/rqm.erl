@@ -2053,32 +2053,40 @@ do_migration(ClassicQ, Gatherer, #migration_opts{migration_id = MigrationId} = O
     ok = rqm_gatherer:finish(Gatherer),
     Result.
 
-migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
-    % TODO could this be a function?
-    % CRITICAL: Check migration status before starting any work
+%% Whether work on a queue may start or go on: only while its migration is
+%% in_progress. Otherwise the reason it stops, by the migration's status.
+migration_abort_reason(MigrationId) ->
     case rqm_db:is_current_status(MigrationId, in_progress) of
-        false ->
-            % Check if migration was interrupted or rollback is pending
-            case rqm_db:get_migration_status_value(MigrationId) of
-                interrupted ->
-                    ?LOG_INFO("rqm: skipping migration for ~ts - migration interrupted", [
-                        rabbit_misc:rs(Resource)
-                    ]),
-                    {aborted, Resource, interrupted};
-                rollback_pending ->
-                    ?LOG_ERROR("rqm: aborting migration for ~ts - rollback pending", [
-                        rabbit_misc:rs(Resource)
-                    ]),
-                    {aborted, Resource, rollback_pending};
-                _ ->
-                    ?LOG_ERROR(
-                        "rqm: aborting migration for ~ts - overall migration no longer in progress",
-                        [rabbit_misc:rs(Resource)]
-                    ),
-                    {aborted, Resource, migration_stopped}
-            end;
         true ->
-            % Proceed with normal migration
+            proceed;
+        false ->
+            case rqm_db:get_migration_status_value(MigrationId) of
+                interrupted -> {aborted, interrupted};
+                rollback_pending -> {aborted, rollback_pending};
+                _ -> {aborted, migration_stopped}
+            end
+    end.
+
+%% No work starts on a queue unless its migration is still in_progress.
+migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
+    case migration_abort_reason(MigrationId) of
+        {aborted, interrupted} ->
+            ?LOG_INFO("rqm: skipping migration for ~ts - migration interrupted", [
+                rabbit_misc:rs(Resource)
+            ]),
+            {aborted, Resource, interrupted};
+        {aborted, rollback_pending} ->
+            ?LOG_ERROR("rqm: aborting migration for ~ts - rollback pending", [
+                rabbit_misc:rs(Resource)
+            ]),
+            {aborted, Resource, rollback_pending};
+        {aborted, migration_stopped} ->
+            ?LOG_ERROR(
+                "rqm: aborting migration for ~ts - overall migration no longer in progress",
+                [rabbit_misc:rs(Resource)]
+            ),
+            {aborted, Resource, migration_stopped};
+        proceed ->
             do_migration_work(ClassicQ, Resource, Opts)
     end.
 
@@ -2128,34 +2136,32 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             "rqm: worker starting for ~ts (migration ~s)",
             [rabbit_misc:rs(Resource), format_migration_id(MigrationId)]
         ),
-        % Double-check migration status inside the worker process
+        % Checked again: since migrate_queue/3 checked, this worker stored the
+        % queue's original metadata, read its message count and wrote its
+        % started record, and the migration can have been interrupted or
+        % failed meanwhile.
         _ =
             try
-                % TODO duplicated check, it seems
-                case rqm_db:is_current_status(MigrationId, in_progress) of
-                    false ->
-                        % Check if migration was interrupted or rollback is pending
-                        case rqm_db:get_migration_status_value(MigrationId) of
-                            interrupted ->
-                                ?LOG_INFO(
-                                    "rqm: skipping migration work for ~ts - migration interrupted",
-                                    [rabbit_misc:rs(Resource)]
-                                ),
-                                PPid ! {self(), Ref, {aborted, Resource, interrupted}};
-                            rollback_pending ->
-                                ?LOG_WARNING(
-                                    "rqm: aborting migration work for ~ts - rollback pending",
-                                    [rabbit_misc:rs(Resource)]
-                                ),
-                                PPid ! {self(), Ref, {aborted, Resource, rollback_pending}};
-                            _ ->
-                                ?LOG_WARNING(
-                                    "rqm: aborting migration work for ~ts - status changed during startup",
-                                    [rabbit_misc:rs(Resource)]
-                                ),
-                                PPid ! {self(), Ref, {aborted, Resource, migration_stopped}}
-                        end;
-                    true ->
+                case migration_abort_reason(MigrationId) of
+                    {aborted, interrupted} ->
+                        ?LOG_INFO(
+                            "rqm: skipping migration work for ~ts - migration interrupted",
+                            [rabbit_misc:rs(Resource)]
+                        ),
+                        PPid ! {self(), Ref, {aborted, Resource, interrupted}};
+                    {aborted, rollback_pending} ->
+                        ?LOG_WARNING(
+                            "rqm: aborting migration work for ~ts - rollback pending",
+                            [rabbit_misc:rs(Resource)]
+                        ),
+                        PPid ! {self(), Ref, {aborted, Resource, rollback_pending}};
+                    {aborted, migration_stopped} ->
+                        ?LOG_WARNING(
+                            "rqm: aborting migration work for ~ts - status changed during startup",
+                            [rabbit_misc:rs(Resource)]
+                        ),
+                        PPid ! {self(), Ref, {aborted, Resource, migration_stopped}};
+                    proceed ->
                         try
                             % Check for zero-message optimization
                             {ok, QuorumQ} =
