@@ -47,7 +47,7 @@ public class AuthorizationTest {
   private static final ObjectMapper mapper = new ObjectMapper();
   private static final List<String> failures = new ArrayList<>();
 
-  private static HttpClient http;
+  private static HttpClient.Builder httpBuilder;
   private static String apiBase;
   private static String adminUser;
   private static String adminPassword;
@@ -72,7 +72,7 @@ public class AuthorizationTest {
       if (topology.getSslContext() != null) {
         builder.sslContext(topology.getSslContext());
       }
-      http = builder.build();
+      httpBuilder = builder;
 
       logger.info("=== Phase 0: Cleanup ===");
       CleanupEnvironment.performCleanup(config);
@@ -282,9 +282,14 @@ public class AuthorizationTest {
         body == null
             ? HttpRequest.BodyPublishers.noBody()
             : HttpRequest.BodyPublishers.ofString(body);
-    HttpResponse<String> resp =
-        http.send(b.method(method, publisher).build(), HttpResponse.BodyHandlers.ofString());
-    return new Response(resp.statusCode(), resp.body());
+    // A new client, and so a new connection, for each request: the broker can send a 401 before
+    // it reads the request body, and a kept-alive connection reused after that can get no
+    // response at all (#332).
+    try (HttpClient http = httpBuilder.build()) {
+      HttpResponse<String> resp =
+          http.send(b.method(method, publisher).build(), HttpResponse.BodyHandlers.ofString());
+      return new Response(resp.statusCode(), resp.body());
+    }
   }
 
   private static int migrationCount() throws Exception {

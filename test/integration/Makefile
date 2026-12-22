@@ -31,7 +31,7 @@ run-example: compile
 	integration-end-to-end integration-interrupt integration-skip-unsuitable \
 	integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope \
 	integration-batch integration-empty-queue integration-already-quorum \
-	integration-allow-message-ttl integration-authorization
+	integration-allow-message-ttl integration-authorization integration-vhost-with-space
 
 rabbitmq-queue-migration-plugin: $(CURDIR)/docker/rabbitmq_queue_migration.ez
 
@@ -41,7 +41,7 @@ start-cluster: rabbitmq-queue-migration-plugin
 stop-cluster:
 	$(MAKE) -C $(CURDIR)/docker stop-cluster
 
-integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-authorization
+integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-authorization integration-vhost-with-space
 
 integration-end-to-end: package
 	java -jar $(JAR) end-to-end \
@@ -99,6 +99,17 @@ integration-allow-message-ttl: package
 
 integration-authorization: package
 	java -jar $(JAR) authorization-test \
+		--hostname=localhost \
+		--port=15672
+
+# A vhost whose name has a space must be encoded as %20 in API paths and
+# shovel URIs.
+integration-vhost-with-space: package
+	java -jar $(JAR) end-to-end \
+		--vhost='rqm vhost with space' \
+		--queue-count=10 \
+		--total-messages=400 \
+		--migration-timeout=300 \
 		--hostname=localhost \
 		--port=15672
 

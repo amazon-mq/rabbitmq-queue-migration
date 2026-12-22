@@ -50,7 +50,7 @@ This will:
 5. Validate each scenario's success
 6. Stop the cluster
 
-**Duration:** ~10-15 minutes for the full eleven-scenario run; the
+**Duration:** ~10-15 minutes for the full twelve-run suite; the
 `end-to-end` scenario alone is ~2-3 minutes.
 
 ## What Gets Tested
@@ -60,7 +60,8 @@ The `integration-test` target runs eleven scenarios against the same
 `skip-unsuitable-test`, `skip-multi-issue-test`,
 `unsynchronized-queue-test`, `migration-scope-test`, `batch-test`,
 `empty-queue-test`, `already-quorum-test`, `allow-message-ttl-test` and
-`authorization-test`. The phase breakdown below describes the
+`authorization-test`. It then runs `end-to-end` once more, smaller, in a
+vhost whose name contains a space (`integration-vhost-with-space`). The phase breakdown below describes the
 `end-to-end` scenario, which is the most thorough; the other
 scenarios reuse most of the same setup and validation but with
 narrower payloads or specific options.

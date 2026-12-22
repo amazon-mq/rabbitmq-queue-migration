@@ -164,7 +164,7 @@ public class QueueMigrationClient {
 
     logger.info("Starting queue migration for vhost '{}' with options: {}", vhost, requestBody);
 
-    String encodedVhost = URLEncoder.encode(vhost, StandardCharsets.UTF_8);
+    String encodedVhost = encodePathSegment(vhost);
     String endpoint = baseUrl + "/queue-migration/start/" + encodedVhost;
 
     logger.info("Building HTTP request to: {}", endpoint);
@@ -219,7 +219,7 @@ public class QueueMigrationClient {
     if (queueNames != null) {
       options.put("queue_names", queueNames);
     }
-    String encodedVhost = URLEncoder.encode(vhost, StandardCharsets.UTF_8);
+    String encodedVhost = encodePathSegment(vhost);
     HttpRequest request =
         HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + "/queue-migration/check/" + encodedVhost))
@@ -241,7 +241,7 @@ public class QueueMigrationClient {
    */
   public HttpResponse<String> postRawBody(String endpoint, String body)
       throws IOException, InterruptedException {
-    String encodedVhost = URLEncoder.encode(vhost, StandardCharsets.UTF_8);
+    String encodedVhost = encodePathSegment(vhost);
     HttpRequest request =
         HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + "/queue-migration/" + endpoint + "/" + encodedVhost))
@@ -410,12 +410,20 @@ public class QueueMigrationClient {
   }
 
   /**
+   * Percent-encodes a vhost name for a URL path. URLEncoder writes a space as "+", which the
+   * management API keeps as a literal "+" in a path, so a space becomes "%20" instead.
+   */
+  private static String encodePathSegment(String segment) {
+    return URLEncoder.encode(segment, StandardCharsets.UTF_8).replace("+", "%20");
+  }
+
+  /**
    * Return the `default_queue_type` of a virtual host as reported by the management API. The broker
    * reports the string "undefined" when no default queue type is set.
    */
   public String getVhostDefaultQueueType(String vhostName)
       throws IOException, InterruptedException {
-    String encodedVhost = URLEncoder.encode(vhostName, StandardCharsets.UTF_8);
+    String encodedVhost = encodePathSegment(vhostName);
     HttpRequest request =
         HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + "/vhosts/" + encodedVhost))
