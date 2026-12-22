@@ -7596,6 +7596,8 @@ guard_ignores_task_without_pool_test(_Config) ->
 
 %% A suspension that fails part way resumes the listeners it suspended,
 %% and only those, unless an earlier suspension still watches them (#296).
+%% A listener added since that earlier suspension is not watched by it, so
+%% it is resumed (#301).
 guard_undoes_partial_suspend_test(_Config) ->
     Guard = start_listener_guard(),
     try
@@ -7609,10 +7611,11 @@ guard_undoes_partial_suspend_test(_Config) ->
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1]} end),
         {ok, [l1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
-            {error, failed, [l2]}
+            {error, failed, [l1, l2]}
         end),
         Second = coordinator(),
         ?assertEqual({error, failed}, rqm_listener_guard:suspend({Second, migration_id(3)})),
+        assert_resumed([l2]),
         assert_not_resumed(),
         ok = stop_coordinator(First),
         assert_resumed([l1])
