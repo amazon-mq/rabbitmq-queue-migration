@@ -87,8 +87,10 @@
 -define(POOL_EXIT_GRACE_MS, 500).
 -else.
 %% How long a task stays counted after its pool exits without it starting.
-%% The pool's workers outlive it, so a task it already handed to one can
-%% still run: allow for a queue's full time budget ahead of it.
+%% This allowed for worker_pool, whose workers outlived it and could still
+%% run a task it had handed to one. rqm_pool loses the tasks still waiting
+%% when it exits, so the wait is now longer than needed; a task it had already
+%% started counts through its own process.
 -define(POOL_EXIT_GRACE_MS,
     (?QUEUE_MIGRATION_TIMEOUT_MS * ?QUEUE_MIGRATION_TIMEOUT_RETRIES + 600000)
 ).
@@ -201,7 +203,7 @@ submit(Pool, Fun) when is_function(Fun, 0) ->
     end.
 
 submit(Target, Queued, Fun) ->
-    worker_pool:submit_async(Target, fun() ->
+    rqm_pool:submit_async(Target, fun() ->
         %% The task runs whatever the guard does: a task that does not run
         %% never reports, and its migration would wait for it.
         Ticket = call({work_started, Queued}, undefined),

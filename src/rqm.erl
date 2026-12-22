@@ -3629,7 +3629,7 @@ quiesce_and_flush_node(VHost) ->
     {ok, EbsPreparationState}.
 
 submit_to_worker_pool(Fun) ->
-    ok = worker_pool:submit_async(rqm_config:worker_pool_name(), Fun).
+    ok = rqm_pool:submit_async(rqm_config:worker_pool_name(), Fun).
 
 %% The task counts as migration work on this node until it ends, so that the
 %% listener guard does not resume this node's listeners meanwhile (#285).

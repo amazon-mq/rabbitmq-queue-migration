@@ -226,7 +226,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### Worker Pool Architecture
 
-- **Pool Name**: `rqm_worker_pool`
+- **Pool Name**: `rqm_worker_pool`, an `rqm_pool` (#301): each task runs in a process of its own, started and monitored when one of the pool's slots is free, so a task cannot be lost before it starts. Task processes set `worker_pool_worker`, as RabbitMQ's `worker_pool` workers do, so `rabbit_mnesia:execute_mnesia_transaction/1` runs inline in them. On a shutdown the pool stops its running tasks (killing them after `TASK_SHUTDOWN_MS`); on a crash it leaves them running and loses the ones still waiting
 - **Dynamic Sizing**: Formula `min(schedulers, worker_pool_max())` caps pool at CPU core count
 - **Default Maximum**: 32 workers (allows large instances to fully utilize cores)
 - **Performance**: Testing shows optimal performance at scheduler count (2 workers on 2 vCPU = 2x speedup vs 1 worker)
@@ -359,7 +359,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `release/1` - Stop watching once the migration restored the listeners itself
 - `coordinator_done/1` - The failure path, and a restore that did not reach every node, tell each node that migration `{Coordinator, MigrationId}` has ended: the node resumes what it suspended for it once its own work ends, and refuses later suspensions and dispatches for it. If the node holds no suspension (one that raised part way, or a guard restarted), or no guard runs, it resumes every non-HTTP listener at once, unless draining. A suspension held for another live migration is left alone. It also stops counting tasks of an exited pool that have not started
 - `owns/1` - Whether the guard resumes, or has resumed, the suspension with a token; the late-preparation cleanup resumes a node itself only if not
-- `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches (`{error, no_pool}` if none runs), counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget (the pool's workers outlive it and may still run it), unless it starts
+- `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches (`{error, no_pool}` if none runs), counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget unless it starts, a wait kept from `worker_pool`, whose workers outlived it; `rqm_pool` loses the tasks still waiting when it exits
 - `work_begin/1`, `work_done/1` - Count a dispatch for `{Coordinator, MigrationId}`; `work_begin/1` refuses a dispatch for a migration whose coordinator is lost or has ended it. The resume waits until no work is counted
 
 **Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.

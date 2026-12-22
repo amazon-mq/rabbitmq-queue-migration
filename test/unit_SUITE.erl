@@ -186,6 +186,13 @@
     guard_drops_tasks_of_exited_pool_test/1,
     guard_counts_task_of_exited_pool_test/1,
     guard_submits_to_counted_pool_test/1,
+    pool_counts_task_until_it_ends_test/1,
+    pool_task_crash_ends_its_count_test/1,
+    pool_task_killed_ends_its_count_test/1,
+    pool_crash_drops_waiting_tasks_test/1,
+    pool_shutdown_ends_running_tasks_test/1,
+    watch_reports_stopped_rqm_pool_test/1,
+    plugin_supervisor_runs_rqm_pool_test/1,
     guard_keeps_partial_suspend_while_draining_test/1,
     suspend_each_reports_suspended_test/1,
     guard_drops_work_of_exited_process_test/1,
@@ -449,6 +456,7 @@
 all() ->
     [
         {group, listener_guard},
+        {group, worker_pool},
         {group, lost_node},
         {group, base64url_encoding},
         {group, base64url_decoding},
@@ -526,6 +534,15 @@ groups() ->
             restore_wait_stops_gatherer_on_error_test,
             restore_task_reports_exit_test,
             dispatch_failed_error_text_test
+        ]},
+        {worker_pool, [], [
+            pool_counts_task_until_it_ends_test,
+            pool_task_crash_ends_its_count_test,
+            pool_task_killed_ends_its_count_test,
+            pool_crash_drops_waiting_tasks_test,
+            pool_shutdown_ends_running_tasks_test,
+            watch_reports_stopped_rqm_pool_test,
+            plugin_supervisor_runs_rqm_pool_test
         ]},
         {listener_guard, [], [
             guard_resumes_when_coordinator_lost_test,
@@ -1008,6 +1025,7 @@ end_per_testcase(_TestCase, _Config) ->
     _ = persistent_term:erase(?START_FAILURE_KEY),
     _ = catch gen_server:stop(rqm_init_state),
     _ = catch exit(whereis(rqm_test_pool), kill),
+    _ = catch gen_server:stop(rqm_test_real_pool),
     _ = meck:unload(),
     application:unset_env(rabbitmq_queue_migration, snapshot_mode),
     application:unset_env(rabbitmq_queue_migration, ebs_volume_device),
@@ -3702,8 +3720,8 @@ run_node_selection(NodeBatchSize, Opts) ->
         Self ! {selected, queue_names(Queues)},
         {atomic, {ok, length(Queues)}}
     end),
-    ok = meck:new(worker_pool, [non_strict, no_link]),
-    ok = meck:expect(worker_pool, submit_async, fun(_, _) -> ok end),
+    ok = meck:new(rqm_pool, [passthrough, no_link]),
+    ok = meck:expect(rqm_pool, submit_async, fun(_, _) -> ok end),
     {ok, QueueCountGatherer} = rqm_gatherer:start_link(),
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(QueueCountGatherer),
@@ -7507,10 +7525,10 @@ guard_submits_to_counted_pool_test(_Config) ->
     Guard = start_listener_guard(),
     Pool = fake_pool(rqm_test_pool),
     try
-        ok = meck:new(worker_pool, [passthrough, no_link]),
+        ok = meck:new(rqm_pool, [passthrough, no_link]),
         ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
         _ = next_task(),
-        ?assert(meck:called(worker_pool, submit_async, [Pool, '_']))
+        ?assert(meck:called(rqm_pool, submit_async, [Pool, '_']))
     after
         stop_fake_pool(Pool),
         stop_listener_guard(Guard)
@@ -8580,9 +8598,9 @@ restore_wait_stops_gatherer_on_error_test(_Config) ->
 %% A restore task that exits reports an error, which fails the restore,
 %% rather than a value the wait does not know.
 restore_task_reports_exit_test(_Config) ->
-    ok = meck:new(worker_pool, [non_strict, no_link]),
+    ok = meck:new(rqm_pool, [passthrough, no_link]),
     Self = self(),
-    ok = meck:expect(worker_pool, submit_async, fun(_, Fun) ->
+    ok = meck:expect(rqm_pool, submit_async, fun(_, Fun) ->
         Self ! {task, Fun},
         ok
     end),
@@ -9307,3 +9325,185 @@ earlier_version_record(N, Status, CompletedAt, Error) ->
         error = Error,
         snapshots = []
     }.
+
+%% ---------------------------------------------------------------------------
+%% worker_pool group: rqm_pool with the real listener guard (#301)
+%% ---------------------------------------------------------------------------
+
+-define(REAL_POOL, rqm_test_real_pool).
+
+start_real_pool(Size) ->
+    {ok, Pid} = rqm_pool:start_link(?REAL_POOL, Size),
+    true = unlink(Pid),
+    Pid.
+
+%% Polls the guard's work count until it is N; the guard learns of a task's
+%% exit through a monitor, which is not ordered with the test's calls.
+await_work_count(N) ->
+    await_work_count(N, erlang:monotonic_time(millisecond) + 5000).
+
+await_work_count(N, Deadline) ->
+    case rqm_listener_guard:work_count() of
+        N ->
+            ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    timer:sleep(10),
+                    await_work_count(N, Deadline);
+                false ->
+                    ct:fail({work_count, Other, expected, N})
+            end
+    end.
+
+%% A task submitted through the guard to rqm_pool counts as this node's
+%% migration work while it runs, and stops counting when it ends.
+pool_counts_task_until_it_ends_test(_Config) ->
+    Guard = start_listener_guard(),
+    _ = start_real_pool(2),
+    try
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        Task =
+            receive
+                {started, P} -> P
+            after 5000 -> ct:fail(task_not_started)
+            end,
+        ok = await_work_count(1),
+        Task ! go,
+        ok = await_work_count(0)
+    after
+        ok = gen_server:stop(?REAL_POOL),
+        stop_listener_guard(Guard)
+    end.
+
+%% A task that crashes still ends its count, and the pool runs the next one.
+pool_task_crash_ends_its_count_test(_Config) ->
+    Guard = start_listener_guard(),
+    _ = start_real_pool(1),
+    Self = self(),
+    try
+        ok = rqm_listener_guard:submit(?REAL_POOL, fun() -> error(task_crashed) end),
+        ok = rqm_listener_guard:submit(?REAL_POOL, fun() -> Self ! second_ran end),
+        receive
+            second_ran -> ok
+        after 5000 -> ct:fail(second_task_not_run)
+        end,
+        ok = await_work_count(0)
+    after
+        ok = gen_server:stop(?REAL_POOL),
+        stop_listener_guard(Guard)
+    end.
+
+%% A running task killed by another process ends its count, and the task
+%% waiting behind it starts: nothing is lost while the pool stays up.
+pool_task_killed_ends_its_count_test(_Config) ->
+    Guard = start_listener_guard(),
+    _ = start_real_pool(1),
+    try
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        First =
+            receive
+                {started, P1} -> P1
+            after 5000 -> ct:fail(first_not_started)
+            end,
+        ok = await_work_count(2),
+        true = exit(First, kill),
+        Second =
+            receive
+                {started, P2} -> P2
+            after 5000 -> ct:fail(second_not_started)
+            end,
+        ok = await_work_count(1),
+        Second ! go,
+        ok = await_work_count(0)
+    after
+        ok = gen_server:stop(?REAL_POOL),
+        stop_listener_guard(Guard)
+    end.
+
+%% A crashed pool loses its waiting tasks: the guard stops counting them after
+%% its grace period, the running task keeps its count until it ends, and a pool
+%% started again runs new work at once.
+pool_crash_drops_waiting_tasks_test(_Config) ->
+    Guard = start_listener_guard(),
+    PoolPid = start_real_pool(1),
+    try
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        Running =
+            receive
+                {started, P} -> P
+            after 5000 -> ct:fail(task_not_started)
+            end,
+        PoolRef = erlang:monitor(process, PoolPid),
+        ok = rqm_pool:crash(?REAL_POOL),
+        receive
+            {'DOWN', PoolRef, process, PoolPid, _} -> ok
+        after 5000 -> ct:fail(pool_not_down)
+        end,
+        %% The waiting task is dropped; the running one still counts.
+        ok = await_work_count(1),
+        ?assertEqual(0, rqm_listener_guard:stranded_count()),
+        _ = start_real_pool(1),
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        Next =
+            receive
+                {started, N} -> N
+            after 5000 -> ct:fail(next_not_started)
+            end,
+        ok = await_work_count(2),
+        Running ! go,
+        Next ! go,
+        ok = await_work_count(0)
+    after
+        _ = catch gen_server:stop(?REAL_POOL),
+        stop_listener_guard(Guard)
+    end.
+
+%% A supervisor shutting the pool down ends its running tasks before it
+%% returns, and with them their count.
+pool_shutdown_ends_running_tasks_test(_Config) ->
+    Guard = start_listener_guard(),
+    {ok, Sup} = supervisor:start_link(rqm_pool_tests_sup, rqm_pool:child_spec(?REAL_POOL, 2)),
+    true = unlink(Sup),
+    try
+        ok = rqm_listener_guard:submit(?REAL_POOL, waiting_task()),
+        Task =
+            receive
+                {started, P} -> P
+            after 5000 -> ct:fail(task_not_started)
+            end,
+        ok = supervisor:terminate_child(Sup, ?REAL_POOL),
+        ?assertNot(is_process_alive(Task)),
+        ok = await_work_count(0)
+    after
+        exit(Sup, shutdown),
+        stop_listener_guard(Guard)
+    end.
+
+%% The node watch reports a node whose rqm_pool stops, as stop_app stops it.
+watch_reports_stopped_rqm_pool_test(_Config) ->
+    {ok, Pool} = rqm_pool:start_link(rqm_config:worker_pool_name(), 1),
+    true = unlink(Pool),
+    G = gatherer_with(1, []),
+    Watch = rqm:start_node_watch([G], [node()]),
+    try
+        ok = gen_server:stop(Pool, shutdown, 5000),
+        ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
+    after
+        rqm:stop_node_watch(Watch),
+        stop_gatherers([G])
+    end.
+
+%% The plugin supervisor's last child is rqm_pool, registered under the pool
+%% name the rest of the plugin uses, with a shutdown long enough for the
+%% pool's own wait for its tasks.
+plugin_supervisor_runs_rqm_pool_test(_Config) ->
+    {ok, {_Flags, Children}} = rqm_sup:init([]),
+    Pool = rqm_config:worker_pool_name(),
+    #{id := Id, start := Start, shutdown := Shutdown} = lists:last(Children),
+    ?assertEqual(Pool, Id),
+    ?assertMatch({rqm_pool, start_link, [Pool, Size]} when is_integer(Size), Start),
+    ?assert(Shutdown > rqm_pool:task_shutdown_ms()),
+    ?assertEqual([rqm_init_state, rqm_listener_guard, Pool], [maps:get(id, C) || C <- Children]).

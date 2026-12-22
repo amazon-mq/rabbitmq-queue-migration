@@ -10,12 +10,12 @@
 %%     and exposes the plugin's init status to callers (HTTP layer).
 %%   * rqm_listener_guard: gen_server that resumes this node's listeners
 %%     when the migration that suspended them loses its coordinator.
-%%   * worker_pool_sup: existing rabbit_common worker pool, used by the
-%%     migration runtime for parallel per-queue work.
+%%   * rqm_pool, registered as rqm_worker_pool: the bounded pool that runs
+%%     the migration's preparation, per-queue and restore tasks.
 %%
 %% Children are started in the order listed: rqm_init_state first (so its
 %% status is reachable as soon as possible), rqm_listener_guard before the
-%% worker pool, whose tasks report to it, and worker_pool_sup last. All are
+%% worker pool, whose tasks report to it, and the pool last. All are
 %% transient: a normal termination is not restarted, but a crash is.
 
 -module(rqm_sup).
@@ -54,16 +54,8 @@ init([]) ->
         type => worker,
         modules => [rqm_listener_guard]
     },
-    WorkerPool = #{
-        id => worker_pool_sup,
-        start =>
-            {worker_pool_sup, start_link, [
-                rqm_config:calculate_worker_pool_size(),
-                rqm_config:worker_pool_name()
-            ]},
-        restart => transient,
-        shutdown => infinity,
-        type => supervisor,
-        modules => [worker_pool_sup]
-    },
+    WorkerPool = rqm_pool:child_spec(
+        rqm_config:worker_pool_name(),
+        rqm_config:calculate_worker_pool_size()
+    ),
     {ok, {SupFlags, [InitState, ListenerGuard, WorkerPool]}}.
