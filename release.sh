@@ -370,6 +370,17 @@ cmd_publish() {
     release="$(find_release "$version")"
     local -r release
 
+    local -i release_count
+    release_count="$(jq -s length <<< "$release")"
+    local -r release_count
+
+    if (( release_count > 1 ))
+    then
+        log_error "$release_count GitHub releases have the tag $version; delete all but one, then run publish again:"
+        jq -r -s '.[] | "  \(if .draft then "draft" else "published" end) \"\(.name // "")\": \(.html_url)"' <<< "$release" >&2
+        exit 1
+    fi
+
     if [[ -z "$release" ]]
     then
         create_release "$version" "$ez"
@@ -382,14 +393,14 @@ cmd_publish() {
     fi
 }
 
-# Print the draft flag and notes of the GitHub release for tag $1 as JSON, or
-# nothing if there is none. The releases API lists drafts to users who can
+# Print the draft flag, notes, title and URL of each GitHub release for tag
+# $1 as one JSON object per release, or nothing if there is none. The releases API lists drafts to users who can
 # push to the repository.
 find_release() {
     local -r version="$1"
 
     gh api --paginate 'repos/{owner}/{repo}/releases' \
-        --jq ".[] | select(.tag_name == \"$version\") | {draft, body}"
+        --jq ".[] | select(.tag_name == \"$version\") | {draft, body, name, html_url}"
 }
 
 require_remote_tag() {
