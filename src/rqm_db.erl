@@ -11,6 +11,16 @@
 -include_lib("rabbit/include/amqqueue.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
+%% How a quorum queue's message count is read: each attempt waits this long
+%% for an answer, and a failed attempt is retried after a pause.
+-define(QUORUM_COUNT_TIMEOUT_MS, 5000).
+-define(QUORUM_COUNT_ATTEMPTS, 4).
+-ifdef(TEST).
+-define(QUORUM_COUNT_RETRY_MS, 0).
+-else.
+-define(QUORUM_COUNT_RETRY_MS, 1000).
+-endif.
+
 %% General queue operations
 -export([get_message_count/1]).
 
@@ -71,31 +81,12 @@ get_message_count(Queue) when ?amqqueue_is_quorum(Queue) ->
     QName = amqqueue:get_name(Queue),
     Leader = amqqueue:get_pid(Queue),
     {_, LeaderNode} = Leader,
-    CurrentNode = node(),
-    % Query leader directly via Raft
-    % Note: rabbit_fifo_client:stat returns {ok, Ready, ConsumerCount}
-    LeaderResult =
-        case rabbit_fifo_client:stat(Leader, 5000) of
-            {ok, Ready, _ConsumerCount} ->
-                {ok, Ready};
-            NotOk ->
-                NotOk
-        end,
-    LeaderCount =
-        case LeaderResult of
-            {ok, Count} -> Count;
-            _ -> undefined
-        end,
+    Count = quorum_message_count(QName, Leader, ?QUORUM_COUNT_ATTEMPTS),
     ?LOG_DEBUG(
         "rqm: get_message_count ~tp: current_node=~tp, leader_node=~tp, is_leader=~tp, leader_count=~tp",
-        [QName, CurrentNode, LeaderNode, CurrentNode =:= LeaderNode, LeaderCount]
+        [QName, node(), LeaderNode, node() =:= LeaderNode, Count]
     ),
-    % Use leader result for quorum queues
-    case LeaderResult of
-        {ok, _} -> LeaderResult;
-        % Fallback to 0 on error/timeout
-        _ -> {ok, 0}
-    end;
+    {ok, Count};
 get_message_count(Queue) when ?amqqueue_is_classic(Queue) ->
     case rabbit_amqqueue:info(Queue, [messages]) of
         [{messages, Count}] ->
@@ -111,6 +102,36 @@ get_message_count(Resource) when is_record(Resource, resource) ->
         {error, not_found} ->
             ?LOG_DEBUG("rqm: ~tp NOT FOUND", [?FUNCTION_NAME]),
             {ok, 0}
+    end.
+
+%% Counts the messages a shovel can move: ready, and checked out but not yet
+%% settled, such as those a shovel has taken and not acknowledged (#322).
+%% Messages held for at-least-once dead lettering are left out, as no shovel
+%% moves them. A failed read is retried with the queue's current leader, which
+%% can have changed since the caller read its record, and raises if it keeps
+%% failing, because a count read as 0 could let a source that still holds
+%% messages be deleted.
+quorum_message_count(QName, Leader, AttemptsLeft) ->
+    case ra:local_query(Leader, fun shovel_movable_count/1, ?QUORUM_COUNT_TIMEOUT_MS) of
+        {ok, {_, Count}, _} when is_integer(Count) ->
+            Count;
+        Error when AttemptsLeft > 1 ->
+            ?LOG_DEBUG("rqm: could not read the message count of ~ts, retrying: ~tp", [
+                rabbit_misc:rs(QName), Error
+            ]),
+            timer:sleep(?QUORUM_COUNT_RETRY_MS),
+            quorum_message_count(QName, current_leader(QName, Leader), AttemptsLeft - 1);
+        Error ->
+            erlang:error({message_count_unavailable, QName, Error})
+    end.
+
+shovel_movable_count(State) ->
+    rabbit_fifo:query_messages_ready(State) + rabbit_fifo:query_messages_checked_out(State).
+
+current_leader(QName, Leader) ->
+    case rabbit_amqqueue:lookup(QName) of
+        {ok, Q} -> amqqueue:get_pid(Q);
+        {error, not_found} -> Leader
     end.
 
 %% Migration record operations

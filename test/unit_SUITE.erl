@@ -68,6 +68,10 @@
     restore_wait_raises_on_error_test/1,
     end_migration_resumes_through_guard_test/1,
     node_lost_error_text_test/1,
+    quorum_count_includes_checked_out_test/1,
+    quorum_count_read_retried_test/1,
+    quorum_count_retry_uses_current_leader_test/1,
+    quorum_count_read_failure_raises_test/1,
     all/0,
     groups/0,
     init_per_suite/1,
@@ -476,6 +480,7 @@ all() ->
         {group, http_authorization},
         {group, cors_preflight},
         {group, shovel_verification},
+        {group, quorum_message_count},
         {group, eligible_queue_count},
         {group, migration_queue_scope},
         {group, queue_count_limit},
@@ -754,6 +759,12 @@ groups() ->
             cors_preflight_answers_every_route_test
         ]},
         %% Not parallel: meck replaces modules node-wide.
+        {quorum_message_count, [], [
+            quorum_count_includes_checked_out_test,
+            quorum_count_read_retried_test,
+            quorum_count_retry_uses_current_leader_test,
+            quorum_count_read_failure_raises_test
+        ]},
         {shovel_verification, [], [
             verify_started_accepts_starting_shovel_test,
             verify_started_accepts_running_shovel_test,
@@ -9559,3 +9570,70 @@ plugin_supervisor_runs_rqm_pool_test(_Config) ->
     [#{start := TasksStart, type := supervisor}, #{start := Start}] = lists:nthtail(2, Children),
     ?assertEqual({rqm_pool_task_sup, start_link, [Tasks]}, TasksStart),
     ?assertMatch({rqm_pool, start_link, [Pool, Size]} when is_integer(Size), Start).
+
+%% =============================================================================
+%% Quorum queue message counts (#322)
+%% =============================================================================
+
+quorum_queue_for_count() ->
+    QName = rabbit_misc:r(<<"/">>, queue, <<"tmp_q">>),
+    Q0 = amqqueue:new(QName, none, true, false, none, [], <<"/">>, #{}, rabbit_quorum_queue),
+    amqqueue:set_pid(Q0, {'%2F_tmp_q', node()}).
+
+%% The count is ready plus checked out, not only ready, and leaves out
+%% messages held for at-least-once dead lettering.
+quorum_count_includes_checked_out_test(_Config) ->
+    ok = meck:new(rabbit_fifo, [no_link, non_strict]),
+    ok = meck:expect(rabbit_fifo, query_messages_ready, 1, 4),
+    ok = meck:expect(rabbit_fifo, query_messages_checked_out, 1, 3),
+    ok = meck:new(ra, [no_link, passthrough]),
+    ok = meck:expect(ra, local_query, fun(_, Fun, _) ->
+        {ok, {{1, 1}, Fun(fifo_state)}, {'%2F_tmp_q', node()}}
+    end),
+    ?assertEqual({ok, 7}, rqm_db:get_message_count(quorum_queue_for_count())).
+
+%% A failed read is retried rather than read as 0.
+quorum_count_read_retried_test(_Config) ->
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
+    ok = meck:new(ra, [no_link, passthrough]),
+    ok = meck:expect(
+        ra,
+        local_query,
+        3,
+        meck:seq([
+            {timeout, {'%2F_tmp_q', node()}},
+            {error, noproc},
+            {ok, {{1, 1}, 5}, {'%2F_tmp_q', node()}}
+        ])
+    ),
+    ?assertEqual({ok, 5}, rqm_db:get_message_count(quorum_queue_for_count())),
+    ?assertEqual(3, meck:num_calls(ra, local_query, '_')).
+
+%% A retry asks the queue's current leader, which can have changed since the
+%% caller read the queue's record.
+quorum_count_retry_uses_current_leader_test(_Config) ->
+    Moved = {'%2F_tmp_q', 'rabbit@elsewhere'},
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun(_) ->
+        {ok, amqqueue:set_pid(quorum_queue_for_count(), Moved)}
+    end),
+    ok = meck:new(ra, [no_link, passthrough]),
+    ok = meck:expect(ra, local_query, fun
+        (L, _, _) when L =:= Moved -> {ok, {{1, 1}, 2}, Moved};
+        (_, _, _) -> {error, noproc}
+    end),
+    ?assertEqual({ok, 2}, rqm_db:get_message_count(quorum_queue_for_count())),
+    ?assert(meck:called(ra, local_query, [Moved, '_', '_'])).
+
+%% A read that keeps failing raises instead of reporting an empty queue.
+quorum_count_read_failure_raises_test(_Config) ->
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
+    ok = meck:new(ra, [no_link, passthrough]),
+    ok = meck:expect(ra, local_query, 3, {timeout, {'%2F_tmp_q', node()}}),
+    ?assertError(
+        {message_count_unavailable, #resource{name = <<"tmp_q">>}, {timeout, _}},
+        rqm_db:get_message_count(quorum_queue_for_count())
+    ),
+    ?assertEqual(4, meck:num_calls(ra, local_query, '_')).
