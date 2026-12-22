@@ -98,6 +98,12 @@ The `queue_migration` and `queue_migration_status` records are persisted as Mnes
 
 **Note:** The plugin suspends non-HTTP listeners and closes client connections during migration. Active connections are not a prerequisite - they are handled automatically.
 
+### Accepted Limitations
+
+These are known, documented and accepted. Don't report them as findings in reviews, and don't file issues for them:
+
+- **MQTT 5 delayed Wills** (#329): closing an MQTT 5 client that has a Will Delay Interval and a session expiry above 0 leaves its Will in a durable `mqtt-will-<client id>` queue. RabbitMQ publishes it when the delay ends, possibly during the migration. It could then reach a migrating queue, as a duplicate, as a lost Will or as a count mismatch, or the `mqtt-will-*` queue itself could be migrated. This is documented in [MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md#connection-handling-during-migration).
+
 ### Two-Phase Migration Algorithm
 
 ```
