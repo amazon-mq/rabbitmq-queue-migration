@@ -340,7 +340,9 @@ handle_check_no_rollback_pending({error, {Unresolved, _}} = Error, _Opts) when
     Unresolved =:= rollback_pending; Unresolved =:= orphaned_in_progress
 ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
-    Error.
+    Error;
+handle_check_no_rollback_pending({error, {plugin_not_ready_on_nodes, _}} = Error, Opts) ->
+    handle_check_plugin_ready_on_all_nodes(Error, Opts).
 
 handle_check_relaxed_checks_setting({ok, enabled}, Opts) ->
     pre_migration_validation(balanced_queue_leaders, Opts);
@@ -494,9 +496,17 @@ handle_check_snapshot_permitted(
 %% cannot reach, so check again that every node is still up: the migration
 %% needs each node it is given.
 handle_recheck_cluster_partitions({ok, Nodes}, Opts) ->
-    {ok, Nodes, Opts};
+    handle_recheck_plugin_ready(rqm_checks:check_plugin_ready_on_all_nodes(), Nodes, Opts);
 handle_recheck_cluster_partitions({error, _} = Error, Opts) ->
     handle_check_cluster_partitions(Error, Opts).
+
+%% A node restarted during the snapshot checks can be running and connected
+%% while its plugin is not ready, so check that again too, before
+%% preparation disconnects any client (#386).
+handle_recheck_plugin_ready(ok, Nodes, Opts) ->
+    {ok, Nodes, Opts};
+handle_recheck_plugin_ready({error, _} = Error, _Nodes, Opts) ->
+    handle_check_plugin_ready_on_all_nodes(Error, Opts).
 
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
     handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes);
@@ -3067,24 +3077,35 @@ get_rollback_pending_migration_json() ->
 %% restored from its snapshots. MigrationId is the id as
 %% get_rollback_pending_migration_json/0 and the HTTP API return it. Applies
 %% the same rule as the HTTP status endpoint (end_rollback/2), so a repeat
-%% returns {ok, unchanged}.
+%% returns {ok, unchanged}. Like the HTTP API, which answers 503 then, it
+%% changes nothing while the plugin on this node is not ready, whose tables
+%% may not be loaded (#400).
 -spec mark_rollback_completed(binary()) ->
     {ok, changed | unchanged}
-    | {error, not_found | invalid_migration_id | {conflict, migration_status()}}.
+    | {error,
+        not_found
+        | invalid_migration_id
+        | {conflict, migration_status()}
+        | {plugin_not_ready, initializing | failed | unavailable}}.
 mark_rollback_completed(MigrationIdUrlEncoded) ->
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
-            case end_rollback(MigrationId, rollback_completed) of
-                {ok, Change, _Migration} ->
-                    {ok, Change};
-                {error, not_found} ->
-                    {error, not_found};
-                {error, {conflict, Status, _Running}} ->
-                    {error, {conflict, Status}}
-            end;
+            mark_rollback_completed_when_ready(MigrationId, rqm_checks:local_plugin_status());
         error ->
             {error, invalid_migration_id}
     end.
+
+mark_rollback_completed_when_ready(MigrationId, ready) ->
+    case end_rollback(MigrationId, rollback_completed) of
+        {ok, Change, _Migration} ->
+            {ok, Change};
+        {error, not_found} ->
+            {error, not_found};
+        {error, {conflict, Status, _Running}} ->
+            {error, {conflict, Status}}
+    end;
+mark_rollback_completed_when_ready(_MigrationId, Status) ->
+    {error, {plugin_not_ready, Status}}.
 
 %% @doc End a migration's pending rollback by marking it To. The HTTP status
 %% endpoint and mark_rollback_completed/1 both call this, so they apply one

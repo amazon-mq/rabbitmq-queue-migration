@@ -335,8 +335,11 @@ build_status_detail(#state{
             undefined -> Base;
             _ -> Base#{failed_at => format_ts(Failed)}
         end,
+    %% rqm_mgmt:service_available/2 sends this body before the caller is
+    %% authorised, so it points to the broker log, which has the setup
+    %% error, rather than carrying the error itself (#388).
     case S =:= failed andalso Err =/= undefined of
-        true -> Base1#{error => format_error(Err)};
+        true -> Base1#{error => setup_failed_error()};
         false -> Base1
     end.
 
@@ -348,5 +351,9 @@ format_ts(Millis) when is_integer(Millis) ->
         )
     ).
 
-format_error(Reason) ->
-    rqm_util:unicode_format("~tp", [Reason]).
+setup_failed_error() ->
+    rqm_util:unicode_format(
+        "Table setup failed; the broker log has the last error, in an "
+        "'rqm: schema setup failed after ~b attempts' entry",
+        [?INIT_RETRY_ATTEMPTS]
+    ).

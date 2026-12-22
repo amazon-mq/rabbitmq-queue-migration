@@ -29,6 +29,7 @@
     check_cluster_partitions/0,
     orphans_detectable/1,
     check_plugin_ready_on_all_nodes/0,
+    local_plugin_status/0,
     check_snapshot_permitted_on_all_nodes/0,
     format_snapshot_not_permitted_error/1,
     format_data_volume_not_found_error/1,
@@ -176,11 +177,24 @@ check_khepri_disabled() ->
 %% migration holds the lock. These are reported, as
 %% {orphaned_in_progress, Migrations}, only when no migration is
 %% rollback_pending.
+%%
+%% It reads the plugin's tables, which may not exist or be loaded while the
+%% plugin on this node is not ready, so it reports that first, as
+%% check_plugin_ready_on_all_nodes/0 does, rather than raising (#387).
 -type unresolved_migration() :: {term(), rabbit_types:vhost(), boolean()}.
 -spec check_no_rollback_pending(boolean()) ->
     ok
-    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}.
+    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending(LockHeld) ->
+    case ?MODULE:local_plugin_status() of
+        ready ->
+            check_no_unresolved_migration(LockHeld);
+        Status ->
+            {error, {plugin_not_ready_on_nodes, [{node(), Status}]}}
+    end.
+
+check_no_unresolved_migration(LockHeld) ->
     case rqm_db:get_rollback_pending_migrations() of
         [] ->
             check_no_orphaned_in_progress(LockHeld);
@@ -191,7 +205,8 @@ check_no_rollback_pending(LockHeld) ->
 %% For callers that do not hold the migration lock, such as /check.
 -spec check_no_rollback_pending() ->
     ok
-    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}.
+    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending() ->
     check_no_rollback_pending(false).
 
@@ -898,12 +913,24 @@ check_plugin_ready_on_all_nodes() ->
         _ -> {error, {plugin_not_ready_on_nodes, BadNodes}}
     end.
 
-%% The local init-state server may not be running, before the plugin has
-%% started it or after it stops, or, when the plugin failed to start at
-%% broker boot, until the plugin is disabled and enabled (#341). Report that
-%% as rqm_mgmt:service_available/2 does: `failed' after a failed start,
-%% `unavailable' otherwise.
 plugin_status_on(Node) when Node =:= node() ->
+    local_plugin_status();
+plugin_status_on(Node) ->
+    try
+        erpc:call(Node, rqm_init_state, status, [], 5000)
+    catch
+        error:{erpc, Reason} -> {rpc_error, Reason};
+        Class:Reason -> {rpc_error, {Class, Reason}}
+    end.
+
+%% @doc The plugin's state on this node, without raising. The local
+%% init-state server may not be running, before the plugin has started it or
+%% after it stops, or, when the plugin failed to start at broker boot, until
+%% the plugin is disabled and enabled (#341). Report that as
+%% rqm_mgmt:service_available/2 does: `failed' after a failed start,
+%% `unavailable' otherwise.
+-spec local_plugin_status() -> initializing | ready | failed | unavailable.
+local_plugin_status() ->
     try
         rqm_init_state:status()
     catch
@@ -914,13 +941,6 @@ plugin_status_on(Node) when Node =:= node() ->
                 undefined -> unavailable;
                 _ -> failed
             end
-    end;
-plugin_status_on(Node) ->
-    try
-        erpc:call(Node, rqm_init_state, status, [], 5000)
-    catch
-        error:{erpc, Reason} -> {rpc_error, Reason};
-        Class:Reason -> {rpc_error, {Class, Reason}}
     end.
 
 %% @doc Check, on every running node, that EC2 does not refuse the node's

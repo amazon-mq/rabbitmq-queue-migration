@@ -31,6 +31,7 @@
     earlier_version_fix_second_boot_test/1,
     earlier_version_fix_concurrent_test/1,
     init_state_runs_earlier_version_fix_test/1,
+    init_state_failed_body_hides_setup_error_test/1,
     earlier_version_fix_failed_can_end_rollback_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
@@ -95,6 +96,8 @@
     snapshot_in_progress_check_runs_after_cheap_steps_test/1,
     snapshot_in_progress_checked_on_every_node_test/1,
     node_lost_during_dry_run_refuses_start_test/1,
+    plugin_not_ready_after_dry_run_refuses_start_test/1,
+    start_refused_while_local_plugin_not_ready_test/1,
     start_holds_lock_until_migration_has_it_test/1,
     start_waits_out_a_status_read_test/1,
     start_refused_when_migration_fails_before_record_test/1,
@@ -431,6 +434,8 @@
     rollback_pending_advice_follows_recorded_snapshots_test/1,
     rollback_completed_after_pending_test/1,
     mark_rollback_completed_test/1,
+    mark_rollback_completed_while_not_ready_test/1,
+    no_rollback_pending_while_not_ready_test/1,
     count_update_waits_for_other_writer_test/1,
     snapshots_update_keeps_status_test/1,
     rollback_pending_failure_returns_error_test/1,
@@ -836,6 +841,8 @@ groups() ->
             snapshot_in_progress_check_runs_after_cheap_steps_test,
             snapshot_in_progress_checked_on_every_node_test,
             node_lost_during_dry_run_refuses_start_test,
+            plugin_not_ready_after_dry_run_refuses_start_test,
+            start_refused_while_local_plugin_not_ready_test,
             start_holds_lock_until_migration_has_it_test,
             start_waits_out_a_status_read_test,
             start_refused_when_migration_fails_before_record_test,
@@ -900,6 +907,7 @@ groups() ->
             earlier_version_fix_second_boot_test,
             earlier_version_fix_concurrent_test,
             init_state_runs_earlier_version_fix_test,
+            init_state_failed_body_hides_setup_error_test,
             earlier_version_fix_failed_can_end_rollback_test,
             init_state_creates_marker_table_when_cluster_whole_test
         ]},
@@ -915,6 +923,8 @@ groups() ->
             orphaned_migration_detail_test,
             status_endpoint_marks_rollback_test,
             mark_rollback_completed_test,
+            mark_rollback_completed_while_not_ready_test,
+            no_rollback_pending_while_not_ready_test,
             rollback_pending_advice_follows_recorded_snapshots_test,
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
@@ -6141,6 +6151,29 @@ node_lost_during_dry_run_refuses_start_test(_Config) ->
     ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
     ?assertEqual(2, meck:num_calls(rqm_checks, check_cluster_partitions, 0)).
 
+%% A node restarted during the dry run can be up and connected with its
+%% plugin not ready, so readiness is checked again with the cluster after it,
+%% before preparation disconnects any client (#386).
+plugin_not_ready_after_dry_run_refuses_start_test(_Config) ->
+    mock_validation_chain(),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), initializing}]}},
+    ok = meck:expect(
+        rqm_checks, check_plugin_ready_on_all_nodes, 0, meck:seq([ok, NotReady])
+    ),
+    ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    ?assertEqual(2, meck:num_calls(rqm_checks, check_plugin_ready_on_all_nodes, 0)).
+
+%% While the plugin on this node is not ready, the rollback check, which
+%% reads the plugin's tables, refuses the start with the readiness error
+%% instead of raising (#387).
+start_refused_while_local_plugin_not_ready_test(_Config) ->
+    mock_validation_chain(),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, NotReady),
+    ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
+    ?assertEqual(0, meck:num_calls(rqm_checks, check_relaxed_checks_setting, 0)).
+
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
@@ -6159,6 +6192,12 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end).
+
+%% The plugin's state on this node, as rqm_checks:local_plugin_status/0
+%% reports it.
+mock_local_plugin_status(Status) ->
+    ok = meck:new(rqm_checks, [passthrough, no_link]),
+    meck:expect(rqm_checks, local_plugin_status, 0, Status).
 
 %% Holds the migration lock as a running migration does, until killed.
 hold_migration_lock() ->
@@ -6447,6 +6486,7 @@ rollback_skipped_ends_rollback_pending_test(_Config) ->
 %% A start is refused while any migration is rollback_pending, and allowed
 %% again once that migration's rollback is completed or skipped.
 rollback_pending_blocks_start_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
     {atomic, ok} = mnesia:clear_table(queue_migration),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
     Restored = new_migration(blocks_restored),
@@ -6482,6 +6522,7 @@ rollback_pending_blocks_start_test(_Config) ->
 %% and told which; /check, which does not hold it, reports it only while no
 %% migration runs. Rollback_pending migrations are reported first (#246).
 orphaned_in_progress_blocks_start_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
     {atomic, ok} = mnesia:clear_table(queue_migration),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
@@ -6645,6 +6686,7 @@ status_endpoint_marks_rollback_test(_Config) ->
 %% rqm:mark_rollback_completed/1, for rabbitmqctl eval, applies the same rule
 %% as the status endpoint and takes the id as the HTTP API returns it.
 mark_rollback_completed_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, migration_running, 0, false),
     Mark = fun(Id) -> rqm:mark_rollback_completed(rqm_util:format_migration_id(Id)) end,
@@ -6704,7 +6746,32 @@ rollback_pending_error_names_migration_test(_Config) ->
 %% The advice follows each migration's recorded snapshots, not the current
 %% snapshot mode: a migration that ran in mode none gets no restore advice in
 %% mode ebs, and one with an EBS snapshot does.
+%% While the plugin on this node is not ready, its tables may not be loaded,
+%% so mark_rollback_completed/1 changes nothing and says why (#400).
+mark_rollback_completed_while_not_ready_test(_Config) ->
+    ok = mock_local_plugin_status(initializing),
+    Pending = real_id_migration('mark_not_ready@host'),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
+    ?assertEqual(
+        {error, {plugin_not_ready, initializing}},
+        rqm:mark_rollback_completed(rqm_util:format_migration_id(Pending))
+    ),
+    ?assertEqual(rollback_pending, migration_status(Pending)),
+    ?assertEqual({error, invalid_migration_id}, rqm:mark_rollback_completed(<<"not-an-id">>)).
+
+%% The rollback check reports a plugin that is not ready on this node rather
+%% than reading tables that may not be loaded (#387).
+no_rollback_pending_while_not_ready_test(_Config) ->
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    ok = mock_local_plugin_status(failed),
+    Pending = new_migration(not_ready_pending),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
+    NotReady = {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
+    ?assertEqual(NotReady, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(NotReady, rqm_checks:check_no_rollback_pending(true)).
+
 rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
     {atomic, ok} = mnesia:clear_table(queue_migration),
     application:set_env(rabbitmq_queue_migration, snapshot_mode, ebs),
     Has = fun(M, Part) -> binary:match(M, Part) =/= nomatch end,
@@ -9066,6 +9133,37 @@ init_state_runs_earlier_version_fix_test(_Config) ->
         ok = gen_server:stop(Pid)
     end.
 
+%% Once setup has failed every attempt, the status detail, which the HTTP API
+%% sends before the caller is authorised, points to the broker log instead of
+%% carrying the setup error (#388).
+init_state_failed_body_hides_setup_error_test(_Config) ->
+    ok = meck:new(rabbit_table, [no_link]),
+    ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
+    ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
+    ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:new(rabbit_mnesia, [no_link]),
+    ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> [node()] end),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
+        {error, {internal_detail, 'rabbit@hidden-host'}}
+    end),
+    {ok, Pid} = rqm_init_state:start_link(),
+    try
+        %% start_link/0 runs the first attempt; run the rest, then the one
+        %% that finds the budget spent.
+        _ = [rqm_init_state ! attempt || _ <- lists:seq(1, 10)],
+        ?assertEqual(failed, rqm_init_state:status()),
+        {ok, {not_ready, Detail}} = rqm_init_state:status_detail(),
+        #{error := Error} = Detail,
+        ?assertEqual(nomatch, binary:match(Error, <<"hidden-host">>)),
+        ?assertNotEqual(nomatch, binary:match(Error, <<"broker log">>))
+    after
+        true = unlink(Pid),
+        ok = gen_server:stop(Pid)
+    end.
+
 %% The marker table is not created while a cluster node is down or
 %% partitioned: the attempt fails, nothing is created, and the next attempt
 %% creates it once the cluster is whole.
@@ -9106,6 +9204,7 @@ init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
 %% operator can still mark it rollback_completed, or rollback_skipped; any
 %% other failed migration is finished, and gets 409.
 earlier_version_fix_failed_can_end_rollback_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
     ok = clear_earlier_version_fix_tables(),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
     ok = meck:expect(cowboy_req, read_body, fun(#{body := B} = R) -> {ok, B, R} end),

@@ -12,7 +12,7 @@ The validation chain is implemented as a series of recursive function calls. Eac
 
 1. `shovel_plugin` - Check rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 2. `khepri_disabled` - Check Khepri database disabled
-3. `no_rollback_pending` - Check no earlier migration, in any vhost, is `rollback_pending`, or left `in_progress` while no migration is running (#246). Restoring the cluster from that migration's snapshots would undo a later migration, so it must first be marked `rollback_completed` or `rollback_skipped`
+3. `no_rollback_pending` - Check no earlier migration, in any vhost, is `rollback_pending`, or left `in_progress` while no migration is running (#246). Restoring the cluster from that migration's snapshots would undo a later migration, so it must first be marked `rollback_completed` or `rollback_skipped`. It reads the plugin's tables, so while the plugin on the checking node is not `ready` it fails with `plugin_not_ready_on_nodes` for that node instead (#387)
 4. `relaxed_checks_setting` - Check quorum queue relaxed checks enabled
 5. `balanced_queue_leaders` - Check queue leaders balanced across nodes
 6. `queue_synchronization` - Check all mirrors synchronized
@@ -46,7 +46,7 @@ given.
 
 The `eligible_queue_count` check is ONLY called by `cluster_partitions`, near the end of the chain, and on success its handler runs `snapshot_not_in_progress` and then the last step, `snapshot_permitted`. The chain never starts a migration, in either mode:
 
-- Returns `{ok, Nodes, Opts}` if eligible queues exist, the snapshot dry run passes, and `cluster_partitions`, run again after the dry run, still finds every node up, with the validated options (including the `unsuitable_queues` found)
+- Returns `{ok, Nodes, Opts}` if eligible queues exist, the snapshot dry run passes, and `cluster_partitions` and `plugin_ready_on_all_nodes`, run again after the dry run, still find every node up and its plugin ready (#386), with the validated options (including the `unsuitable_queues` found)
 - Returns `{error, no_eligible_queues}` if none; with `queue_names`, `{error, no_matching_queues}` if no named queue exists, or `{error, unsuitable_named_queues}` if every named queue is unsuitable
 - Returns `{error, too_many_queues}` if the run would migrate more than `max_queues_for_migration` queues
 - Returns `{error, {snapshot_in_progress, _}}` if a node's data volume has a snapshot in progress
@@ -92,7 +92,8 @@ handle_check_snapshot_not_in_progress({error, _} = Error, _Nodes, _Opts) ->
     Error.
 
 % Terminal result, the same in both modes. The snapshot checks can take up
-% to 30 s each, so cluster_partitions runs again and its nodes are returned.
+% to 30 s each, so cluster_partitions runs again, then plugin_ready_on_all_nodes
+% (#386), and the nodes are returned.
 handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
     handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted({error, _} = Error, _Nodes, _Opts) ->
