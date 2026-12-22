@@ -7555,9 +7555,12 @@ lost_node_fails_preparation_wait_test(_Config) ->
 
 %% A node that goes down while the coordinator waits for its preparation result
 %% fails the start with node_down, through pre_migration_preparation and its
-%% node watch, and the migration lock is released (#289). The node is a peer
-%% bound to 127.0.0.1, with a stand-in rqm whose preparation forks and never
-%% reports, and a stand-in worker pool.
+%% node watch, and the migration lock is released (#289). The other node is a
+%% peer bound to 127.0.0.1, with a stand-in rqm whose preparation forks and
+%% never reports, and a stand-in worker pool. This node prepares at once. As in
+%% a start, the lock is taken on both nodes, so the preparation cleanup holds it
+%% on this node too: the status shows that the cleanup ended, rather than
+%% waiting, with the lock, for the lost node.
 peer_lost_during_preparation_test(_Config) ->
     {ok, Peer, Other} = peer:start_link(#{
         name => peer:random_name(rqm_lost_peer),
@@ -7576,17 +7579,29 @@ peer_lost_during_preparation_test(_Config) ->
             rqm, "rqm.erl", compile_source(peer_preparation_stand_in())
         ]),
         ok = erpc:call(Other, rqm, start_pool, [rqm_config:worker_pool_name()]),
+        %% Loaded now, so that the peer's dispatch, which has a second under
+        %% TEST, does not load them from disk.
+        [
+            {module, M} = erpc:call(Other, code, ensure_loaded, [M])
+         || M <- [rqm_gatherer, gen_server2]
+        ],
         true = register(rqm_peer_test, self()),
+        _ = fake_pool(rqm_config:worker_pool_name()),
+        ok = meck:new(rqm, [passthrough, no_link]),
+        ok = meck:expect(rqm, start_migration_preparation_on_node, fun(Gatherer, _, _) ->
+            ok = rqm_gatherer:fork(Gatherer),
+            ok = rqm_gatherer:in(Gatherer, {ok, #{node() => #{ebs_snapshot_state => <<"none">>}}}),
+            ok = rqm_gatherer:finish(Gatherer)
+        end),
+        Nodes = [node(), Other],
         {LockId, _} = test_lock(),
         {Coordinator, MRef} = spawn_monitor(fun() ->
-            true = global:set_lock(LockId, [node()]),
+            true = global:set_lock(LockId, Nodes),
             Result =
                 try
-                    catch rqm:pre_migration_preparation(
-                        LockId, [Other], <<"/">>, <<"peer-lost">>
-                    )
+                    catch rqm:pre_migration_preparation(LockId, Nodes, <<"/">>, <<"peer-lost">>)
                 after
-                    global:del_lock(LockId, [node()])
+                    global:del_lock(LockId, Nodes)
                 end,
             exit({result, Result})
         end),
@@ -7604,6 +7619,7 @@ peer_lost_during_preparation_test(_Config) ->
         end,
         ok = wait_until_status(not_running, 50)
     after
+        catch exit(whereis(rqm_config:worker_pool_name()), kill),
         catch unregister(rqm_peer_test),
         catch peer:stop(Peer)
     end.
