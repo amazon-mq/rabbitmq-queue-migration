@@ -14,7 +14,12 @@ set -o pipefail
 
 data_dir=''
 snapshot_file=''
+staging_dir=''
 declare -i force=0
+
+# A file rabbit:data_dir() always holds, so its presence tells a node's data
+# directory apart from a directory that holds several nodes.
+declare -r node_marker='cluster_nodes.config'
 
 show_usage() {
     cat << EOF
@@ -32,7 +37,11 @@ Options:
 
 The snapshot archive holds the contents of one node's data directory, so
 --data-dir must be that node's data directory, not a directory that holds
-several nodes. Its contents are deleted before the archive is extracted.
+several nodes: the script refuses a directory, or an archive, without that
+node's $node_marker. The archive is first extracted into a temporary
+directory inside the data directory, so its volume needs room for both the
+current content and the extracted archive. Only when that succeeds is the
+data directory's content, hidden files included, replaced with it.
 
 Example:
   $0 \\
@@ -52,6 +61,13 @@ log_info() {
 
 log_error() {
     echo "[$(date '+%H:%M:%S')] ERROR: $1" >&2
+}
+
+remove_staging_dir() {
+    if [[ -n "$staging_dir" ]]
+    then
+        rm -rf -- "$staging_dir"
+    fi
 }
 
 while (( $# > 0 ))
@@ -117,11 +133,32 @@ then
     exit 1
 fi
 
+data_dir="$(cd -- "$data_dir" && pwd -P)"
+readonly data_dir
+
+if [[ "$data_dir" == / ]]
+then
+    log_error 'Refusing to restore into /'
+    exit 1
+fi
+
+if [[ ! -f "$data_dir/$node_marker" ]]
+then
+    log_error "Not a node data directory (no $node_marker): $data_dir"
+    exit 1
+fi
+
 # Read the whole archive before anything is deleted, so that a corrupt or
 # truncated archive leaves the data directory as it is.
-if ! tar -tzf "$snapshot_file" > /dev/null
+if ! archive_entries="$(tar -tzf "$snapshot_file")"
 then
     log_error "Cannot read snapshot archive: $snapshot_file"
+    exit 1
+fi
+
+if ! grep -q -x -E "(\./)?$node_marker" <<< "$archive_entries"
+then
+    log_error "Not a node data directory archive (no top-level $node_marker): $snapshot_file"
     exit 1
 fi
 
@@ -144,17 +181,36 @@ then
     fi
 fi
 
-log_info 'Wiping data directory...'
-rm -rf "${data_dir:?}"/*
-
-mkdir -p "$data_dir"
+trap remove_staging_dir EXIT
+staging_dir="$(mktemp -d "$data_dir/.restore_snapshot_test.XXXXXX")"
 
 log_info 'Extracting snapshot archive...'
-if tar -xzf "$snapshot_file" -C "$data_dir"
+if ! tar -xzf "$snapshot_file" -C "$staging_dir"
 then
-    log_info 'Snapshot restoration complete!'
-    log_info 'You can now start RabbitMQ to test the restored state.'
-else
-    log_error 'Failed to extract snapshot archive'
+    log_error 'Failed to extract snapshot archive; the data directory is unchanged'
     exit 1
 fi
+
+# From here on, a failure leaves the data directory partly replaced, so keep
+# the extracted copy for the user instead of deleting it.
+trap - EXIT
+
+log_info 'Wiping data directory...'
+if ! find "$data_dir" -mindepth 1 -maxdepth 1 ! -path "$staging_dir" -exec rm -rf -- {} +
+then
+    log_error "Failed to wipe the data directory; the extracted snapshot is in $staging_dir"
+    exit 1
+fi
+
+log_info 'Moving the extracted snapshot into place...'
+shopt -s dotglob nullglob
+if ! mv -- "$staging_dir"/* "$data_dir"/
+then
+    log_error "Failed to move the extracted snapshot into place; what is left of it is in $staging_dir"
+    exit 1
+fi
+shopt -u dotglob nullglob
+rmdir -- "$staging_dir"
+
+log_info 'Snapshot restoration complete!'
+log_info 'You can now start RabbitMQ to test the restored state.'
