@@ -48,6 +48,18 @@
 %%     undone at once unless an earlier suspension is still watched, so those
 %%     listeners are not left suspended with nothing watching them (#296).
 %%
+%% It also holds the snapshot this node took during the migration's
+%% preparation, registered through snapshot_taken/3, until the migration
+%% restores the listeners or is lost (#298, #335). When it is lost, the
+%% snapshot is deleted if no queue work of the migration can have started,
+%% and kept, with its id logged, otherwise (rqm_prep_snapshots). Whether queue
+%% work may have started is known only to the coordinator's node: it is told
+%% through coordinator_done/2, or, if the coordinator ended without saying,
+%% asked of that node. A node that lost its connection to the coordinator
+%% keeps its snapshot, since its copy of the migration record may be stale.
+%% The coordinator's own cleanup of a failed preparation takes the snapshot
+%% through take_snapshot/1, so that only one of them deletes it.
+%%
 %% If this process is not running (as in unit tests that do not start the
 %% plugin), the calls fall back to the behaviour before this process existed.
 
@@ -65,6 +77,9 @@
     release/1,
     release_if_current/1,
     coordinator_done/1,
+    coordinator_done/2,
+    snapshot_taken/3,
+    take_snapshot/1,
     submit/2,
     work_begin/1,
     work_done/1,
@@ -112,6 +127,9 @@
     token :: reference(),
     %% When the coordinator's node went out of reach, if it has.
     unreachable_since :: integer() | undefined,
+    %% The connection to the coordinator was lost at some point, so this
+    %% node's copy of the migration record may miss its writes (#298).
+    disconnected = false :: boolean(),
     %% The coordinator is lost; resume once the work count is zero.
     orphaned = false :: boolean()
 }).
@@ -134,8 +152,28 @@
     %% has ended them.
     lost = [] :: [{pid(), term()}],
     %% Tokens of suspensions this process resumed for a lost migration.
-    resumed = [] :: [reference()]
+    resumed = [] :: [reference()],
+    %% The snapshot this node took during preparation, by the token of the
+    %% suspension it was taken under, with its migration (#298).
+    snapshots = #{} :: #{reference() => {{pid(), term()}, term()}},
+    %% What is done with the snapshot of a migration that is lost or has
+    %% ended, including one registered later (#335).
+    verdicts = [] :: [{{pid(), term()}, rqm_prep_snapshots:verdict(), string()}],
+    %% Tokens whose snapshot this process has handled.
+    handled = [] :: [reference()],
+    %% Snapshots this process kept, by token, with their migration: a later
+    %% word that no queue work started, from the migration or its
+    %% preparation cleanup, still deletes them.
+    kept = [] :: [{reference(), {pid(), term()}, term()}]
 }).
+
+-define(WHY_STARTED, "its queue work may have started").
+-define(WHY_CUT_OFF,
+    "this node lost its connection to the migration's coordinator, which may have started "
+    "queue work meanwhile"
+).
+-define(WHY_SUPERSEDED, "a newer migration suspended this node's listeners before it ended").
+-define(WHY_LOST, "its coordinator is lost").
 
 -spec start_link() -> {ok, pid()} | ignore | {error, term()}.
 start_link() ->
@@ -184,9 +222,18 @@ release_if_current(Token) when is_reference(Token) ->
 %% way, or its guard restarted, or none was running when it suspended, every
 %% non-HTTP listener is resumed at once, as before the guard, unless the node
 %% is being drained. A suspension held for another migration is left alone.
+%%
+%% Started says whether queue work of the migration may have started: if
+%% not, the node deletes the snapshot it took for it (#298).
 -spec coordinator_done({pid(), term()}) -> ok | {error, term()}.
-coordinator_done({Coordinator, _MigrationId} = Owner) when is_pid(Coordinator) ->
-    case call({coordinator_done, Owner}, noproc) of
+coordinator_done(Owner) ->
+    coordinator_done(Owner, true).
+
+-spec coordinator_done({pid(), term()}, boolean()) -> ok | {error, term()}.
+coordinator_done({Coordinator, _MigrationId} = Owner, Started) when
+    is_pid(Coordinator), is_boolean(Started)
+->
+    case call({coordinator_done, Owner, Started}, noproc) of
         noproc ->
             case rqm_util:resume_all_non_http_listeners() of
                 {ok, _} -> ok;
@@ -195,6 +242,29 @@ coordinator_done({Coordinator, _MigrationId} = Owner) when is_pid(Coordinator) -
         ok ->
             ok
     end.
+
+%% Registers the snapshot this node took for migration Owner, during the
+%% preparation that suspended its listeners with Token (#298).
+-spec snapshot_taken(reference() | undefined, {pid(), term()}, term()) -> ok.
+snapshot_taken(undefined, _Owner, _SnapshotState) ->
+    ok;
+snapshot_taken(_Token, _Owner, <<"none">>) ->
+    ok;
+snapshot_taken(Token, {Coordinator, _MigrationId} = Owner, SnapshotState) when
+    is_reference(Token), is_pid(Coordinator)
+->
+    call({snapshot_taken, Token, Owner, SnapshotState}, ok).
+
+%% For the coordinator's cleanup of a failed preparation: hands over the
+%% snapshot registered with Token, which the caller then deletes. Returns
+%% handled if this process has handled it already, and unknown if it does
+%% not know it, as when the migration restored the listeners, or with no
+%% running guard; the caller then deletes it, as before the guard.
+-spec take_snapshot(reference() | undefined) -> {ok, term()} | handled | unknown.
+take_snapshot(undefined) ->
+    unknown;
+take_snapshot(Token) when is_reference(Token) ->
+    call({take_snapshot, Token}, unknown).
 
 %% Whether this process resumes, or has resumed, the suspension with Token,
 %% so that its migration does not resume it a second time.
@@ -296,6 +366,7 @@ handle_call(
             case suspend_listeners() of
                 {ok, Listeners} ->
                     ok = forget(Old),
+                    State1 = supersede(Old, State0),
                     Token = make_ref(),
                     Suspension = #suspension{
                         coordinator = Coordinator,
@@ -304,45 +375,79 @@ handle_call(
                         listeners = Listeners,
                         token = Token
                     },
-                    State = State0#state{suspension = Suspension, newest = MigrationId},
+                    State = State1#state{suspension = Suspension, newest = MigrationId},
                     {reply, {ok, Listeners, Token}, State};
                 {error, Error, Suspended} ->
                     ok = undo_partial_suspend(Old, Suspended),
                     {reply, {error, Error}, State0}
             end
     end;
-handle_call({release, Token}, _From, #state{suspension = #suspension{token = Token} = S} = State) ->
+%% The migration restored the listeners, so it handles its snapshots as
+%% before the guard: a token released here is no longer known.
+handle_call(
+    {release, Token}, _From, #state{suspension = #suspension{token = Token} = S} = State0
+) ->
     ok = forget(S),
+    State = forget_snapshot(Token, State0),
     {reply, ok, State#state{suspension = undefined}};
-handle_call({release, _Stale}, _From, State) ->
-    {reply, ok, State};
+handle_call({release, Stale}, _From, State) ->
+    {reply, ok, forget_snapshot(Stale, State)};
 handle_call(
     {release_if_current, Token},
     _From,
-    #state{suspension = #suspension{token = Token, orphaned = false} = S} = State
+    #state{suspension = #suspension{token = Token, orphaned = false} = S} = State0
 ) ->
     ok = forget(S),
+    State = forget_snapshot(Token, State0),
     {reply, true, State#state{suspension = undefined}};
-handle_call({release_if_current, _Token}, _From, State) ->
-    {reply, false, State};
+handle_call({release_if_current, Token}, _From, State) ->
+    {reply, false, forget_snapshot(Token, State)};
 handle_call(
-    {coordinator_done, {Coordinator, MigrationId} = Owner},
+    {coordinator_done, {Coordinator, MigrationId} = Owner, Started},
     _From,
     #state{
         suspension = #suspension{coordinator = Coordinator, migration_id = MigrationId} = S
-    } = State
+    } = State0
 ) ->
     ok = forget(S),
     %% The migration has ended, so tasks of an exited pool that have not
     %% started will find it ended if they do start: they no longer need to
     %% hold the listeners suspended.
-    {reply, ok, lose(drop_stranded_now(State), Owner, migration_ended)};
-handle_call({coordinator_done, Owner}, _From, #state{suspension = undefined} = State) ->
+    State = lose(drop_stranded_now(State0), Owner, migration_ended),
+    {reply, ok, decide_final(Owner, done_verdict(Started), State)};
+handle_call(
+    {coordinator_done, Owner, Started}, _From, #state{suspension = undefined} = State
+) ->
     ok = resume_all_unsuspended(),
-    {reply, ok, State#state{lost = remember(Owner, State)}};
-handle_call({coordinator_done, Owner}, _From, State) ->
+    {reply, ok,
+        decide_final(Owner, done_verdict(Started), State#state{
+            lost = remember(Owner, State)
+        })};
+handle_call({coordinator_done, Owner, Started}, _From, State) ->
     %% The listeners are suspended for another migration, which resumes them.
-    {reply, ok, State#state{lost = remember(Owner, State)}};
+    {reply, ok,
+        decide_final(Owner, done_verdict(Started), State#state{
+            lost = remember(Owner, State)
+        })};
+handle_call({snapshot_taken, Token, Owner, SnapshotState}, _From, State) ->
+    {reply, ok, snapshot_taken(Token, Owner, SnapshotState, State)};
+handle_call({take_snapshot, Token}, _From, #state{snapshots = Snapshots, kept = Kept} = State) ->
+    case maps:take(Token, Snapshots) of
+        {{_Owner, SnapshotState}, Rest} ->
+            {reply, {ok, SnapshotState}, handled(Token, State#state{snapshots = Rest})};
+        error ->
+            %% The cleanup of a failed preparation runs only when no queue
+            %% work started, so a snapshot this process kept is handed over.
+            case lists:keytake(Token, 1, Kept) of
+                {value, {Token, _Owner, SnapshotState}, Rest} ->
+                    {reply, {ok, SnapshotState}, State#state{kept = Rest}};
+                false ->
+                    case lists:member(Token, State#state.handled) of
+                        true -> {reply, handled, State};
+                        false -> {reply, unknown, State}
+                    end
+            end
+    end;
 handle_call({owns, Token}, _From, #state{suspension = S, resumed = Resumed} = State) ->
     Owns =
         lists:member(Token, Resumed) orelse
@@ -413,12 +518,15 @@ handle_info(
     ),
     Now = erlang:monotonic_time(millisecond),
     ok = schedule_recheck(MRef),
-    {noreply, State#state{suspension = S#suspension{unreachable_since = Now}}};
+    {noreply, State#state{
+        suspension = S#suspension{unreachable_since = Now, disconnected = true}
+    }};
 handle_info(
     {'DOWN', MRef, process, _Coordinator, Reason},
-    #state{suspension = #suspension{monitor = MRef}} = State
+    #state{suspension = #suspension{monitor = MRef} = S} = State
 ) ->
-    {noreply, lose(State, owner(State), Reason)};
+    Owner = owner(State),
+    {noreply, decide(Owner, lost_verdict(S), lose(State, Owner, Reason))};
 handle_info({'DOWN', MRef, process, Pid, Reason}, #state{work = Work, pools = Pools} = State) when
     is_map_key(MRef, Work) orelse is_map_key(Pid, Pools)
 ->
@@ -446,12 +554,17 @@ handle_info(
                 suspension = S#suspension{monitor = NewMRef, unreachable_since = undefined}
             }};
         false ->
-            {noreply, lose(State, owner(State), ended)};
+            Owner = owner(State),
+            {noreply, decide(Owner, lost_verdict(S), lose(State, Owner, ended))};
         unreachable ->
             Waited = erlang:monotonic_time(millisecond) - S#suspension.unreachable_since,
             case Waited >= ?UNREACHABLE_LIMIT_MS of
                 true ->
-                    {noreply, lose(State, owner(State), {unreachable_for_ms, Waited})};
+                    Owner = owner(State),
+                    {noreply,
+                        decide(
+                            Owner, lost_verdict(S), lose(State, Owner, {unreachable_for_ms, Waited})
+                        )};
                 false ->
                     ok = schedule_recheck(MRef),
                     {noreply, State}
@@ -542,6 +655,104 @@ maybe_resume(
     };
 maybe_resume(State) ->
     State.
+
+%% A migration that ended told this node whether its queue work may have
+%% started. That is final, so it replaces what the loss of its coordinator
+%% decided.
+done_verdict(false) -> {delete, "no queue work of it started"};
+done_verdict(true) -> {keep, ?WHY_STARTED}.
+
+%% A coordinator that ended while this node could reach it is asked about
+%% through its node; one that this node lost the connection to may have
+%% started queue work that this node's copy of the record does not show.
+lost_verdict(#suspension{disconnected = true}) -> {keep, ?WHY_CUT_OFF};
+lost_verdict(#suspension{}) -> {check, ?WHY_STARTED}.
+
+%% The suspension of a migration that is not lost is replaced: this process
+%% no longer watches its coordinator, so it keeps its snapshot.
+supersede(#suspension{orphaned = false, coordinator = Coordinator, migration_id = Id}, State) ->
+    decide({Coordinator, Id}, {keep, ?WHY_SUPERSEDED}, State);
+supersede(_Old, State) ->
+    State.
+
+%% Records what is done with migration Owner's snapshot, and does it to the
+%% snapshot registered for it, if any. The first decision stands, unless the
+%% migration says it has ended (decide_final/3).
+decide(Owner, Decision, #state{verdicts = Verdicts} = State) ->
+    case lists:keymember(Owner, 1, Verdicts) of
+        true -> State;
+        false -> decide_final(Owner, Decision, State)
+    end.
+
+decide_final(
+    Owner,
+    {Verdict, Why},
+    #state{verdicts = Verdicts0, snapshots = Snapshots0, kept = Kept0} = State0
+) ->
+    Verdicts1 = lists:keydelete(Owner, 1, Verdicts0),
+    Verdicts = lists:sublist([{Owner, Verdict, Why} | Verdicts1], ?LOST_REMEMBERED),
+    %% A snapshot kept under an earlier decision is deleted now if the
+    %% migration says no queue work of it started.
+    {Snapshots, Kept} =
+        case Verdict of
+            delete ->
+                {Revived, Kept1} = lists:partition(fun({_, O, _}) -> O =:= Owner end, Kept0),
+                {
+                    maps:merge(Snapshots0, maps:from_list([{T, {O, S}} || {T, O, S} <- Revived])),
+                    Kept1
+                };
+            _ ->
+                {Snapshots0, Kept0}
+        end,
+    Mine = maps:filter(fun(_Token, {O, _}) -> O =:= Owner end, Snapshots),
+    Rest = maps:without(maps:keys(Mine), Snapshots),
+    State1 = State0#state{verdicts = Verdicts, snapshots = Rest, kept = Kept},
+    maps:fold(
+        fun(Token, {_, SnapshotState}, Acc) ->
+            dispose(Token, Owner, SnapshotState, {Verdict, Why}, Acc)
+        end,
+        State1,
+        Mine
+    ).
+
+snapshot_taken(Token, Owner, SnapshotState, #state{verdicts = Verdicts} = State) ->
+    case lists:keyfind(Owner, 1, Verdicts) of
+        {Owner, Verdict, Why} ->
+            dispose(Token, Owner, SnapshotState, {Verdict, Why}, State);
+        false ->
+            case is_lost(Owner, State) of
+                true ->
+                    dispose(Token, Owner, SnapshotState, {keep, ?WHY_LOST}, State);
+                false ->
+                    Snapshots = State#state.snapshots,
+                    State#state{snapshots = Snapshots#{Token => {Owner, SnapshotState}}}
+            end
+    end.
+
+%% Deleting a snapshot, and reading the migration record, can take long or
+%% fail, so they run in a process of their own.
+%% A snapshot kept only because this process could not tell whether queue
+%% work started stays available to a later word that none did.
+dispose(Token, Owner, SnapshotState, {keep, Why} = Decision, #state{kept = Kept} = State) when
+    Why =/= ?WHY_STARTED
+->
+    ok = spawn_dispose(Owner, SnapshotState, Decision),
+    State#state{
+        kept = lists:sublist([{Token, Owner, SnapshotState} | Kept], ?LOST_REMEMBERED)
+    };
+dispose(Token, Owner, SnapshotState, Decision, State) ->
+    ok = spawn_dispose(Owner, SnapshotState, Decision),
+    handled(Token, State).
+
+spawn_dispose(Owner, SnapshotState, {Verdict, Why}) ->
+    _ = spawn(rqm_prep_snapshots, dispose, [Verdict, Owner, SnapshotState, Why]),
+    ok.
+
+handled(Token, #state{handled = Handled} = State) ->
+    State#state{handled = lists:sublist([Token | Handled], ?LOST_REMEMBERED)}.
+
+forget_snapshot(Token, #state{snapshots = Snapshots, kept = Kept} = State) ->
+    State#state{snapshots = maps:remove(Token, Snapshots), kept = lists:keydelete(Token, 1, Kept)}.
 
 terminate(_Reason, #state{suspension = #suspension{orphaned = true, listeners = Listeners}}) ->
     resume_lost(Listeners);

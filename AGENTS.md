@@ -27,7 +27,8 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
 | `rqm_db_queue.erl` | Queue database queries | Query queues by vhost/type, supports both Mnesia and Khepri |
 | `rqm_gatherer.erl` | Distributed result collection | Coordinates asynchronous task results across cluster nodes |
-| `rqm_listener_guard.erl` | Listener guard | Watches the coordinator of the migration that suspended this node's listeners, and resumes them if that coordinator is lost (after this node's own migration work ends) |
+| `rqm_listener_guard.erl` | Listener guard | Watches the coordinator of the migration that suspended this node's listeners, and resumes them if that coordinator is lost (after this node's own migration work ends); holds the snapshot this node took during preparation until the migration restores the listeners or is lost |
+| `rqm_prep_snapshots.erl` | Preparation snapshots | Deletes, or keeps and lists, the snapshot a node took for a migration that failed or lost its coordinator before its queue work started (#298, #335) |
 | `rqm_shovel.erl` | Shovel management | Creates and manages shovels for message transfer with retry logic |
 | `rqm_queue_naming.erl` | Queue naming | Generates unique temporary queue names using migration ID timestamp |
 
@@ -48,7 +49,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
     rollback_started_at,             % Timestamp when rollback started
     rollback_completed_at,           % Timestamp when rollback completed
     rollback_errors,                 % List of rollback errors per queue
-    snapshots,                       % List of snapshot info: [{Node, SnapshotId, VolumeId}, ...]
+    snapshots,                       % [{Node, SnapshotId, VolumeId, InstanceId}, ...], written before any queue work; a snapshot kept after preparation is {Node, SnapshotId, VolumeId, InstanceId, preparation}
     skip_unsuitable_queues = false   % Whether to skip unsuitable queues instead of blocking migration
 }).
 ```
@@ -363,7 +364,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 **Key Functions:**
 - `suspend/1` - Suspend non-HTTP listeners for `{Coordinator, MigrationId}`; refuses an older migration than one already seen, or an ended coordinator
 - `release/1` - Stop watching once the migration restored the listeners itself
-- `coordinator_done/1` - The failure path, and a restore that did not reach every node, tell each node that migration `{Coordinator, MigrationId}` has ended: the node resumes what it suspended for it once its own work ends, and refuses later suspensions and dispatches for it. If the node holds no suspension (one that raised part way, or a guard restarted), or no guard runs, it resumes every non-HTTP listener at once, unless draining. A suspension held for another live migration is left alone. It also stops counting tasks of an exited pool that have not started
+- `snapshot_taken/3`, `take_snapshot/1` - Preparation registers the snapshot it took under its suspension's token. When the migration is lost, the guard deletes it if no queue work can have started, and keeps it, logging its id, otherwise: `coordinator_done/2` says which, and for a coordinator that ended without saying, the guard asks `rqm_prep_snapshots:queue_work_may_have_started/1` on the coordinator's node, whose copy of the record has the coordinator's write. A node that lost its connection to the coordinator always keeps it. The coordinator's own cleanup takes it with `take_snapshot/1` (`{ok, S}`, `handled` or `unknown`), so only one of them deletes it. `release/1` forgets it (#298, #335)
+- `coordinator_done/1` - The failure path, and a restore that did not reach every node, tell each node that migration `{Coordinator, MigrationId}` has ended: the node resumes what it suspended for it once its own work ends, and refuses later suspensions and dispatches for it. If the node holds no suspension (one that raised part way, or a guard restarted), or no guard runs, it resumes every non-HTTP listener at once, unless draining. A suspension held for another live migration is left alone. It also stops counting tasks of an exited pool that have not started. `coordinator_done/2` also says whether queue work may have started; `/1` assumes it may
 - `owns/1` - Whether the guard resumes, or has resumed, the suspension with a token; the late-preparation cleanup resumes a node itself only if not
 - `submit/2` - Hand a preparation or per-queue task to the worker pool process the count watches (`{error, no_pool}` if none runs), counted as this node's migration work until it ends or its process exits. If the pool exits first, the task stays counted for a queue's full time budget unless it starts, a wait kept from `worker_pool`, whose workers outlived it; `rqm_pool` loses the tasks still waiting when it exits
 - `work_begin/1`, `work_done/1` - Count a dispatch for `{Coordinator, MigrationId}`; `work_begin/1` refuses a dispatch for a migration whose coordinator is lost or has ended it. The resume waits until no work is counted

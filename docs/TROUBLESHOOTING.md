@@ -420,6 +420,13 @@ The first line is also logged for handled queue failures; the reason after it id
 
 The migration is reported this way only while every cluster node is running and connected. During a partition its coordinator may still be running on the other side.
 
+If the coordinator stopped during preparation, before any queue work started, nothing can be rolled back to its snapshots. What happens to them depends on how it stopped:
+
+- If only the coordinator process ended and its node kept running, each node deletes the snapshot it took, as [SNAPSHOTS.md](SNAPSHOTS.md) describes, and the migration's details list the ones that were kept, with `kept_after_preparation`.
+- If the coordinator's node restarted or crashed, the other nodes lost their connection to it, so each keeps its snapshot and logs a warning naming it. The coordinator's node does not handle, log or list its own snapshot. In `ebs` mode it is tagged `rabbitmq-queue-migration:purpose=pre-migration`. In `tar` mode it is the archive under `/tmp/rabbitmq_migration_snapshots/` on that node, in a directory named for the time it was taken.
+
+Don't restore from any of these. Delete them by hand once the migration is marked.
+
 Records left this way by a plugin version before 2.2.0 are marked `failed` the first time 2.2.0 or later starts, and do not refuse a start; see [One-time fix of records left by an earlier version](MIGRATION_GUIDE.md#one-time-fix-of-records-left-by-an-earlier-version). Such a record needs no status change, but can still be marked `rollback_completed` after a restore, or `rollback_skipped`, since the plugin does not know whether it was rolled back. For each of its queues still `in_progress` or `failed`, do steps 2 to 4 below, skipping step 1, and in step 4 use steps 1 to 3 of [Recovering a Failed Queue](#recovering-a-failed-queue); marking it is optional.
 
 **Solution:** Do these steps in this order. Don't move or delete any `tmp_` queue before step 4: a shovel may still be moving messages into it.

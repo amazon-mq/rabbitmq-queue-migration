@@ -621,6 +621,9 @@ format_snapshots([]) ->
 format_snapshots(Snapshots) ->
     [format_snapshot(Snapshot) || Snapshot <- Snapshots].
 
+%% A snapshot kept after a preparation that never reached queue work (#298).
+format_snapshot({Node, SnapshotId, VolumeId, InstanceId, preparation}) ->
+    (format_snapshot({Node, SnapshotId, VolumeId, InstanceId}))#{kept_after_preparation => true};
 format_snapshot({Node, SnapshotId, VolumeId, InstanceId}) ->
     #{
         node => Node,

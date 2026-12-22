@@ -69,7 +69,7 @@ SPDX-License-Identifier: Apache-2.0
   <% var rqmOrphaned = queue_migration_detail_status.migration.orphaned === true; %>
   <% var rqmEarlierVersion = queue_migration_detail_status.migration.failed_by_earlier_version_fix === true; %>
   <% if (user_administrator && (queue_migration_detail_status.migration.status === 'rollback_pending' || rqmOrphaned || rqmEarlierVersion)) { %>
-  <%   var rqmHasSnapshots = (queue_migration_detail_status.migration.snapshots || []).some(function(s) { return s.snapshot_id && s.snapshot_id !== 'none'; }); %>
+  <%   var rqmHasSnapshots = (queue_migration_detail_status.migration.snapshots || []).some(function(s) { return s.snapshot_id && s.snapshot_id !== 'none' && !s.kept_after_preparation; }); %>
   <div class="section">
     <h2><%= rqmOrphaned ? 'Migration Stopped Without Finishing' : (rqmEarlierVersion ? 'Left Unfinished by an Earlier Version' : 'Rollback Pending') %></h2>
     <p>

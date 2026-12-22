@@ -89,6 +89,20 @@
 
 %% Test cases
 -export([
+    prep_snapshot_deleted_when_done_before_queue_work_test/1,
+    prep_snapshot_kept_when_done_after_queue_work_test/1,
+    prep_snapshot_checked_with_coordinator_node_test/1,
+    prep_snapshot_kept_after_lost_connection_test/1,
+    late_prep_snapshot_deleted_after_done_test/1,
+    superseded_prep_snapshot_kept_test/1,
+    failed_prep_snapshot_delete_listed_test/1,
+    prep_snapshot_kept_by_setting_listed_test/1,
+    prep_snapshot_handed_to_coordinator_cleanup_test/1,
+    released_prep_snapshot_unknown_test/1,
+    coordinator_cleanup_lists_kept_snapshots_test/1,
+    queue_work_may_have_started_test/1,
+    kept_prep_snapshots_not_restorable_test/1,
+    kept_prep_snapshot_handed_to_cleanup_test/1,
     every_protocol_closed_and_waited_for_test/1,
     stopped_plugins_not_touched_test/1,
     closing_connection_supervisor_skipped_test/1,
@@ -512,6 +526,7 @@ all() ->
         {group, worker_outcome},
         {group, start_validation},
         {group, preparation_failure},
+        {group, preparation_snapshots},
         {group, failure_reporting},
         {group, queue_status_records},
         {group, migration_records},
@@ -612,6 +627,23 @@ groups() ->
             guard_resumes_orphaned_on_stop_test,
             dispatch_refused_after_coordinator_lost_test,
             dispatch_holds_listeners_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {preparation_snapshots, [], [
+            prep_snapshot_deleted_when_done_before_queue_work_test,
+            prep_snapshot_kept_when_done_after_queue_work_test,
+            prep_snapshot_checked_with_coordinator_node_test,
+            prep_snapshot_kept_after_lost_connection_test,
+            late_prep_snapshot_deleted_after_done_test,
+            superseded_prep_snapshot_kept_test,
+            failed_prep_snapshot_delete_listed_test,
+            prep_snapshot_kept_by_setting_listed_test,
+            prep_snapshot_handed_to_coordinator_cleanup_test,
+            released_prep_snapshot_unknown_test,
+            coordinator_cleanup_lists_kept_snapshots_test,
+            queue_work_may_have_started_test,
+            kept_prep_snapshots_not_restorable_test,
+            kept_prep_snapshot_handed_to_cleanup_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -1029,7 +1061,9 @@ init_per_group(queue_status_records, Config) ->
         {ram_copies, [node()]}
     ]),
     Config;
-init_per_group(migration_records, Config) ->
+init_per_group(Group, Config) when
+    Group =:= migration_records; Group =:= preparation_snapshots
+->
     %% A RAM-only Mnesia with both of the plugin's tables.
     ok = application:set_env(mnesia, dir, ?config(priv_dir, Config)),
     ok = mnesia:start(),
@@ -1065,6 +1099,7 @@ init_per_group(_GroupName, Config) ->
 end_per_group(Group, _Config) when
     Group =:= queue_status_records;
     Group =:= migration_records;
+    Group =:= preparation_snapshots;
     Group =:= earlier_version_fix
 ->
     stopped = mnesia:stop(),
@@ -10200,3 +10235,309 @@ failed_boot_answer_counts_as_not_booted_test(_Config) ->
     ok = meck:new(rabbit, [no_link, passthrough]),
     ok = meck:expect(rabbit, is_booted, fun() -> erlang:error(boom) end),
     ?assertEqual({error, nodes_not_booted}, rqm_checks:check_cluster_partitions()).
+
+%% =============================================================================
+%% Preparation snapshots (#298, #335)
+%% =============================================================================
+
+-define(PREP_SNAPSHOT, {<<"snap-prep">>, <<"vol-1">>, <<"i-1">>}).
+
+%% A migration record with these snapshots, as its coordinator wrote it.
+prep_migration(N, Snapshots) ->
+    ok = mnesia:dirty_write(#queue_migration{
+        id = migration_id(N),
+        vhost = <<"/">>,
+        started_at = os:timestamp(),
+        total_queues = 1,
+        completed_queues = 0,
+        status = in_progress,
+        snapshots = Snapshots
+    }).
+
+prep_snapshots_of(N) ->
+    {ok, #queue_migration{snapshots = Snapshots}} = rqm_db:get_migration(migration_id(N)),
+    Snapshots.
+
+%% Suspends for migration N of a new coordinator and registers its snapshot.
+prep_suspend_and_register(N) ->
+    Coordinator = coordinator(),
+    Owner = {Coordinator, migration_id(N)},
+    {ok, [l1], Token} = rqm_listener_guard:suspend(Owner),
+    ok = rqm_listener_guard:snapshot_taken(Token, Owner, ?PREP_SNAPSHOT),
+    {Coordinator, Owner, Token}.
+
+assert_snapshot_deleted() ->
+    meck:wait(rqm_snapshot, cleanup_snapshot, [<<"snap-prep">>], 5000).
+
+assert_snapshot_not_deleted() ->
+    ?assertError(timeout, meck:wait(rqm_snapshot, cleanup_snapshot, '_', 500)).
+
+%% The guard handles a snapshot in a process of its own.
+wait_for_listed(N, Expected) ->
+    wait_for_listed(N, Expected, 50).
+
+wait_for_listed(N, Expected, 0) ->
+    ?assertEqual(Expected, prep_snapshots_of(N));
+wait_for_listed(N, Expected, Tries) ->
+    case prep_snapshots_of(N) of
+        Expected ->
+            ok;
+        _ ->
+            timer:sleep(50),
+            wait_for_listed(N, Expected, Tries - 1)
+    end.
+
+prep_entry() ->
+    {node(), <<"snap-prep">>, <<"vol-1">>, <<"i-1">>, preparation}.
+
+%% A migration that fails before its queue work tells each node so, and the
+%% node deletes the snapshot it took for it.
+prep_snapshot_deleted_when_done_before_queue_work_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, undefined),
+        {_Coordinator, Owner, Token} = prep_suspend_and_register(1),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_resumed([l1]),
+        assert_snapshot_deleted(),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token)),
+        ?assertEqual(undefined, prep_snapshots_of(1))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% One whose queue work may have started keeps it, for a rollback.
+prep_snapshot_kept_when_done_after_queue_work_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        {_, Owner1, Token1} = prep_suspend_and_register(1),
+        ok = rqm_listener_guard:coordinator_done(Owner1, true),
+        {_, Owner2, Token2} = prep_suspend_and_register(2),
+        ok = rqm_listener_guard:coordinator_done(Owner2),
+        assert_snapshot_not_deleted(),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token1)),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token2))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A coordinator that ends without saying is asked about through its node,
+%% whose copy of the record shows whether queue work may have started.
+prep_snapshot_checked_with_coordinator_node_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, [{node(), <<"snap-prep">>, <<"vol-1">>, <<"i-1">>}]),
+        {Coordinator1, _, _} = prep_suspend_and_register(1),
+        ok = stop_coordinator(Coordinator1),
+        assert_resumed([l1]),
+        assert_snapshot_not_deleted(),
+        ok = prep_migration(2, undefined),
+        {Coordinator2, _, _} = prep_suspend_and_register(2),
+        ok = stop_coordinator(Coordinator2),
+        assert_resumed([l1]),
+        assert_snapshot_deleted()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A node that lost its connection to the coordinator keeps its snapshot:
+%% its own copy of the record may miss the coordinator's write.
+prep_snapshot_kept_after_lost_connection_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, undefined),
+        {Coordinator, _, _} = prep_suspend_and_register(1),
+        MRef = guard_monitor(),
+        Guard ! {'DOWN', MRef, process, Coordinator, noconnection},
+        ok = wait_for_new_guard_monitor(MRef, 50),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        assert_snapshot_not_deleted(),
+        ?assertEqual(undefined, prep_snapshots_of(1))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A node that prepares after its migration failed deletes its snapshot,
+%% which the coordinator no longer waits for (#335).
+late_prep_snapshot_deleted_after_done_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        Coordinator = coordinator(),
+        Owner = {Coordinator, migration_id(1)},
+        {ok, [l1], Token} = rqm_listener_guard:suspend(Owner),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_resumed([l1]),
+        assert_snapshot_not_deleted(),
+        ok = rqm_listener_guard:snapshot_taken(Token, Owner, ?PREP_SNAPSHOT),
+        assert_snapshot_deleted()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A migration whose suspension a newer one replaced is no longer watched,
+%% so a snapshot registered for it later is kept, until the migration says
+%% that no queue work of it started.
+superseded_prep_snapshot_kept_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        Coordinator = coordinator(),
+        Owner = {Coordinator, migration_id(1)},
+        {ok, [l1], Token} = rqm_listener_guard:suspend(Owner),
+        {ok, [l1], _} = rqm_listener_guard:suspend({coordinator(), migration_id(2)}),
+        ok = rqm_listener_guard:snapshot_taken(Token, Owner, ?PREP_SNAPSHOT),
+        assert_snapshot_not_deleted(),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_snapshot_deleted(),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A snapshot the node fails to delete is listed in the migration's status.
+failed_prep_snapshot_delete_listed_test(_Config) ->
+    Guard = start_listener_guard(),
+    ok = meck:new(rqm_snapshot, [passthrough, no_link]),
+    ok = meck:expect(rqm_snapshot, cleanup_snapshot, fun(_) -> {error, refused} end),
+    try
+        ok = prep_migration(1, undefined),
+        {_, Owner, _} = prep_suspend_and_register(1),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        ok = wait_for_listed(1, [prep_entry()]),
+        ?assertNot(rqm_util:has_restorable_snapshots(prep_snapshots_of(1)))
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% So is one that cleanup_snapshots_on_success keeps.
+prep_snapshot_kept_by_setting_listed_test(_Config) ->
+    ok = application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, undefined),
+        {_, Owner, _} = prep_suspend_and_register(1),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        ok = wait_for_listed(1, [prep_entry()]),
+        assert_snapshot_not_deleted()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The coordinator's cleanup of a failed preparation takes the snapshot from
+%% the guard, which then leaves it alone: only one of them deletes it.
+prep_snapshot_handed_to_coordinator_cleanup_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        {_, Owner, Token} = prep_suspend_and_register(1),
+        State = #{
+            node() => #{
+                ebs_snapshot_state => ?PREP_SNAPSHOT,
+                connection_preparation_state => #{guard_token => Token}
+            }
+        },
+        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token)),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        assert_resumed([l1]),
+        timer:sleep(200),
+        ?assertEqual([<<"snap-prep">>], cleaned_up_snapshots())
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A migration that restored the listeners handles its snapshots itself.
+released_prep_snapshot_unknown_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        {_, Owner, Token} = prep_suspend_and_register(1),
+        ok = rqm_listener_guard:release(Token),
+        ?assertEqual(unknown, rqm_listener_guard:take_snapshot(Token)),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_snapshot_not_deleted()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The coordinator lists the snapshots its cleanup could not delete: a node
+%% it can't reach, and one whose setting keeps them.
+coordinator_cleanup_lists_kept_snapshots_test(_Config) ->
+    ok = application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, undefined),
+    State = #{
+        node() => #{ebs_snapshot_state => ?PREP_SNAPSHOT, migration_id => migration_id(1)},
+        'nonode@nohost' => #{
+            ebs_snapshot_state => {<<"snap-there">>, <<"v">>, <<"i">>},
+            migration_id => migration_id(1)
+        }
+    },
+    ok = rqm:clean_up_preparation_snapshots(State),
+    ?assertEqual(
+        lists:sort([
+            prep_entry(), {'nonode@nohost', <<"snap-there">>, <<"v">>, <<"i">>, preparation}
+        ]),
+        lists:sort(prep_snapshots_of(1))
+    ),
+    %% Listed once, however often it is recorded.
+    ok = rqm:clean_up_preparation_snapshots(State),
+    ?assertEqual(2, length(prep_snapshots_of(1))),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+queue_work_may_have_started_test(_Config) ->
+    ok = prep_migration(1, undefined),
+    ?assertNot(rqm_prep_snapshots:queue_work_may_have_started(migration_id(1))),
+    ok = prep_migration(2, [prep_entry()]),
+    ?assertNot(rqm_prep_snapshots:queue_work_may_have_started(migration_id(2))),
+    ok = prep_migration(3, [{node(), <<"none">>, <<"none">>, <<>>}]),
+    ?assert(rqm_prep_snapshots:queue_work_may_have_started(migration_id(3))),
+    ?assert(rqm_prep_snapshots:queue_work_may_have_started(migration_id(4))).
+
+%% A snapshot kept after preparation is shown as such, and is not one a
+%% rollback restores from.
+kept_prep_snapshots_not_restorable_test(_Config) ->
+    Entry = prep_entry(),
+    ?assertNot(rqm_util:has_restorable_snapshots([Entry])),
+    ?assert(rqm_util:has_restorable_snapshots([Entry, {node(), <<"snap-1">>, <<"v">>, <<"i">>}])),
+    ok = prep_migration(1, [Entry]),
+    #{snapshots := [Formatted]} = rqm_mgmt:migration_to_json_detail(
+        element(2, rqm_db:get_migration(migration_id(1)))
+    ),
+    ?assertMatch(#{snapshot_id := <<"snap-prep">>, kept_after_preparation := true}, Formatted).
+
+%% A snapshot the guard kept, because its node lost the connection to the
+%% coordinator, is still handed to the cleanup of the failed preparation,
+%% which runs only when no queue work started.
+kept_prep_snapshot_handed_to_cleanup_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        ok = prep_migration(1, undefined),
+        {Coordinator, _, Token} = prep_suspend_and_register(1),
+        MRef = guard_monitor(),
+        Guard ! {'DOWN', MRef, process, Coordinator, noconnection},
+        ok = wait_for_new_guard_monitor(MRef, 50),
+        ok = stop_coordinator(Coordinator),
+        assert_resumed([l1]),
+        assert_snapshot_not_deleted(),
+        State = #{
+            node() => #{
+                ebs_snapshot_state => ?PREP_SNAPSHOT,
+                connection_preparation_state => #{guard_token => Token}
+            }
+        },
+        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        assert_snapshot_deleted(),
+        ?assertEqual(unknown, rqm_listener_guard:take_snapshot(Token))
+    after
+        stop_listener_guard(Guard)
+    end.
