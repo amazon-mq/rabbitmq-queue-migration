@@ -7564,9 +7564,9 @@ status_endpoint_marks_rollback_test(_Config) ->
     Finished = {erlang:system_time(millisecond), 'finished@host'},
     {ok, _} = rqm_db:create_migration(Finished, <<"/">>, os:timestamp(), false, 0, undefined),
     {ok, _} = rqm_db:update_migration_completed(Finished, interrupted),
-    ?assertMatch(
-        {409, #{<<"status">> := <<"interrupted">>}}, Post(Finished, <<"rollback_skipped">>)
-    ),
+    {409, #{<<"status">> := <<"interrupted">>, <<"reason">> := FinishedReason}} =
+        Post(Finished, <<"rollback_skipped">>),
+    ?assertNotEqual(nomatch, binary:match(FinishedReason, <<"finished the interrupt">>)),
     ?assertEqual(interrupted, migration_status(Finished)),
     ?assertMatch({200, #{<<"updated">> := true}}, Post(Finished, <<"rollback_completed">>)),
     Completed = {erlang:system_time(millisecond), 'completed@host'},

@@ -184,8 +184,8 @@ to_json(ReqData, {rollback_pending, Context}) ->
     end;
 to_json(ReqData, {status_list, Context}) ->
     {ok, Status} = rqm:status(),
-    Detectable = rqm_checks:orphans_detectable(false),
     Migrations = rqm_db:get_all_migrations(),
+    Detectable = orphans_detectable(Status, lists:any(fun rqm_db:is_unfinished/1, Migrations)),
     MigrationData = [
         (migration_to_json(M))#{orphaned => orphaned(M, Detectable)}
      || M <- Migrations
@@ -197,10 +197,11 @@ to_json(ReqData, {status_list, Context}) ->
     }),
     {Json, ReqData, {status_list, Context}};
 to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} = Context) ->
-    %% Before the record, so that a migration ending in between is not shown
-    %% orphaned (#294).
-    Detectable = rqm_checks:orphans_detectable(false),
+    %% The status is read before the record, so that a migration ending in
+    %% between is not shown orphaned (#294).
+    {ok, Status} = rqm:status(),
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
+    Detectable = orphans_detectable(Status, rqm_db:is_unfinished(Migration)),
     Json = rabbit_json:encode(#{
         migration => (migration_to_json_detail(Migration))#{
             orphaned => orphaned(Migration, Detectable),
@@ -440,8 +441,8 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                             {true, ReqData3, {EndpointType, Context}};
                         {error, not_found} ->
                             not_found_reply(ReqData2, {EndpointType, Context});
-                        {error, {conflict, Status, Running}} ->
-                            Reason = rollback_end_conflict_reason(To, Running, Status),
+                        {error, {conflict, Status, Why}} ->
+                            Reason = rollback_end_conflict_reason(To, Why, Status),
                             conflict_reply(
                                 Reason,
                                 MigrationIdUrlEncoded,
@@ -814,20 +815,24 @@ parse_set_default_queue_type(Json, Opts) ->
 invalid_option(Option, Detail) ->
     {error, <<"Invalid value for option '", Option/binary, "': ", Detail/binary>>}.
 
-rollback_end_conflict_reason(To, true, _Status) ->
+rollback_end_conflict_reason(To, running, _Status) ->
     rqm_util:unicode_format(
         "A migration is running. A migration can be marked ~ts only when no migration is running.",
         [To]
     );
-rollback_end_conflict_reason(rollback_skipped, false, Status) when
-    Status =:= in_progress; Status =:= interrupted
-->
+rollback_end_conflict_reason(rollback_skipped, interrupt_finished, _Status) ->
+    <<
+        "The migration is interrupted, and its coordinator finished the interrupt, so it "
+        "keeps that outcome. Only an interrupted migration left unfinished because its "
+        "coordinator stopped can be marked rollback_skipped."
+    >>;
+rollback_end_conflict_reason(rollback_skipped, cluster_not_whole, Status) ->
     rqm_util:unicode_format(
         "The migration is ~ts, but not every cluster node is running and connected, so its "
         "coordinator may still be running. Wait until every node is up, then repeat the request.",
         [Status]
     );
-rollback_end_conflict_reason(rollback_skipped, false, Status) ->
+rollback_end_conflict_reason(rollback_skipped, not_allowed, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
             "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
@@ -836,7 +841,7 @@ rollback_end_conflict_reason(rollback_skipped, false, Status) ->
             [Status]
         )
     );
-rollback_end_conflict_reason(rollback_completed, false, Status) ->
+rollback_end_conflict_reason(rollback_completed, _Why, Status) ->
     rabbit_data_coercion:to_binary(
         io_lib:format(
             "The migration is ~ts. Only a migration that is rollback_pending, or one "
@@ -875,6 +880,16 @@ acting_user(_Context) ->
 
 %% A migration left unfinished while no migration runs, and every node is up,
 %% lost its coordinator (#246).
+%% Whether a migration left unfinished can be known to be orphaned, given the
+%% system status already read. The cluster check, which can take seconds, is
+%% made only when some migration is unfinished.
+orphans_detectable(not_running, true) ->
+    %% As orphans_detectable/1 with the lock held: the status says no
+    %% migration runs.
+    rqm_checks:orphans_detectable(true);
+orphans_detectable(_Status, _AnyUnfinished) ->
+    false.
+
 orphaned(#queue_migration{} = Migration, Detectable) ->
     Detectable andalso rqm_db:is_unfinished(Migration).
 

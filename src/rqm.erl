@@ -3246,12 +3246,15 @@ mark_rollback_completed_when_ready(_MigrationId, Status) ->
 
 %% @doc End a migration's pending rollback by marking it To. The HTTP status
 %% endpoint and mark_rollback_completed/1 both call this, so they apply one
-%% rule. A conflict also says whether a migration was running, so a caller
-%% can explain it without checking again.
+%% rule. A conflict also says why, so a caller can explain it without
+%% working the rule out again: a migration is running; the cluster is not
+%% whole, so an unfinished migration's coordinator may still run; its
+%% coordinator finished its interrupt (#294); or its status does not allow it.
+-type rollback_end_conflict() :: running | cluster_not_whole | interrupt_finished | not_allowed.
 -spec end_rollback(term(), rollback_completed | rollback_skipped) ->
     {ok, changed | unchanged, #queue_migration{}}
     | {error, not_found}
-    | {error, {conflict, migration_status(), Running :: boolean()}}.
+    | {error, {conflict, migration_status(), rollback_end_conflict()}}.
 end_rollback(MigrationId, To) ->
     Running = rqm:migration_running(),
     From =
@@ -3260,10 +3263,22 @@ end_rollback(MigrationId, To) ->
     Result0 = rqm_db:transition_migration_status(MigrationId, From, To),
     case retry_if_fixed_meanwhile(Result0, MigrationId, From, To, Running) of
         {error, {conflict, Status}} ->
-            {error, {conflict, Status, Running}};
+            {error, {conflict, Status, rollback_end_conflict(MigrationId, To, Status, Running)}};
         Result ->
             Result
     end.
+
+rollback_end_conflict(_MigrationId, _To, _Status, true) ->
+    running;
+rollback_end_conflict(MigrationId, rollback_skipped, interrupted, false) ->
+    case unfinished_interrupt_from(MigrationId) of
+        [] -> interrupt_finished;
+        [interrupted] -> cluster_not_whole
+    end;
+rollback_end_conflict(_MigrationId, rollback_skipped, in_progress, false) ->
+    cluster_not_whole;
+rollback_end_conflict(_MigrationId, _To, _Status, false) ->
+    not_allowed.
 
 %% A migration's rollback is marked completed or skipped only while no
 %% migration is running. While one runs, a rollback_pending migration's
