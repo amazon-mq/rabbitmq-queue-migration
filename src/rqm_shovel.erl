@@ -212,7 +212,7 @@ verify_started(VHost, ShovelName, Attempts, Delay) ->
 %% @doc Clean up a migration shovel. Never raises.
 -spec cleanup(binary(), binary()) -> ok.
 cleanup(ShovelName, VHost) ->
-    case rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+    try rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
         not_found ->
             ?LOG_ERROR(
                 "rqm: shovel ~ts not found during cleanup - this indicates a problem",
@@ -244,6 +244,12 @@ cleanup(ShovelName, VHost) ->
                     ]),
                     stop_if_cleared_but_running(VHost, ShovelName)
             end
+    catch
+        %% It runs in after clauses, so it must not raise (#269).
+        Class:Reason ->
+            ?LOG_WARNING("rqm: could not look up shovel ~ts during cleanup: ~tp:~tp", [
+                ShovelName, Class, Reason
+            ])
     end.
 
 %% clear/4 deletes the parameter before it stops the shovel, so a clear that

@@ -90,7 +90,8 @@
     fail_lost_node/5,
     collect_restore_results/4,
     end_migration_on_nodes/2,
-    kept_ebs_snapshot_ids/1
+    kept_ebs_snapshot_ids/1,
+    completed_after_budget/3
 ]).
 -endif.
 
@@ -2224,8 +2225,8 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
     % Note: must be in its own process to handle ra event messages
     {CPid, MRef} = spawn_monitor(Fun),
     ?LOG_DEBUG(
-        "rqm: waiting for worker completion for ~ts (timeout: ~w retries)",
-        [rabbit_misc:rs(Resource), rqm_config:queue_migration_timeout_retries()]
+        "rqm: waiting for worker completion for ~ts (timeout: ~w periods)",
+        [rabbit_misc:rs(Resource), worker_wait_periods()]
     ),
     Result =
         case wait_for_migration(CPid, Ref, Resource, worker_wait_periods()) of
@@ -2342,8 +2343,24 @@ kill_child_with_worker(PPid, CPid) ->
 %% A child can complete its queue after the budget ends but before it
 %% reports. Its queue then exists as a quorum queue and is marked completed,
 %% so report it so (#181). complete_queue/2 counts the queue after marking it;
-%% mark and count again in case the child was killed in between.
+%% mark and count again in case the child was killed in between. If Mnesia
+%% raises meanwhile, the timeout is reported, so that the queue's shovels are
+%% still cleared (#269).
 completed_after_budget({error, _, timeout} = Timeout, Resource, MigrationId) ->
+    try
+        completed_after_budget_now(Timeout, Resource, MigrationId)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "rqm: could not tell whether ~ts completed as its time ran out: ~tp:~tp",
+                [rabbit_misc:rs(Resource), Class, Reason]
+            ),
+            Timeout
+    end;
+completed_after_budget(Reported, _Resource, _MigrationId) ->
+    Reported.
+
+completed_after_budget_now(Timeout, Resource, MigrationId) ->
     case rqm_db:get_queue_status(Resource, MigrationId) of
         {ok, #queue_migration_status{status = completed}} ->
             ?LOG_WARNING(
@@ -2357,9 +2374,7 @@ completed_after_budget({error, _, timeout} = Timeout, Resource, MigrationId) ->
             {ok, Resource, rabbit_misc:rs(Resource)};
         _ ->
             Timeout
-    end;
-completed_after_budget(Reported, _Resource, _MigrationId) ->
-    Reported.
+    end.
 
 queue_budget_ms() ->
     rqm_config:queue_migration_timeout_ms() * rqm_config:queue_migration_timeout_retries().
@@ -2869,8 +2884,11 @@ wait_for_shovel_completion_stable(
     ExpectedTotal = maps:get(expected_total, PreMigrationCounts),
 
     %% Every reading is checked for completion before the deadline, so a
-    %% phase whose wait starts late still completes if its transfer is done
-    %% (#181).
+    %% phase whose wait starts late still completes if its first reading
+    %% shows the transfer done: an empty source and exactly the expected count
+    %% in the destination (#181). Any other first reading, for example after
+    %% TTL expiry or duplicates, needs a stable history, so a late wait then
+    %% fails with shovel_timeout at once.
     case check_shovel_completion_by_stability(ExpectedTotal, SrcCount, DestCount, NewHistory) of
         {completed, Reason} ->
             ?LOG_DEBUG(
