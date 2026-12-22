@@ -20,9 +20,9 @@ compose() {
     docker compose --file "$script_dir/docker-compose.yml" "$@"
 }
 
-# Wait until the service's log contains the message. Fail if the service
-# stops running first, or the message has not appeared after max_attempts
-# checks.
+# Wait until the service's log, since the cluster was started, contains the
+# message. Fail if the service stops running first, or the message has not
+# appeared after max_attempts checks.
 wait_for_message() {
     local -r service="$1"
     local -r message="$2"
@@ -32,7 +32,7 @@ wait_for_message() {
 
     while true
     do
-        if ! logs="$(compose logs "$service" 2>&1)"
+        if ! logs="$(compose logs --since "$started_at" "$service" 2>&1)"
         then
             echo "[ERROR] could not read the logs of $service:" >&2
             echo "$logs" >&2
@@ -72,6 +72,11 @@ wait_for_message() {
 }
 
 echo '[INFO] starting RabbitMQ cluster...'
+
+# `up` restarts containers that were stopped but not removed, and their logs
+# still hold the earlier boot's lines, so only lines from this start count.
+started_at="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+readonly started_at
 
 compose up --detach
 

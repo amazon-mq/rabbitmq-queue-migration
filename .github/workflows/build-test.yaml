@@ -78,12 +78,22 @@ jobs:
         timeout-minutes: 2
         run: |
           mkdir -p ${{ github.workspace }}/broker-logs
+          # Keep going when one node's logs cannot be read, so the others are
+          # still collected, and name those nodes at the end.
+          unreadable=''
           for node in rmq0 rmq1 rmq2; do
             echo "=== $node logs (last 100 lines; full logs in the rabbitmq-logs-integration artifact) ==="
-            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --tail 100
-            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --no-color | sed 's/\x1b\[[0-9;]*m//g' > ${{ github.workspace }}/broker-logs/"$node".log
+            read_ok=true
+            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --tail 100 || read_ok=false
+            docker compose --file ${{ github.workspace }}/test/integration/docker/docker-compose.yml logs "$node" --no-color | sed 's/\x1b\[[0-9;]*m//g' > ${{ github.workspace }}/broker-logs/"$node".log || read_ok=false
+            if [ "$read_ok" = false ]; then
+              unreadable="$unreadable $node"
+            fi
             echo ""
           done
+          if [ -n "$unreadable" ]; then
+            echo "::warning::could not read the logs of:$unreadable"
+          fi
       - name: Maybe upload RabbitMQ logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

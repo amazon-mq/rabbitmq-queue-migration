@@ -190,8 +190,9 @@ make --file integration-test.mk rabbitmq-queue-migration-plugin
 make --directory test/integration start-cluster
 ```
 
-The copy step does nothing if `test/integration/docker/rabbitmq_queue_migration.ez`
-already exists, so remove that file after rebuilding the plugin.
+The copy step copies the most recently built `plugins/rabbitmq_queue_migration-*.ez`
+every time, so a rebuilt plugin is always picked up. With no archive in `plugins/`,
+it keeps the `test/integration/docker/rabbitmq_queue_migration.ez` already there.
 
 ### Run Test Against Existing Cluster
 
