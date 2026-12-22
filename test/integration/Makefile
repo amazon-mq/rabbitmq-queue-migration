@@ -107,7 +107,7 @@ integration-authorization: package
 integration-vhost-with-space: package
 	java -jar $(JAR) end-to-end \
 		--vhost='rqm vhost with space' \
-		--queue-count=4 \
+		--queue-count=10 \
 		--total-messages=400 \
 		--migration-timeout=300 \
 		--hostname=localhost \
