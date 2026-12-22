@@ -7449,7 +7449,20 @@ guard_resume_test(_Config) ->
         ok = stop_coordinator(Second),
         assert_resumed([l1]),
         ?assertEqual(guard_resumes, rqm_listener_guard:resume(Lost)),
-        assert_not_resumed()
+        assert_not_resumed(),
+        %% A resume that fails leaves the suspension watched, so the guard
+        %% resumes it once the coordinator is lost.
+        Third = coordinator(),
+        {ok, [l1], Failing} = rqm_listener_guard:suspend({Third, migration_id(3)}),
+        ok = meck:expect(rqm_util, resume_non_http_listeners, 1, {error, boom}),
+        ?assertEqual({error, {error, boom}}, rqm_listener_guard:resume(Failing)),
+        Self = self(),
+        ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+            Self ! {resumed, Listeners},
+            {ok, Listeners}
+        end),
+        ok = stop_coordinator(Third),
+        assert_resumed([l1])
     after
         stop_listener_guard(Guard)
     end.
@@ -7475,6 +7488,10 @@ restore_resumes_through_guard_test(_Config) ->
         {resumed, Resumed} -> ct:fail({resumed, Resumed})
     after 0 -> ok
     end,
+    ok = meck:expect(rqm_listener_guard, resume, 1, {error, boom}),
+    ?assertError(
+        {listeners_not_resumed, boom}, rqm:restore_connection_listeners(ConnectionState)
+    ),
     ok = meck:expect(rqm_listener_guard, resume, 1, not_held),
     {ok, _} = rqm:restore_connection_listeners(ConnectionState),
     receive

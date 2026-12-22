@@ -181,11 +181,13 @@ release_if_current(Token) when is_reference(Token) ->
 %% listeners: resumes, in this process, the listeners suspended with Token,
 %% and stops watching them in the same step, so that a coordinator that exits
 %% afterwards does not have them resumed a second time (#297). It returns
-%% {ok, Listeners} then. It returns guard_resumes if their coordinator is
+%% {ok, Listeners} then, or {error, Reason} if the resume failed, leaving the
+%% suspension watched. It returns guard_resumes if their coordinator is
 %% lost, as this process resumes them once the node's work ends, or did
 %% already; and not_held if it holds no such suspension, as when it
 %% restarted or none was running, so that the caller resumes them itself.
--spec resume(reference() | undefined) -> {ok, [term()]} | guard_resumes | not_held.
+-spec resume(reference() | undefined) ->
+    {ok, [term()]} | {error, term()} | guard_resumes | not_held.
 resume(undefined) ->
     not_held;
 resume(Token) when is_reference(Token) ->
@@ -337,9 +339,18 @@ handle_call(
     #state{suspension = #suspension{token = Token, orphaned = false, listeners = Listeners} = S} =
         State
 ) ->
-    ok = forget(S),
-    ok = lists:foreach(fun resume_listener/1, Listeners),
-    {reply, {ok, Listeners}, State#state{suspension = undefined}};
+    %% Still watched if the resume fails, so that it is resumed again once
+    %% the coordinator ends or is lost.
+    try rqm_util:resume_non_http_listeners(Listeners) of
+        {ok, _} ->
+            ok = forget(S),
+            {reply, {ok, Listeners}, State#state{suspension = undefined}};
+        Error ->
+            {reply, {error, Error}, State}
+    catch
+        Class:Reason ->
+            {reply, {error, {Class, Reason}}, State}
+    end;
 handle_call(
     {resume, Token}, _From, #state{suspension = #suspension{token = Token, orphaned = true}} = State
 ) ->

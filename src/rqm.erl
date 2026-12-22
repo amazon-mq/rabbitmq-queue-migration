@@ -3651,6 +3651,9 @@ restore_connection_listeners(
     case rqm_listener_guard:resume(maps:get(guard_token, ConnectionPreparationState, undefined)) of
         {ok, _ResumedByGuard} ->
             ok;
+        {error, ResumeError} ->
+            %% As before the guard resumed them: the restore fails.
+            error({listeners_not_resumed, ResumeError});
         guard_resumes ->
             ?LOG_DEBUG("rqm: the listener guard resumes the listeners for vhost ~ts", [VHost]);
         not_held ->
