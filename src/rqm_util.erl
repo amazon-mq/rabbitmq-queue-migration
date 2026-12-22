@@ -507,12 +507,21 @@ list_protocol_connections(stream) ->
 ranch_connections(Protocols, ChildIds) ->
     lists:append([
         connection_child(ConnSup, ChildIds)
-     || #listener{node = Node, protocol = Protocol, ip_address = Addr, port = Port} <-
+     || #listener{node = Node, protocol = Protocol} = Listener <-
             rabbit_networking:node_client_listeners(node()),
         Node =:= node(),
         lists:member(Protocol, Protocols),
-        ConnSup <- ranch:procs(rabbit_networking:ranch_ref(Addr, Port), connections)
+        ConnSup <- ranch_connection_sups(Listener)
     ]).
+
+%% A listener that shares another address's ranch listener lists nothing of
+%% its own: that listener's record lists its connections (#323).
+ranch_connection_sups(Listener) ->
+    case ranch_call(fun(Ref) -> ranch:procs(Ref, connections) end, Listener) of
+        shared -> [];
+        {error, Reason} -> error(Reason);
+        ConnSups -> ConnSups
+    end.
 
 connection_child(ConnSup, ChildIds) ->
     try supervisor:which_children(ConnSup) of
@@ -598,14 +607,20 @@ suspend_listener_with_logging(
         host = Host,
         port = Port,
         ip_address = Addr
-    },
+    } = Listener,
     Acc
 ) when Node =:= node() ->
-    RanchRef = rabbit_networking:ranch_ref(Addr, Port),
-    case ranch:suspend_listener(RanchRef) of
+    case ranch_call(fun ranch:suspend_listener/1, Listener) of
         ok ->
             ?LOG_DEBUG("rqm: suspended ~p listener on ~s:~p", [Protocol, Host, Port]),
             [ok | Acc];
+        shared ->
+            ?LOG_WARNING(
+                "rqm: not suspending ~p listener on ~tp:~p on its own: it shares the ranch "
+                "listener of another address",
+                [Protocol, Addr, Port]
+            ),
+            Acc;
         Error ->
             ?LOG_WARNING(
                 "rqm: failed to suspend ~p listener on ~s:~p: ~p",
@@ -626,14 +641,20 @@ resume_listener_with_logging(
         host = Host,
         port = Port,
         ip_address = Addr
-    },
+    } = Listener,
     Acc
 ) when Node =:= node() ->
-    RanchRef = rabbit_networking:ranch_ref(Addr, Port),
-    case ranch:resume_listener(RanchRef) of
+    case ranch_call(fun ranch:resume_listener/1, Listener) of
         ok ->
             ?LOG_DEBUG("rqm: resumed ~p listener on ~s:~p", [Protocol, Host, Port]),
             [ok | Acc];
+        shared ->
+            ?LOG_WARNING(
+                "rqm: not resuming ~p listener on ~tp:~p on its own: it shares the ranch "
+                "listener of another address",
+                [Protocol, Addr, Port]
+            ),
+            Acc;
         Error ->
             ?LOG_WARNING(
                 "queue_migration: failed to resume ~p listener on ~s:~p: ~p",
@@ -643,6 +664,50 @@ resume_listener_with_logging(
     end;
 resume_listener_with_logging(#listener{node = _OtherNode}, Acc) ->
     Acc.
+
+%% Calls Fun with Listener's ranch ref. A node can record a listener that has
+%% no ranch listener of its own: Web MQTT and Web STOMP with no `ip' set record
+%% one for every address of a dual-stack host, but start one ranch listener for
+%% all of them, under the first address's ref. Ranch raises badarg for a ref it
+%% does not know. Such a listener returns shared when another recorded
+%% listener of the same protocol and port has a ranch listener, which the
+%% caller handles through that listener's own record. Any other unknown ref
+%% returns {error, {unknown_ranch_ref, Ref}}, and a badarg for a ref ranch does
+%% know is raised (#323).
+ranch_call(Fun, #listener{ip_address = Addr, port = Port} = Listener) ->
+    RanchRef = rabbit_networking:ranch_ref(Addr, Port),
+    try
+        Fun(RanchRef)
+    catch
+        error:badarg:Stack ->
+            case is_known_ranch_ref(RanchRef) of
+                true ->
+                    erlang:raise(error, badarg, Stack);
+                false ->
+                    case shares_known_ranch_listener(Listener) of
+                        true -> shared;
+                        false -> {error, {unknown_ranch_ref, RanchRef}}
+                    end
+            end
+    end.
+
+shares_known_ranch_listener(#listener{
+    node = Node, protocol = Protocol, ip_address = Addr, port = Port
+}) ->
+    lists:any(
+        fun(#listener{node = N, protocol = P, ip_address = A, port = Pt}) ->
+            N =:= Node andalso P =:= Protocol andalso Pt =:= Port andalso A =/= Addr andalso
+                is_known_ranch_ref(rabbit_networking:ranch_ref(A, Pt))
+        end,
+        rabbit_networking:node_client_listeners(Node)
+    ).
+
+is_known_ranch_ref(RanchRef) ->
+    try
+        lists:keymember(RanchRef, 1, ranch_server:get_listener_sups())
+    catch
+        error:badarg -> false
+    end.
 
 %% @doc Helper function to accumulate errors, returning the first error encountered
 %% Returns ok if all operations succeeded, or the first error
