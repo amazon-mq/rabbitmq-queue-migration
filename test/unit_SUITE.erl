@@ -381,12 +381,14 @@
     compat_results_convert_latin1_queue_name_test/1,
     check_all_converts_latin1_vhost_name_test/1,
     start_unsynchronized_converts_latin1_queue_name_test/1,
+    start_formatted_errors_give_readable_reason_test/1,
     status_converts_latin1_vhost_name_test/1,
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
     check_reads_queue_set_once_test/1,
     check_vhost_reads_queue_set_once_test/1,
     system_checks_use_given_queues_test/1,
+    check_lists_checks_in_start_order_test/1,
     check_reports_migration_in_progress_test/1,
     check_and_status_read_overlap_test/1,
     status_waits_out_a_moments_hold_test/1,
@@ -413,12 +415,14 @@
     leader_balance_reports_imbalanced_queues_test/1,
     leader_balance_ignores_queues_outside_queue_names_test/1,
     eligible_count_ignores_exclusive_queues_test/1,
+    disk_estimate_counts_only_migrated_queues_test/1,
     queue_count_rejects_run_over_limit_test/1,
     queue_count_counts_only_named_queues_test/1,
     queue_count_caps_at_batch_size_test/1,
     queue_count_excludes_skipped_queues_test/1,
     suitability_does_not_report_too_many_queues_test/1,
     queue_count_result_reports_run_over_limit_test/1,
+    queue_count_result_caps_at_batch_size_test/1,
     queue_count_result_excludes_skipped_queues_test/1,
     wait_for_migration_timeout_names_queue_test/1,
     crashed_worker_reports_once_test/1,
@@ -838,7 +842,8 @@ groups() ->
             synchronization_reports_named_unsynchronized_queue_test,
             leader_balance_reports_imbalanced_queues_test,
             leader_balance_ignores_queues_outside_queue_names_test,
-            eligible_count_ignores_exclusive_queues_test
+            eligible_count_ignores_exclusive_queues_test,
+            disk_estimate_counts_only_migrated_queues_test
         ]},
         %% Not parallel: meck and application env are node-wide.
         {queue_count_limit, [], [
@@ -848,6 +853,7 @@ groups() ->
             queue_count_excludes_skipped_queues_test,
             suitability_does_not_report_too_many_queues_test,
             queue_count_result_reports_run_over_limit_test,
+            queue_count_result_caps_at_batch_size_test,
             queue_count_result_excludes_skipped_queues_test
         ]},
         %% Not parallel: meck replaces modules node-wide.
@@ -860,12 +866,14 @@ groups() ->
             compat_results_convert_latin1_queue_name_test,
             check_all_converts_latin1_vhost_name_test,
             start_unsynchronized_converts_latin1_queue_name_test,
+            start_formatted_errors_give_readable_reason_test,
             status_converts_latin1_vhost_name_test,
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
             check_reads_queue_set_once_test,
             check_vhost_reads_queue_set_once_test,
             system_checks_use_given_queues_test,
+            check_lists_checks_in_start_order_test,
             check_reports_migration_in_progress_test,
             check_and_status_read_overlap_test,
             status_waits_out_a_moments_hold_test,
@@ -3692,6 +3700,38 @@ eligible_count_ignores_exclusive_queues_test(_Config) ->
         rqm_checks:check_eligible_queue_count(Opts)
     ).
 
+%% The disk estimate counts only the queues the run migrates: not a
+%% non-mirrored queue, one outside queue_names, or one the run skips (#148,
+%% #165). Each queue reports a different size, and with no free space the
+%% refusal gives the estimate.
+disk_estimate_counts_only_migrated_queues_test(_Config) ->
+    Sizes = [{<<"m.in">>, 1}, {<<"p.plain">>, 10}, {<<"m.unnamed">>, 100}, {<<"m.skipped">>, 1000}],
+    Answering = [{Name, spawn(fun() -> answer_queue_size(Bytes) end)} || {Name, Bytes} <- Sizes],
+    Queues = [
+        amqqueue:set_pid(scope_queue(Name, #{mirrored => Name =/= <<"p.plain">>}), Pid)
+     || {Name, Pid} <- Answering
+    ],
+    mock_classic_queues(Queues),
+    ok = mock_disk_space(0, 0),
+    Skipped = [
+        #unsuitable_queue{
+            resource = rabbit_misc:r(<<"/">>, queue, <<"m.skipped">>),
+            reason = queue_expires,
+            details = #{}
+        }
+    ],
+    try
+        {error, {insufficient_disk_space, #{estimated_migration_usage_bytes := Estimate}}} =
+            from_other_process(fun() ->
+                rqm_checks:check_disk_space(
+                    <<"/">>, [<<"m.in">>, <<"p.plain">>, <<"m.skipped">>], Skipped
+                )
+            end),
+        ?assertEqual(round(1 * rqm_config:disk_usage_peak_multiplier()), Estimate)
+    after
+        [exit(Pid, kill) || {_Name, Pid} <- Answering]
+    end.
+
 %% Queue count limit tests: three mirrored queues and a limit of two.
 
 mock_three_queues_over_limit() ->
@@ -3723,13 +3763,46 @@ queue_count_opts(Fields) ->
         Fields
     ).
 
-%% The /check queue_count result, with the synchronization and suitability
-%% results check_system_migration_readiness/2 would pass it.
+%% The queue_count result of /check for vhost "/", from the real
+%% check_system_migration_readiness/3, so that its wiring of the skipped
+%% queues and the options into the check is tested too (#183). The cluster
+%% checks are stubbed. Call mock_unknown_disk_space/0 first.
 queue_count_result(Opts) ->
-    VHostQueues = rqm_checks:vhost_queues(<<"/">>),
-    {Synchronization, Suitability} = rqm_checks:queue_check_results(<<"/">>, Opts, VHostQueues),
-    Skipped = rqm_checks:skipped_queues(Opts, Synchronization, Suitability),
-    rqm_checks:check_queue_count_result(<<"/">>, Opts, Skipped, VHostQueues).
+    Checks = rqm_checks:check_system_migration_readiness(<<"/">>, Opts, stub_cluster_results()),
+    [Result] = [C || #{check_type := queue_count} = C <- Checks],
+    Result.
+
+%% The checks that do not depend on the vhost, in the order
+%% cluster_check_results/0 lists them, each passed.
+stub_cluster_results() ->
+    ClusterChecks = [
+        migration_not_running,
+        shovel_plugin,
+        khepri_disabled,
+        no_rollback_pending,
+        relaxed_checks_setting,
+        active_alarms,
+        memory_usage,
+        snapshot_not_in_progress,
+        plugin_ready_on_all_nodes,
+        snapshot_permitted,
+        cluster_partitions
+    ],
+    maps:from_list([{C, #{check_type => C, status => passed}} || C <- ClusterChecks]).
+
+%% This node is the only one running, and its free disk space cannot be
+%% read, so the disk check fails before it asks any queue for its size.
+mock_unknown_disk_space() ->
+    mock_disk_space(unknown, unknown).
+
+%% This node is the only one running, with Free bytes free and a free disk
+%% limit of Limit bytes.
+mock_disk_space(Free, Limit) ->
+    ok = meck:new(rabbit_nodes, [no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
+    ok = meck:new(rabbit_disk_monitor, [non_strict, no_link]),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free, fun() -> Free end),
+    ok = meck:expect(rabbit_disk_monitor, get_disk_free_limit, fun() -> Limit end).
 
 queue_count_rejects_run_over_limit_test(_Config) ->
     mock_three_queues_over_limit(),
@@ -3759,14 +3832,40 @@ suitability_does_not_report_too_many_queues_test(_Config) ->
     mock_three_queues_over_limit(),
     ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
 
+%% /check fails a run over max_queues_for_migration, naming the limit, rather
+%% than for having no eligible queue as the 2.0.0 per-queue limit did (#183).
 queue_count_result_reports_run_over_limit_test(_Config) ->
     mock_three_queues_over_limit(),
-    ?assertMatch(
-        #{check_type := queue_count, status := failed},
+    ok = mock_unknown_disk_space(),
+    ?assertEqual(
+        #{
+            check_type => queue_count,
+            status => failed,
+            message => rqm_checks:format_validation_error(
+                {error, {too_many_queues, #{queue_count => 3, max_queues => 2}}}
+            )
+        },
         queue_count_result(#{skip_unsuitable_queues => true})
     ).
 
+%% /check passes batch_size to the queue count check: a run capped at the
+%% limit passes, and one capped above it fails (#183).
+queue_count_result_caps_at_batch_size_test(_Config) ->
+    mock_three_queues_over_limit(),
+    ok = mock_unknown_disk_space(),
+    ?assertMatch(
+        #{check_type := queue_count, status := passed},
+        queue_count_result(#{batch_size => 2})
+    ),
+    ?assertMatch(
+        #{check_type := queue_count, status := failed},
+        queue_count_result(#{batch_size => 3})
+    ).
+
+%% /check leaves the queues a start would skip out of the count, so passing
+%% it no skipped queues would fail this (#183).
 queue_count_result_excludes_skipped_queues_test(_Config) ->
+    ok = mock_unknown_disk_space(),
     mock_classic_queues([
         scope_queue(<<"m.0">>, #{}),
         scope_queue(<<"m.1">>, #{}),
@@ -4088,6 +4187,37 @@ start_unsynchronized_converts_latin1_queue_name_test(_Config) ->
         rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
     ?assertEqual([<<"caf\x{E9}"/utf8>>, <<"plain">>], Names).
 
+%% The start endpoint's 400 for an error format_validation_error/1 covers
+%% gives that text as its reason, not the raw term, including the errors
+%% #162 gave text to (#183).
+start_formatted_errors_give_readable_reason_test(_Config) ->
+    Errors = [
+        relaxed_checks_disabled,
+        alarms_active,
+        {memory_usage_too_high, #{
+            max_allowed_percent => 40, problematic_nodes => [{'a@host', {ok, 55, 1, 2}}]
+        }},
+        {snapshot_in_progress, #{
+            snapshot_id => "snap-1", volume_id => "vol-1", state => "pending", node => 'a@host'
+        }},
+        {plugin_not_ready_on_nodes, [{'a@host', starting}]}
+    ],
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:new(cowboy_req, [passthrough, no_link]),
+    ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, Req) -> Req#{test_code => Code} end),
+    lists:foreach(
+        fun(Error) ->
+            ok = meck:expect(rqm, validate_and_start, fun(_) -> {error, Error} end),
+            {stop, Req, {start, context}} =
+                rqm_mgmt:start_validated_migration(#{}, #{}, {start, context}),
+            ?assertEqual(400, maps:get(test_code, Req), Error),
+            #{<<"reason">> := Reason} =
+                rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+            ?assertEqual(rqm_checks:format_validation_error({error, Error}), Reason, Error)
+        end,
+        Errors
+    ).
+
 %% /check/all checks every vhost only when no vhost is named all; otherwise
 %% it checks that vhost, so its results match what a start on it would do
 %% (#216).
@@ -4167,33 +4297,71 @@ check_vhost_reads_queue_set_once_test(_Config) ->
 %% check passes; a read would have found a queue to migrate.
 system_checks_use_given_queues_test(_Config) ->
     mock_classic_queues([scope_queue(<<"m.a">>, #{})]),
-    ok = meck:new(rabbit_nodes, [no_link]),
-    ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
-    ok = meck:new(rabbit_disk_monitor, [non_strict, no_link]),
-    ok = meck:expect(rabbit_disk_monitor, get_disk_free, fun() -> 1 bsl 40 end),
-    ok = meck:expect(rabbit_disk_monitor, get_disk_free_limit, fun() -> 0 end),
-    ClusterChecks = [
-        migration_not_running,
-        shovel_plugin,
-        khepri_disabled,
-        no_rollback_pending,
-        relaxed_checks_setting,
-        active_alarms,
-        memory_usage,
-        snapshot_not_in_progress,
-        plugin_ready_on_all_nodes,
-        snapshot_permitted,
-        cluster_partitions
-    ],
-    ClusterResults = maps:from_list([{C, #{check_type => C}} || C <- ClusterChecks]),
+    ok = mock_disk_space(1 bsl 40, 0),
     Checks = rqm_checks:check_system_migration_readiness(
-        <<"/">>, #{}, ClusterResults, {ok, ok}, []
+        <<"/">>, #{}, stub_cluster_results(), {ok, ok}, []
     ),
     Statuses = maps:from_list([{T, St} || #{check_type := T, status := St} <- Checks]),
     ?assertMatch(
         #{queue_count := failed, disk_space := passed, leader_balance := passed}, Statuses
     ),
     ?assertEqual(0, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')).
+
+%% /check lists its checks in the order a start runs them, as its doc comment
+%% and docs/HTTP_API.md say (#183). The start's order is the order
+%% rqm:pre_migration_validation/2 calls each check, after the migration lock
+%% that migration_not_running reports; the checks it runs again at the end
+%% count where they first run. Moving snapshot_permitted before
+%% cluster_partitions in /check would fail this.
+check_lists_checks_in_start_order_test(_Config) ->
+    %% The list in docs/HTTP_API.md.
+    Documented = [
+        migration_not_running,
+        shovel_plugin,
+        khepri_disabled,
+        no_rollback_pending,
+        relaxed_checks_setting,
+        leader_balance,
+        queue_synchronization,
+        queue_suitability,
+        disk_space,
+        active_alarms,
+        memory_usage,
+        plugin_ready_on_all_nodes,
+        cluster_partitions,
+        queue_count,
+        snapshot_not_in_progress,
+        snapshot_permitted
+    ],
+    mock_classic_queues([]),
+    ok = mock_unknown_disk_space(),
+    Checks = rqm_checks:check_system_migration_readiness(<<"/">>, #{}, stub_cluster_results()),
+    ?assertEqual(Documented, [T || #{check_type := T} <- Checks]),
+    CheckTypes = #{
+        check_shovel_plugin => shovel_plugin,
+        check_khepri_disabled => khepri_disabled,
+        check_no_rollback_pending => no_rollback_pending,
+        check_relaxed_checks_setting => relaxed_checks_setting,
+        check_leader_balance => leader_balance,
+        check_queue_synchronization => queue_synchronization,
+        check_queue_suitability => queue_suitability,
+        check_disk_space => disk_space,
+        check_active_alarms => active_alarms,
+        check_memory_usage => memory_usage,
+        check_plugin_ready_on_all_nodes => plugin_ready_on_all_nodes,
+        check_cluster_partitions => cluster_partitions,
+        check_eligible_queue_count => queue_count,
+        check_snapshot_not_in_progress => snapshot_not_in_progress,
+        check_snapshot_permitted_on_all_nodes => snapshot_permitted
+    },
+    mock_validation_chain(),
+    ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
+    Called = [
+        maps:get(F, CheckTypes)
+     || {_Pid, {rqm_checks, F, _Args}, _Result} <- meck:history(rqm_checks),
+        is_map_key(F, CheckTypes)
+    ],
+    ?assertEqual(Documented, [migration_not_running | lists:uniq(Called)]).
 
 %% The first read of the vhost's queues finds m.a suitable; every later read
 %% finds it with x-expires, and m.b declared.
@@ -4364,6 +4532,7 @@ compat_issue_types(Results) ->
 %% #148 case 6: with skip, a non-mirrored queue used to make /check report
 %% ready when start would fail because every mirrored queue is skipped.
 check_queue_count_fails_when_all_mirrored_skipped_test(_Config) ->
+    ok = mock_unknown_disk_space(),
     mock_classic_queues([
         scope_queue(<<"p.plain">>, #{mirrored => false}),
         scope_queue(<<"m.bad">>, #{args => [{<<"x-expires">>, long, 3600000}]})
@@ -4378,6 +4547,7 @@ check_queue_count_fails_when_all_mirrored_skipped_test(_Config) ->
     ).
 
 check_queue_count_fails_when_named_queues_skipped_test(_Config) ->
+    ok = mock_unknown_disk_space(),
     mock_classic_queues([
         scope_queue(<<"m.a">>, #{}),
         scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
@@ -6199,6 +6369,14 @@ answer_queue_info() ->
         {'$gen_call', From, {info, _Items}} ->
             gen:reply(From, {ok, [{messages, 1}, {message_bytes, 100}]}),
             answer_queue_info()
+    end.
+
+%% Answers classic queue info calls as a queue holding Bytes of messages.
+answer_queue_size(Bytes) ->
+    receive
+        {'$gen_call', From, {info, _Items}} ->
+            gen:reply(From, {ok, [{messages, 1}, {message_bytes, Bytes}]}),
+            answer_queue_size(Bytes)
     end.
 
 %% Holds the migration lock as a status read does, until killed.
