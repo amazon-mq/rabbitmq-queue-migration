@@ -102,6 +102,7 @@
     start_waits_out_a_status_read_test/1,
     start_refused_when_migration_fails_before_record_test/1,
     migration_without_lock_recorded_not_started_test/1,
+    migration_without_lock_with_taken_id_refused_test/1,
     migration_lets_start_go_holding_lock_test/1,
     migration_with_taken_id_refused_test/1,
     overlapping_status_reads_test/1,
@@ -864,6 +865,7 @@ groups() ->
             start_waits_out_a_status_read_test,
             start_refused_when_migration_fails_before_record_test,
             migration_without_lock_recorded_not_started_test,
+            migration_without_lock_with_taken_id_refused_test,
             migration_lets_start_go_holding_lock_test,
             migration_with_taken_id_refused_test,
             overlapping_status_reads_test,
@@ -5635,6 +5637,31 @@ migration_without_lock_recorded_not_started_test(_Config) ->
                 MigrationId, <<"/">>, false, undefined, '_'
             ])
         )
+    after
+        exit(Holder, kill)
+    end.
+
+%% A migration that cannot take the lock, and whose id already has a record,
+%% refuses its start rather than answer with that other migration's id (#314).
+migration_without_lock_with_taken_id_refused_test(_Config) ->
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, create_not_started_migration, 5, {error, exists}),
+    Holder = hold_migration_lock(),
+    Self = self(),
+    MigrationId = {1, node()},
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
+    try
+        ?assertEqual(
+            {error, {migration_exists, MigrationId}},
+            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+                Self ! {let_go, Started}
+            end)
+        ),
+        receive
+            {let_go, Started} ->
+                ?assertEqual({error, {migration_exists, MigrationId}}, Started)
+        after 0 -> ct:fail(start_not_let_go)
+        end
     after
         exit(Holder, kill)
     end.

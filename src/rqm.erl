@@ -541,6 +541,8 @@ run_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts) ->
 %% after the start took the lock: the start's own hold never blocks it. If it
 %% still cannot take the lock, it records a failed migration before letting
 %% the start go, so that the id the start endpoint returns has a status.
+%% If that id already has a record, the start is refused instead: its id
+%% would name another migration (#314).
 run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, LetStartGo) ->
     try
         case global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES) of
@@ -559,9 +561,7 @@ run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, Le
                         handle_migration_result(Error, VHost)
                 end;
             false ->
-                Result = record_not_started(Opts),
-                LetStartGo(ok),
-                Result
+                not_started(record_not_started(Opts), LetStartGo)
         end
     catch
         Class:Reason:Stack ->
@@ -590,14 +590,21 @@ record_not_started(
         )
     of
         ok ->
-            ok;
+            {error, in_progress};
         {error, exists} ->
             ?LOG_WARNING(
                 "rqm: migration ~s already has a record; leaving it as it is",
                 [format_migration_id(MigrationId)]
-            )
-    end,
-    {error, in_progress}.
+            ),
+            {error, {migration_exists, MigrationId}}
+    end.
+
+not_started({error, in_progress} = Result, LetStartGo) ->
+    LetStartGo(ok),
+    Result;
+not_started({error, {migration_exists, _}} = Result, LetStartGo) ->
+    LetStartGo(Result),
+    Result.
 
 log_start_exception(Class, Reason, Stack) ->
     ?LOG_ERROR("rqm: exception in ~tp", [?MODULE]),
