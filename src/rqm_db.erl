@@ -12,7 +12,7 @@
 -include_lib("rabbit_common/include/rabbit.hrl").
 
 %% How a quorum queue's message count is read: each attempt waits this long
-%% for the queue's leader, and a failed attempt is retried after a pause.
+%% for an answer, and a failed attempt is retried after a pause.
 -define(QUORUM_COUNT_TIMEOUT_MS, 5000).
 -define(QUORUM_COUNT_ATTEMPTS, 4).
 -ifdef(TEST).
@@ -104,12 +104,15 @@ get_message_count(Resource) when is_record(Resource, resource) ->
             {ok, 0}
     end.
 
-%% Counts every message the queue holds: ready, and checked out but not yet
+%% Counts the messages a shovel can move: ready, and checked out but not yet
 %% settled, such as those a shovel has taken and not acknowledged (#322).
-%% A failed read is retried, and raises if it keeps failing, because a
-%% count read as 0 could let a source that still holds messages be deleted.
+%% Messages held for at-least-once dead lettering are left out, as no shovel
+%% moves them. A failed read is retried with the queue's current leader, which
+%% can have changed since the caller read its record, and raises if it keeps
+%% failing, because a count read as 0 could let a source that still holds
+%% messages be deleted.
 quorum_message_count(QName, Leader, AttemptsLeft) ->
-    case ra:local_query(Leader, fun rabbit_fifo:query_messages_total/1, ?QUORUM_COUNT_TIMEOUT_MS) of
+    case ra:local_query(Leader, fun shovel_movable_count/1, ?QUORUM_COUNT_TIMEOUT_MS) of
         {ok, {_, Count}, _} when is_integer(Count) ->
             Count;
         Error when AttemptsLeft > 1 ->
@@ -117,9 +120,18 @@ quorum_message_count(QName, Leader, AttemptsLeft) ->
                 rabbit_misc:rs(QName), Error
             ]),
             timer:sleep(?QUORUM_COUNT_RETRY_MS),
-            quorum_message_count(QName, Leader, AttemptsLeft - 1);
+            quorum_message_count(QName, current_leader(QName, Leader), AttemptsLeft - 1);
         Error ->
             erlang:error({message_count_unavailable, QName, Error})
+    end.
+
+shovel_movable_count(State) ->
+    rabbit_fifo:query_messages_ready(State) + rabbit_fifo:query_messages_checked_out(State).
+
+current_leader(QName, Leader) ->
+    case rabbit_amqqueue:lookup(QName) of
+        {ok, Q} -> amqqueue:get_pid(Q);
+        {error, not_found} -> Leader
     end.
 
 %% Migration record operations

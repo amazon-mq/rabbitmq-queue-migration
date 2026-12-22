@@ -70,6 +70,7 @@
     node_lost_error_text_test/1,
     quorum_count_includes_checked_out_test/1,
     quorum_count_read_retried_test/1,
+    quorum_count_retry_uses_current_leader_test/1,
     quorum_count_read_failure_raises_test/1,
     all/0,
     groups/0,
@@ -760,6 +761,7 @@ groups() ->
         {quorum_message_count, [], [
             quorum_count_includes_checked_out_test,
             quorum_count_read_retried_test,
+            quorum_count_retry_uses_current_leader_test,
             quorum_count_read_failure_raises_test
         ]},
         {shovel_verification, [], [
@@ -9551,17 +9553,22 @@ quorum_queue_for_count() ->
     Q0 = amqqueue:new(QName, none, true, false, none, [], <<"/">>, #{}, rabbit_quorum_queue),
     amqqueue:set_pid(Q0, {'%2F_tmp_q', node()}).
 
-%% The count is the queue's total, ready plus checked out, not only ready.
+%% The count is ready plus checked out, not only ready, and leaves out
+%% messages held for at-least-once dead lettering.
 quorum_count_includes_checked_out_test(_Config) ->
+    ok = meck:new(rabbit_fifo, [no_link, non_strict]),
+    ok = meck:expect(rabbit_fifo, query_messages_ready, 1, 4),
+    ok = meck:expect(rabbit_fifo, query_messages_checked_out, 1, 3),
     ok = meck:new(ra, [no_link, passthrough]),
     ok = meck:expect(ra, local_query, fun(_, Fun, _) ->
-        ?assertEqual(fun rabbit_fifo:query_messages_total/1, Fun),
-        {ok, {{1, 1}, 7}, {'%2F_tmp_q', node()}}
+        {ok, {{1, 1}, Fun(fifo_state)}, {'%2F_tmp_q', node()}}
     end),
     ?assertEqual({ok, 7}, rqm_db:get_message_count(quorum_queue_for_count())).
 
 %% A failed read is retried rather than read as 0.
 quorum_count_read_retried_test(_Config) ->
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
     ok = meck:new(ra, [no_link, passthrough]),
     ok = meck:expect(
         ra,
@@ -9576,8 +9583,26 @@ quorum_count_read_retried_test(_Config) ->
     ?assertEqual({ok, 5}, rqm_db:get_message_count(quorum_queue_for_count())),
     ?assertEqual(3, meck:num_calls(ra, local_query, '_')).
 
+%% A retry asks the queue's current leader, which can have changed since the
+%% caller read the queue's record.
+quorum_count_retry_uses_current_leader_test(_Config) ->
+    Moved = {'%2F_tmp_q', 'rabbit@elsewhere'},
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun(_) ->
+        {ok, amqqueue:set_pid(quorum_queue_for_count(), Moved)}
+    end),
+    ok = meck:new(ra, [no_link, passthrough]),
+    ok = meck:expect(ra, local_query, fun
+        (L, _, _) when L =:= Moved -> {ok, {{1, 1}, 2}, Moved};
+        (_, _, _) -> {error, noproc}
+    end),
+    ?assertEqual({ok, 2}, rqm_db:get_message_count(quorum_queue_for_count())),
+    ?assert(meck:called(ra, local_query, [Moved, '_', '_'])).
+
 %% A read that keeps failing raises instead of reporting an empty queue.
 quorum_count_read_failure_raises_test(_Config) ->
+    ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
     ok = meck:new(ra, [no_link, passthrough]),
     ok = meck:expect(ra, local_query, 3, {timeout, {'%2F_tmp_q', node()}}),
     ?assertError(
