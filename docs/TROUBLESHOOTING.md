@@ -193,7 +193,7 @@ curl -u guest:guest -X POST \
 
 **Error:** `plugin_not_ready_on_nodes`
 
-**Cause:** The pre-migration validation chain checks every running cluster node and refuses to start the migration unless all nodes confirm the queue-migration plugin is `ready`. A node will be flagged here when its `rqm_init_state` reports `initializing` or `failed`, or when an `erpc:call` to that node returns an error such as `{erpc, timeout}` or `{erpc, noconnection}`.
+**Cause:** The pre-migration validation chain checks every running cluster node, once with the other checks and again after the snapshot checks, and refuses to start the migration unless all nodes confirm the queue-migration plugin is `ready`. A node will be flagged here when its `rqm_init_state` reports `initializing` or `failed`, or when an `erpc:call` to that node returns an error such as `{erpc, timeout}` or `{erpc, noconnection}`.
 
 The error term lists the affected nodes and what each reported, e.g.:
 

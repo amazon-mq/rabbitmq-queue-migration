@@ -50,7 +50,7 @@ While any migration is `rollback_pending`, no other migration can start (see [Ro
 }
 ```
 
-For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots. The plugin on that node must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); if it reports `failed`, or the call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization). It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
+For tooling that runs on a cluster node, `rqm:mark_rollback_completed/1` does the same as `{"status": "rollback_completed"}`, through `rabbitmqctl eval`. Use it after the cluster has been restored from the migration's snapshots. The plugin on that node must report `ready` (`rabbitmqctl eval 'rqm_init_state:status().'`); otherwise the call changes nothing and returns `{error,{plugin_not_ready,Status}}`. If it reports `failed`, or the status call fails with `noproc` because the plugin failed to start, see [Plugin Initialization](TROUBLESHOOTING.md#plugin-initialization). It takes the migration's `id` exactly as this API and `rqm:get_rollback_pending_migration_json/0` return it, and applies the same rules:
 
 ```bash
 rabbitmqctl eval 'rqm:mark_rollback_completed(<<"g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE">>).'
@@ -63,6 +63,7 @@ rabbitmqctl eval 'rqm:mark_rollback_completed(<<"g2gCbgYAALIy8poBdwxyYWJiaXRAbm9
 | `{error,{conflict,Status}}` | The migration is left unchanged: its status, for example `completed`, does not allow the change, or a migration is running (`409 Conflict`). `Status` is its current status |
 | `{error,not_found}` | No migration has this id (`404`) |
 | `{error,invalid_migration_id}` | The id is not a migration id |
+| `{error,{plugin_not_ready,Status}}` | Nothing was changed: the plugin on this node is `initializing`, `failed`, or `unavailable` (not running), and its tables may not be loaded (`503`) |
 
 `rollback_skipped` follows the same rules: a migration that is `rollback_pending`, `in_progress` or `interrupted`, or `failed` by the one-time fix, can be marked, and any other status, apart from a repeat, gets `409 Conflict`. A migration that is `in_progress`, or `interrupted` without a completion time, while no migration is running did not finish, for example because its coordinating node was restarted, and no other migration can start until it is marked. Its other nodes may still be migrating the queues they were given; see Coordinator Stopped in the troubleshooting guide for what to do after marking it. While a cluster node is down or partitioned, such a migration's coordinator may still be running on the other side, so it can't be marked `rollback_skipped` and the response is `409 Conflict`.
 
@@ -131,11 +132,11 @@ The plugin is still attempting to set up its tables, or to run the one-time fix.
   "max_attempts": 10,
   "started_at": "2026-06-05T17:55:00Z",
   "failed_at": "2026-06-05T18:00:00Z",
-  "error": "{timeout_waiting_for_tables, [...], [queue_migration, queue_migration_status]}"
+  "error": "Table setup failed; the broker log has the last error, in an 'rqm: schema setup failed after 10 attempts' entry"
 }
 ```
 
-The plugin exhausted its retry budget. The plugin's HTTP API will continue to return 503 until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on each broker node.
+The plugin exhausted its retry budget. The body is sent before the caller is authorised, so `error` points to the broker log, which has the last setup error, rather than carrying it. The plugin's HTTP API will continue to return 503 until an operator runs `rabbitmq-plugins disable rabbitmq_queue_migration` followed by `rabbitmq-plugins enable rabbitmq_queue_migration` on each broker node.
 
 The same `failed` body, with `attempts` and `max_attempts` both 1, is returned when the plugin failed to start at all during broker boot, for example because its supervisor could not start; `error` then points to the broker log, which has the reason (the body is sent before the caller is authorised, so it does not carry the reason itself). The broker keeps running without the plugin, and the broker log has an `[error] rqm: the plugin failed to start and is unavailable` entry after the error that caused it. On that node, `rabbitmqctl eval 'rqm_init_state:status().'` fails with `noproc`. Fix the cause, then disable and enable the plugin on that node (or restart the node). If the plugin fails to start on `rabbitmq-plugins enable` on a running broker, the command fails with `could_not_start` instead, and the node keeps running.
 
