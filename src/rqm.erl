@@ -3644,10 +3644,18 @@ restore_connection_listeners(
 ) when Node =:= node() ->
     ?LOG_DEBUG("rqm: restoring normal operations for vhost ~ts", [VHost]),
 
-    % Step 1: Resume suspended listeners to allow new AMQP connections
+    % Step 1: Resume suspended listeners to allow new AMQP connections. The
+    % guard resumes them and stops watching them in one step, so that it does
+    % not resume them again if this coordinator exits afterwards (#297).
     ?LOG_DEBUG("rqm: resuming suspended listeners"),
-    {ok, _ResumedListeners} = rqm_util:resume_non_http_listeners(SuspendedListeners),
-    ok = rqm_listener_guard:release(maps:get(guard_token, ConnectionPreparationState, undefined)),
+    case rqm_listener_guard:resume(maps:get(guard_token, ConnectionPreparationState, undefined)) of
+        {ok, _ResumedByGuard} ->
+            ok;
+        guard_resumes ->
+            ?LOG_DEBUG("rqm: the listener guard resumes the listeners for vhost ~ts", [VHost]);
+        not_held ->
+            {ok, _ResumedListeners} = rqm_util:resume_non_http_listeners(SuspendedListeners)
+    end,
 
     RestorationState = #{
         vhost => VHost,

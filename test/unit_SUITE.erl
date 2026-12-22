@@ -202,6 +202,8 @@
     failed_connection_close_resumes_listeners_test/1,
     failed_preparation_leaves_superseded_listeners_test/1,
     guard_release_if_current_test/1,
+    guard_resume_test/1,
+    restore_resumes_through_guard_test/1,
     guard_resumes_when_coordinator_lost_test/1,
     guard_waits_for_local_work_test/1,
     guard_drops_tasks_of_exited_pool_test/1,
@@ -627,6 +629,8 @@ groups() ->
             failed_connection_close_resumes_listeners_test,
             failed_preparation_leaves_superseded_listeners_test,
             guard_release_if_current_test,
+            guard_resume_test,
+            restore_resumes_through_guard_test,
             reported_node_down_waits_for_others_test,
             preparation_cleanup_counts_each_node_once_test,
             late_preparation_listeners_resumed_under_lock_test,
@@ -7379,9 +7383,9 @@ failed_connection_close_resumes_listeners_test(_Config) ->
     Token = make_ref(),
     ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
     ok = meck:expect(rqm_listener_guard, suspend, fun(_) -> {ok, [listener_1], Token} end),
-    ok = meck:expect(rqm_listener_guard, release, fun(T) ->
+    ok = meck:expect(rqm_listener_guard, release_if_current, fun(T) ->
         Self ! {released, T},
-        ok
+        true
     end),
     ok = meck:new(rqm_util, [passthrough, no_link]),
     ok = meck:expect(rqm_util, close_and_list_client_connections, fun() -> exit(noproc) end),
@@ -7390,6 +7394,8 @@ failed_connection_close_resumes_listeners_test(_Config) ->
         {ok, Listeners}
     end),
     ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    %% The suspension is the coordinator's, for its migration (#297).
+    ?assert(meck:called(rqm_listener_guard, suspend, [{self(), 1}])),
     receive
         {resumed, Resumed} -> ?assertEqual([listener_1], Resumed)
     after 0 ->
@@ -7420,6 +7426,60 @@ failed_preparation_leaves_superseded_listeners_test(_Config) ->
         {resumed, Resumed} -> ct:fail({resumed, Resumed})
     after 0 ->
         ok
+    end.
+
+%% resume/1 resumes the suspension the guard watches and stops watching it in
+%% the same step, so a coordinator that exits afterwards has nothing resumed
+%% again; one whose coordinator is lost is left to the guard (#297).
+guard_resume_test(_Config) ->
+    Guard = start_listener_guard(),
+    try
+        First = coordinator(),
+        {ok, [l1], Token} = rqm_listener_guard:suspend({First, migration_id(1)}),
+        ?assertEqual(not_held, rqm_listener_guard:resume(make_ref())),
+        ?assertEqual(not_held, rqm_listener_guard:resume(undefined)),
+        ?assertEqual({ok, [l1]}, rqm_listener_guard:resume(Token)),
+        assert_resumed([l1]),
+        ?assertEqual(not_held, rqm_listener_guard:resume(Token)),
+        ok = stop_coordinator(First),
+        assert_not_resumed(),
+        %% Lost, the guard resumes it, and the coordinator's resume does not.
+        Second = coordinator(),
+        {ok, [l1], Lost} = rqm_listener_guard:suspend({Second, migration_id(2)}),
+        ok = stop_coordinator(Second),
+        assert_resumed([l1]),
+        ?assertEqual(guard_resumes, rqm_listener_guard:resume(Lost)),
+        assert_not_resumed()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The migration's own restore resumes through the guard, and resumes the
+%% listeners itself only when the guard holds no suspension for them (#297).
+restore_resumes_through_guard_test(_Config) ->
+    Self = self(),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    Token = make_ref(),
+    ConnectionState = #{
+        node => node(), vhost => <<"/">>, suspended_listeners => [l1], guard_token => Token
+    },
+    ok = meck:expect(rqm_listener_guard, resume, 1, guard_resumes),
+    {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+    ?assert(meck:called(rqm_listener_guard, resume, [Token])),
+    receive
+        {resumed, Resumed} -> ct:fail({resumed, Resumed})
+    after 0 -> ok
+    end,
+    ok = meck:expect(rqm_listener_guard, resume, 1, not_held),
+    {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+    receive
+        {resumed, [l1]} -> ok
+    after 0 -> ct:fail(listeners_not_resumed)
     end.
 
 %% release_if_current/1 releases only the suspension the guard watches, and

@@ -64,6 +64,7 @@
     suspend/1,
     release/1,
     release_if_current/1,
+    resume/1,
     coordinator_done/1,
     submit/2,
     work_begin/1,
@@ -175,6 +176,20 @@ release_if_current(undefined) ->
     true;
 release_if_current(Token) when is_reference(Token) ->
     call({release_if_current, Token}, true).
+
+%% For the coordinator's own resume, when its migration restores the
+%% listeners: resumes, in this process, the listeners suspended with Token,
+%% and stops watching them in the same step, so that a coordinator that exits
+%% afterwards does not have them resumed a second time (#297). It returns
+%% {ok, Listeners} then. It returns guard_resumes if their coordinator is
+%% lost, as this process resumes them once the node's work ends, or did
+%% already; and not_held if it holds no such suspension, as when it
+%% restarted or none was running, so that the caller resumes them itself.
+-spec resume(reference() | undefined) -> {ok, [term()]} | guard_resumes | not_held.
+resume(undefined) ->
+    not_held;
+resume(Token) when is_reference(Token) ->
+    call({resume, Token}, not_held).
 
 %% The coordinator ended migration Owner, {Coordinator, MigrationId}, without
 %% restoring this node's listeners, as when the migration fails. The node
@@ -316,6 +331,24 @@ handle_call({release, Token}, _From, #state{suspension = #suspension{token = Tok
     {reply, ok, State#state{suspension = undefined}};
 handle_call({release, _Stale}, _From, State) ->
     {reply, ok, State};
+handle_call(
+    {resume, Token},
+    _From,
+    #state{suspension = #suspension{token = Token, orphaned = false, listeners = Listeners} = S} =
+        State
+) ->
+    ok = forget(S),
+    ok = lists:foreach(fun resume_listener/1, Listeners),
+    {reply, {ok, Listeners}, State#state{suspension = undefined}};
+handle_call(
+    {resume, Token}, _From, #state{suspension = #suspension{token = Token, orphaned = true}} = State
+) ->
+    {reply, guard_resumes, State};
+handle_call({resume, Token}, _From, #state{resumed = Resumed} = State) ->
+    case lists:member(Token, Resumed) of
+        true -> {reply, guard_resumes, State};
+        false -> {reply, not_held, State}
+    end;
 handle_call(
     {release_if_current, Token},
     _From,
