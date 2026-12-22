@@ -345,7 +345,9 @@ handle_check_khepri_disabled({error, khepri_enabled}, _Opts) ->
 handle_check_no_rollback_pending(ok, Opts) ->
     pre_migration_validation(relaxed_checks_setting, Opts);
 handle_check_no_rollback_pending({error, {Unresolved, _}} = Error, _Opts) when
-    Unresolved =:= rollback_pending; Unresolved =:= orphaned_in_progress
+    Unresolved =:= rollback_pending;
+    Unresolved =:= orphaned_in_progress;
+    Unresolved =:= earlier_migration_work
 ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
     Error;

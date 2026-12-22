@@ -388,6 +388,14 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 ]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
+        {error, {earlier_migration_work, #{nodes := Nodes, shovels := Shovels}}} = Error ->
+            ErrorJson = rabbit_json:encode(#{
+                error => bad_request,
+                reason => rqm_checks:format_validation_error(Error),
+                nodes_with_migration_work => Nodes,
+                migration_shovels => [#{vhost => VHost, name => Name} || {VHost, Name} <- Shovels]
+            }),
+            bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,

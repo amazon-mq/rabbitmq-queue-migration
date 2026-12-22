@@ -84,6 +84,7 @@
     submit/2,
     work_begin/1,
     work_done/1,
+    has_work/0,
     owns/1
 ]).
 
@@ -330,6 +331,13 @@ work_done(undefined) ->
 work_done(Ticket) when is_reference(Ticket) ->
     gen_server:cast(?MODULE, {work_done, Ticket}).
 
+%% Whether this node has migration work queued or running, not counting
+%% tasks of an exited pool that never started: those find their migration
+%% ended if they do start. False if the guard is not running.
+-spec has_work() -> boolean().
+has_work() ->
+    call(has_work, false).
+
 -ifdef(TEST).
 work_count() ->
     map_size((sys:get_state(?MODULE))#state.work).
@@ -535,6 +543,9 @@ handle_call({work_begin, {Coordinator, _} = Owner}, {Pid, _}, #state{work = Work
             MRef = erlang:monitor(process, Pid),
             {reply, {ok, MRef}, State#state{work = Work#{MRef => {running, MRef}}}}
     end;
+handle_call(has_work, _From, #state{work = Work} = State) ->
+    HasWork = lists:any(fun(W) -> element(1, W) =/= stranded end, maps:values(Work)),
+    {reply, HasWork, State};
 handle_call(_Request, _From, State) ->
     {reply, {error, unknown_request}, State}.
 

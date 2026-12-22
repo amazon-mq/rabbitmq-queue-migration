@@ -434,6 +434,8 @@ Records left this way by a plugin version before 2.2.0 are marked `failed` the f
 1. Mark the migration `rollback_skipped` (the **Keep Cluster As Is (Skip Rollback)** button on its details page), so the queues not yet started are skipped. After a restore from its snapshots, mark it `rollback_completed` instead, and stop here.
 2. Wait until its queues' statuses stop changing on its details page. If a queue fails meanwhile, the migration becomes `rollback_pending`; mark it `rollback_skipped` again.
 3. Check `GET /api/shovels` for shovels named `migration_<queue name>_p1` or `_p2`, and delete any left for its queues.
+
+   A start is refused until steps 2 and 3 are done: while any node still has migration tasks queued or running, or any vhost has a shovel parameter named this way.
 4. Check each queue still `in_progress` or `failed` as for [Partial Migration Recovery](#partial-migration-recovery), and recover any messages left in its temporary queue (`tmp_<timestamp>_<queue name>`).
 
 #### 4. Network Issues

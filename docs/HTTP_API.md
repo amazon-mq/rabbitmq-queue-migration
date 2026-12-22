@@ -789,7 +789,7 @@ These are the checks a start runs, in the same order. A check of `all` vhosts ru
 - `migration_not_running` - No migration is running and no other start is being checked; a start is refused with a 400 otherwise (see [Migration Already Running](#error-handling))
 - `shovel_plugin` - rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 - `khepri_disabled` - Khepri database disabled
-- `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`
+- `no_rollback_pending` - No earlier migration, in any vhost, is `rollback_pending`, left unfinished by a coordinator that stopped, or still doing work after it was marked
 - `relaxed_checks_setting` - Relaxed argument checks enabled
 - `leader_balance` - Queue leaders balanced across nodes
 - `queue_synchronization` - All mirrored queues synchronized
@@ -1073,6 +1073,19 @@ One or more earlier migrations, in any vhost, failed and are waiting for a rollb
 An earlier migration's record is still `in_progress`, or `interrupted` without a completion time, but no migration is running and every cluster node is up: its coordinator stopped, for example because its node was restarted. Other nodes may still be migrating its queues, and its snapshots can still be restored, which would undo any later migration. This is reported only when no migration is `rollback_pending`. `/check` reports it as its `no_rollback_pending` check.
 
 **Action:** As for Rollback Pending: mark each migration listed `rollback_skipped` (the management UI shows a **Keep Cluster As Is (Skip Rollback)** button on its details page), or restore and mark it `rollback_completed`, then start again.
+
+**Earlier Migration Work Still Going On:**
+```json
+{
+  "error": "bad_request",
+  "reason": "Work from an earlier migration whose coordinator stopped is still going on: migration tasks are still running on rabbit@node2; migration shovels are left: migration_orders_p1 in vhost /. Before starting another migration, wait for its queues' statuses to stop changing, and delete the migration shovels left for its queues. See Coordinator Stopped in the plugin's troubleshooting guide.",
+  "nodes_with_migration_work": ["rabbit@node2"],
+  "migration_shovels": [{"vhost": "/", "name": "migration_orders_p1"}]
+}
+```
+An earlier migration's coordinator stopped and the migration has been marked, but its work is still going on. Either a node still has migration tasks queued or running, or a shovel parameter named `migration_<queue name>_p1` or `_p2` is left in some vhost. A later migration could reuse those shovels' names and queues. As with Migration Stopped Without Finishing, this is reported only while no migration is running and every cluster node is up, and `/check` reports it as its `no_rollback_pending` check.
+
+**Action:** Do steps 2 and 3 of [Coordinator Stopped](TROUBLESHOOTING.md#3-coordinator-stopped), then start again.
 
 **Validation Failed:**
 ```json

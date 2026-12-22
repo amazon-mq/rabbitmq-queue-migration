@@ -485,6 +485,7 @@
     rollback_skipped_ends_rollback_pending_test/1,
     rollback_pending_blocks_start_test/1,
     orphaned_in_progress_blocks_start_test/1,
+    earlier_migration_work_blocks_start_test/1,
     orphaned_migration_detail_test/1,
     rollback_pending_error_names_migration_test/1,
     start_refused_while_rollback_pending_test/1,
@@ -1049,6 +1050,7 @@ groups() ->
             rollback_skipped_ends_rollback_pending_test,
             rollback_pending_blocks_start_test,
             orphaned_in_progress_blocks_start_test,
+            earlier_migration_work_blocks_start_test,
             orphaned_migration_detail_test,
             status_endpoint_marks_rollback_test,
             mark_rollback_completed_test,
@@ -6871,6 +6873,24 @@ mock_validation_chain() ->
 
 %% The plugin's state on this node, as rqm_checks:local_plugin_status/0
 %% reports it.
+%% The shovel parameters in every vhost, as {VHost, Name}, on a cluster of
+%% this node alone.
+mock_migration_shovels(Shovels) ->
+    [
+        case catch meck:new(M, [passthrough, no_link]) of
+            ok -> ok;
+            {'EXIT', {{already_started, _}, _}} -> ok
+        end
+     || M <- [rabbit_runtime_parameters, rabbit_nodes]
+    ],
+    ok = meck:expect(rabbit_nodes, list_running, 0, [node()]),
+    meck:expect(rabbit_runtime_parameters, list_component, fun(<<"shovel">>) ->
+        [
+            [{vhost, VHost}, {component, <<"shovel">>}, {name, Name}, {value, []}]
+         || {VHost, Name} <- Shovels
+        ]
+    end).
+
 mock_local_plugin_status(Status) ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
     meck:expect(rqm_checks, local_plugin_status, 0, Status).
@@ -7163,6 +7183,7 @@ rollback_skipped_ends_rollback_pending_test(_Config) ->
 %% again once that migration's rollback is completed or skipped.
 rollback_pending_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
+    ok = mock_migration_shovels([]),
     {atomic, ok} = mnesia:clear_table(queue_migration),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
     Restored = new_migration(blocks_restored),
@@ -7199,6 +7220,7 @@ rollback_pending_blocks_start_test(_Config) ->
 %% migration runs. Rollback_pending migrations are reported first (#246).
 orphaned_in_progress_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
+    ok = mock_migration_shovels([]),
     {atomic, ok} = mnesia:clear_table(queue_migration),
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:expect(rqm, status, 0, {ok, not_running}),
@@ -7252,6 +7274,60 @@ orphaned_in_progress_blocks_start_test(_Config) ->
     ?assert(Has(<<"orders">>)),
     ?assert(Has(<<"mark each one rollback_skipped">>)),
     ?assert(Has(<<"restore the cluster from its snapshots">>)).
+
+%% Once a lost coordinator's migration is marked, its tasks on other nodes and
+%% its shovels can still be going on, so a start is refused until they end
+%% (#293). Only shovels named as migration shovels count.
+earlier_migration_work_blocks_start_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    cluster_healthy(true),
+    ok = mock_migration_shovels([
+        {<<"orders">>, <<"migration_q1_p1">>},
+        {<<"/">>, <<"migration_q2_p2">>},
+        {<<"/">>, <<"migration_q3">>},
+        {<<"/">>, <<"my_shovel_p1">>}
+    ]),
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, has_work, 0, false),
+    Shovels = [{<<"/">>, <<"migration_q2_p2">>}, {<<"orders">>, <<"migration_q1_p1">>}],
+    ?assertEqual(
+        {error, {earlier_migration_work, #{nodes => [], shovels => Shovels}}},
+        rqm_checks:check_no_rollback_pending(true)
+    ),
+    ok = mock_migration_shovels([]),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ok = meck:expect(rqm_listener_guard, has_work, 0, true),
+    Tasks = {error, {earlier_migration_work, #{nodes => [node()], shovels => []}}},
+    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending()),
+    %% While a node is down or partitioned, the coordinator may be running on
+    %% the other side.
+    cluster_healthy(false),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    cluster_healthy(true),
+    %% While a migration runs, /check cannot tell its work from a left-over one.
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
+    %% An unmarked orphan is reported first.
+    Orphaned = new_migration(orphaned_with_work),
+    ?assertEqual(
+        {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
+        rqm_checks:check_no_rollback_pending(true)
+    ),
+    Message = rqm_checks:format_validation_error(
+        {error,
+            {earlier_migration_work, #{
+                nodes => ['rabbit@node2'], shovels => [{<<"orders">>, <<"migration_q1_p1">>}]
+            }}}
+    ),
+    Has = fun(Part) -> binary:match(Message, Part) =/= nomatch end,
+    ?assert(Has(<<"migration tasks are still running on rabbit@node2">>)),
+    ?assert(Has(<<"migration_q1_p1 in vhost orders">>)),
+    ?assert(Has(<<"Coordinator Stopped">>)).
 
 %% A migration's details say whether it is left in_progress with no
 %% migration running, so the page offers Skip rather than waiting (#246).
@@ -8281,6 +8357,7 @@ guard_waits_for_local_work_test(_Config) ->
         ok = rqm_listener_guard:submit(rqm_test_pool, waiting_task()),
         Task = next_task(),
         {ok, Dispatch} = rqm_listener_guard:work_begin({Coordinator, migration_id(1)}),
+        ?assert(rqm_listener_guard:has_work()),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed(),
         ?assertEqual(
@@ -8291,8 +8368,10 @@ guard_waits_for_local_work_test(_Config) ->
         Runner = run_task(Task),
         assert_not_resumed(),
         ?assertEqual(1, rqm_listener_guard:work_count()),
+        ?assert(rqm_listener_guard:has_work()),
         Runner ! go,
-        assert_resumed([l1])
+        assert_resumed([l1]),
+        ?assertNot(rqm_listener_guard:has_work())
     after
         stop_fake_pool(Pool),
         stop_listener_guard(Guard)
@@ -8958,6 +9037,8 @@ guard_done_drops_stranded_tasks_test(_Config) ->
         %% queued, and only the stranded-task grace period resumes the listeners.
         ok = wait_until(fun() -> rqm_listener_guard:stranded_count() =:= 1 end, 250),
         ?assertEqual(1, rqm_listener_guard:work_count()),
+        %% A stranded task finds its migration ended if it starts.
+        ?assertNot(rqm_listener_guard:has_work()),
         ok = rqm_listener_guard:coordinator_done(Owner),
         %% The guard resumes the listeners before it replies, so the message
         %% is already here.
