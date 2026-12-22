@@ -950,6 +950,7 @@ declare -r url="http://localhost:15672/api/queue-migration/status/$1"
 declare -ri interval=5
 declare -ri timeout=3600
 declare -i http_code
+declare -i orphaned_polls=0
 status=unknown
 
 while true
@@ -973,12 +974,19 @@ do
     body="${response%$'\n'*}"
 
     # The plugin answers 503 while it is initializing or unavailable, for
-    # example after a node restart, which is temporary.
+    # example after a node restart, which is temporary. A failed plugin
+    # needs an operator.
     if (( http_code == 503 ))
     then
-        echo "Plugin not ready: $(jq -r '.status' <<< "$body"), retrying" >&2
-        sleep "$interval"
-        continue
+        plugin_status=$(jq -r '.status' <<< "$body")
+        if [[ "$plugin_status" == initializing ]] || [[ "$plugin_status" == unavailable ]]
+        then
+            echo "Plugin not ready: $plugin_status, retrying" >&2
+            sleep "$interval"
+            continue
+        fi
+        echo "Plugin $plugin_status: $body" >&2
+        exit 1
     elif (( http_code != 200 ))
     then
         echo "Failed with HTTP $http_code: $body" >&2
@@ -998,10 +1006,20 @@ do
     then
         echo "Migration did not complete: $status" >&2
         exit 1
-    elif [[ "$(jq -r '.migration.orphaned' <<< "$body")" == true ]]
+    fi
+
+    # A migration that is just finishing can be reported orphaned once, so
+    # stop only when two polls in a row report it.
+    if [[ "$(jq -r '.migration.orphaned' <<< "$body")" == true ]]
     then
-        echo "Migration will not finish: its coordinator stopped (status: $status)" >&2
-        exit 1
+        orphaned_polls=$((orphaned_polls + 1))
+        if (( orphaned_polls >= 2 ))
+        then
+            echo "Migration will not finish: its coordinator stopped (status: $status)" >&2
+            exit 1
+        fi
+    else
+        orphaned_polls=0
     fi
 
     progress=$(jq -r '.migration.progress_percentage' <<< "$body")
@@ -1010,7 +1028,7 @@ do
 done
 ```
 
-The script retries a refused connection and a `503` until its deadline, since both are temporary while a node restarts. It stops early when the migration is `orphaned`: its coordinator stopped, so it will not finish.
+The script retries a refused connection, and a `503` while the plugin is `initializing` or `unavailable`, until its deadline, since both are temporary while a node restarts. It stops on a `503` for a `failed` plugin, which needs an operator (see [Plugin Initialization States](#plugin-initialization-states)). It also stops early when two polls in a row report the migration `orphaned`: its coordinator stopped, so it will not finish. A migration that is just finishing can be reported `orphaned` by a single poll.
 
 ## Error Handling
 
