@@ -32,6 +32,7 @@
     earlier_version_fix_concurrent_test/1,
     init_state_runs_earlier_version_fix_test/1,
     init_state_failed_body_hides_setup_error_test/1,
+    init_state_local_copy_type_test/1,
     earlier_version_fix_failed_can_end_rollback_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
@@ -908,6 +909,7 @@ groups() ->
             earlier_version_fix_concurrent_test,
             init_state_runs_earlier_version_fix_test,
             init_state_failed_body_hides_setup_error_test,
+            init_state_local_copy_type_test,
             earlier_version_fix_failed_can_end_rollback_test,
             init_state_creates_marker_table_when_cluster_whole_test
         ]},
@@ -9169,6 +9171,75 @@ init_state_failed_body_hides_setup_error_test(_Config) ->
         true = unlink(Pid),
         ok = gen_server:stop(Pid)
     end.
+
+%% Each node holds the plugin's tables in the copy type RabbitMQ uses for its
+%% own: disc copies on a disc node, RAM copies on a RAM node, which cannot
+%% hold a disc copy, so the plugin becomes ready there too (#391). The marker
+%% table is created with disc copies on the running disc nodes only.
+init_state_local_copy_type_test(_Config) ->
+    Other = 'rabbit@other',
+    Cases = [
+        {disc_copies, [Other, node()], lists:sort([Other, node()])},
+        {ram_copies, [Other], [Other]}
+    ],
+    lists:foreach(
+        fun({CopyType, DiscNodes, MetaDiscNodes}) ->
+            ok = meck:new(rabbit_table, [no_link]),
+            ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
+            ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
+            ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+            ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+            ok = meck:expect(rabbit_nodes, list_running, fun() -> [Other, node()] end),
+            ok = meck:new(rabbit_mnesia, [no_link]),
+            ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> DiscNodes end),
+            ok = meck:new(rqm_db, [passthrough, no_link]),
+            ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
+                {ok, already_done}
+            end),
+            {ok, Pid} = rqm_init_state:start_link(),
+            try
+                ?assertEqual(ready, rqm_init_state:status()),
+                History = meck:history(rabbit_table),
+                Defs = maps:from_list([
+                    {Table, Def}
+                 || {_, {rabbit_table, create, [Table, Def]}, _} <- History
+                ]),
+                lists:foreach(
+                    fun(Table) ->
+                        Def = maps:get(Table, Defs),
+                        ?assertEqual([node()], proplists:get_value(CopyType, Def)),
+                        ?assertEqual(1, length([K || {K, _} <- Def, is_copy_key(K)]))
+                    end,
+                    [queue_migration, queue_migration_status]
+                ),
+                MetaDef = maps:get(queue_migration_meta, Defs),
+                ?assertEqual(
+                    MetaDiscNodes, lists:sort(proplists:get_value(disc_copies, MetaDef))
+                ),
+                ?assertEqual(undefined, proplists:get_value(ram_copies, MetaDef)),
+                Copies = [
+                    {Table, Type}
+                 || {_, {rabbit_table, ensure_table_copy, [Table, N, Type]}, _} <- History,
+                    N =:= node()
+                ],
+                ?assertEqual(
+                    lists:sort([
+                        {T, CopyType}
+                     || T <- [queue_migration, queue_migration_status, queue_migration_meta]
+                    ]),
+                    lists:sort(Copies)
+                )
+            after
+                true = unlink(Pid),
+                ok = gen_server:stop(Pid),
+                _ = [meck:unload(M) || M <- [rabbit_table, rabbit_nodes, rabbit_mnesia, rqm_db]]
+            end
+        end,
+        Cases
+    ).
+
+is_copy_key(K) ->
+    lists:member(K, [disc_copies, ram_copies, disc_only_copies]).
 
 %% The marker table is not created while a cluster node is down or
 %% partitioned: the attempt fails, nothing is created, and the next attempt

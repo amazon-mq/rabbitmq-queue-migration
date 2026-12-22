@@ -261,29 +261,45 @@ format_id({_, _} = Id) ->
 format_id(Id) ->
     io_lib:format("~tp", [Id]).
 
-%% This node and every running disc node. A RAM node cannot hold a disc
-%% copy: naming one makes the table's creation fail with bad_type on every
-%% node, so it is left out. On a RAM node itself the ensure_table_copy/3
-%% below cannot add a disc copy either, as for the other tables.
+%% Every running disc node, this one included if it is one. A RAM node
+%% cannot hold a disc copy: naming one makes the table's creation fail with
+%% bad_type on every node, so it is left out (#389).
 meta_copy_nodes() ->
     DiscNodes = rabbit_mnesia:cluster_nodes(disc),
     Running = [N || N <- rabbit_nodes:list_running(), lists:member(N, DiscNodes)],
-    lists:usort([node() | Running]).
+    case local_copy_type(DiscNodes) of
+        disc_copies -> lists:usort([node() | Running]);
+        ram_copies -> lists:usort(Running)
+    end.
+
+%% The copy type this node holds the plugin's tables in, as RabbitMQ does for
+%% its own tables (rabbit_table:ensure_local_copies/1): a disc copy on a disc
+%% node, a RAM copy on a RAM node, which cannot hold a disc copy (#391). As in
+%% rabbit_mnesia:node_type/0, a node is a disc node when no disc node is known.
+local_copy_type() ->
+    local_copy_type(rabbit_mnesia:cluster_nodes(disc)).
+
+local_copy_type(DiscNodes) ->
+    case DiscNodes =:= [] orelse lists:member(node(), DiscNodes) of
+        true -> disc_copies;
+        false -> ram_copies
+    end.
 
 try_setup_schema() ->
     try
         ?LOG_DEBUG("rqm: setting up schema"),
+        LocalCopyType = local_copy_type(),
         Tables = [
             {queue_migration, [
                 {record_name, queue_migration},
                 {attributes, record_info(fields, queue_migration)},
-                {disc_copies, [node()]},
+                {LocalCopyType, [node()]},
                 {type, set}
             ]},
             {queue_migration_status, [
                 {record_name, queue_migration_status},
                 {attributes, record_info(fields, queue_migration_status)},
-                {disc_copies, [node()]},
+                {LocalCopyType, [node()]},
                 {type, ordered_set}
             ]},
             %% Created with a copy on every running disc node, so the
@@ -303,9 +319,9 @@ try_setup_schema() ->
                 %% the one that first created the table (already_exists ->
                 %% ok), so the {disc_copies, [node()]} in Def only ever
                 %% places a copy on that first node. Each node must add its
-                %% own local disc_copies replica so the tables are present
-                %% on all cluster members.
-                ok = rabbit_table:ensure_table_copy(Table, node(), disc_copies)
+                %% own local replica so the tables are present on all
+                %% cluster members.
+                ok = rabbit_table:ensure_table_copy(Table, node(), LocalCopyType)
             end,
             Tables
         ),
