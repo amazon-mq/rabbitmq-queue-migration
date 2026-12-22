@@ -121,6 +121,8 @@
     unanswered_queue_fails_disk_check_test/1,
     gone_queue_info_unreachable_test/1,
     gone_queue_fails_disk_check_test/1,
+    deleted_or_moved_queue_read_again_test/1,
+    queue_size_refusal_by_cause_test/1,
     disk_check_asks_queues_at_once_test/1,
     stuck_queue_size_asker_unanswered_test/1,
     migration_waits_out_a_status_read_test/1,
@@ -898,6 +900,8 @@ groups() ->
             unanswered_queue_fails_disk_check_test,
             gone_queue_info_unreachable_test,
             gone_queue_fails_disk_check_test,
+            deleted_or_moved_queue_read_again_test,
+            queue_size_refusal_by_cause_test,
             disk_check_asks_queues_at_once_test,
             stuck_queue_size_asker_unanswered_test,
             migration_waits_out_a_status_read_test,
@@ -5614,7 +5618,7 @@ start_waits_out_a_status_read_test(_Config) ->
     Self = self(),
     ok = mock_created_migration(),
     ok = meck:expect(rqm_db, create_migration, fun(Id, _, _, _, _, _) ->
-        Self ! {created, Id},
+        Self ! {created, Id, self()},
         {ok, created}
     end),
     ok = mock_stopped_preparation(),
@@ -5626,11 +5630,16 @@ start_waits_out_a_status_read_test(_Config) ->
             exit(Holder, kill)
         end),
         {ok, MigrationId} = rqm:validate_and_start(#{vhost => <<"/">>}),
-        receive
-            {created, MigrationId} -> ok
-        after 10000 -> ct:fail(start_did_not_take_lock)
-        end,
-        ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_'))
+        Migration =
+            receive
+                {created, MigrationId, M} -> M
+            after 10000 -> ct:fail(start_did_not_take_lock)
+            end,
+        ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_')),
+        %% Wait for the migration to end while the mocks are still loaded, so
+        %% that it neither runs into the real modules nor keeps the lock for
+        %% the next test (#318).
+        stop_parked_migration(Migration)
     after
         exit(Holder, kill)
     end.
@@ -5836,7 +5845,7 @@ unanswered_queue_info_times_out_test(_Config) ->
     try
         ?assertEqual(
             timeout,
-            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
         ),
         receive
             {asked, _} -> ok
@@ -5854,19 +5863,22 @@ unanswered_queue_fails_disk_check_test(_Config) ->
     Q = amqqueue:new(Resource, QPid, true, false, none, [], <<"/">>, #{}),
     try
         ?assertEqual(
-            {error, {queue_size_unknown, [Resource]}},
+            {error, {queue_size_unknown, [{Resource, timeout}]}},
             from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
         ),
+        %% The production wording, with the 30 s call timeout (#317).
         ?assertEqual(
             <<
-                "Queue(s) did not report their size within 0 seconds, so the disk space "
-                "needed cannot be estimated: queue 'q' in vhost '/'. Check that these queues "
-                "are responsive before migration."
+                "The disk space needed cannot be estimated. 1 queue(s) did not report their "
+                "size within 30 seconds: queue 'q' in vhost '/'. Check that these queues are "
+                "responsive before migration."
             >>,
             rqm_checks:format_validation_error(
                 {error,
                     {insufficient_disk_space, #{
-                        reason => queue_size_unknown, queues => [Resource]
+                        reason => queue_size_unknown,
+                        queues => [{Resource, timeout}],
+                        timeout_ms => 30000
                     }}}
             )
         )
@@ -5881,17 +5893,72 @@ gone_queue_info_unreachable_test(_Config) ->
     Q = queue_with_pid(<<"q">>, dead_pid()),
     ?assertEqual(
         unreachable,
-        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes]) end)
+        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
     ).
 
 %% The disk check refuses a start, naming the queue, when a queue's process
 %% is gone, instead of failing the request with a 500 (#254).
 gone_queue_fails_disk_check_test(_Config) ->
     Q = queue_with_pid(<<"gone">>, dead_pid()),
+    %% Looked up again, the queue still has the same process.
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun(_) -> {ok, Q} end),
     ?assertEqual(
-        {error, {queue_size_unknown, [amqqueue:get_name(Q)]}},
+        {error, {queue_size_unknown, [{amqqueue:get_name(Q), unreachable}]}},
         from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
     ).
+
+%% A queue that cannot be asked because it was deleted after the queue list
+%% was read counts as empty, and one that moved is asked again (#317).
+deleted_or_moved_queue_read_again_test(_Config) ->
+    Gone = queue_with_pid(<<"gone">>, dead_pid()),
+    Answering = spawn(fun answer_queue_info/0),
+    Moved = queue_with_pid(<<"moved">>, dead_pid()),
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun
+        (#resource{name = <<"gone">>}) -> {error, not_found};
+        (#resource{name = <<"moved">>}) -> {ok, queue_with_pid(<<"moved">>, Answering)}
+    end),
+    try
+        ?assertEqual(
+            {ok, 0},
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone]) end)
+        ),
+        ?assertMatch(
+            {ok, Usage} when Usage > 0,
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone, Moved]) end)
+        )
+    after
+        exit(Answering, kill)
+    end.
+
+%% The refusal says which queues timed out and which could not be asked, and
+%% names at most 20 of each, counting the rest (#317).
+queue_size_refusal_by_cause_test(_Config) ->
+    Names = [rabbit_misc:r(<<"/">>, queue, integer_to_binary(N)) || N <- lists:seq(1, 25)],
+    Text = rqm_checks:format_validation_error(
+        {error,
+            {insufficient_disk_space, #{
+                reason => queue_size_unknown,
+                queues => [{rabbit_misc:r(<<"/">>, queue, <<"slow">>), timeout}] ++
+                    [{N, unreachable} || N <- Names],
+                timeout_ms => 30000
+            }}}
+    ),
+    ?assertMatch(
+        {match, _},
+        re:run(Text, "1 queue\\(s\\) did not report their size within 30 seconds: queue 'slow'")
+    ),
+    ?assertMatch(
+        {match, _},
+        re:run(
+            Text,
+            "25 queue\\(s\\) could not be asked for their size, because their process or node "
+            "is gone: queue '1' in vhost '/'"
+        )
+    ),
+    ?assertMatch({match, _}, re:run(Text, "queue '20' in vhost '/' and 5 more")),
+    ?assertEqual(nomatch, re:run(Text, "queue '21'")).
 
 %% Queues that do not answer cost one call timeout in all, not one each, and
 %% a queue that answers is still counted (#254). The result names the
@@ -5909,7 +5976,8 @@ disk_check_asks_queues_at_once_test(_Config) ->
         Result = from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage(Queues) end),
         Elapsed = erlang:monotonic_time(millisecond) - Started,
         ?assertEqual(
-            {error, {queue_size_unknown, [amqqueue:get_name(Q) || Q <- HungQueues]}}, Result
+            {error, {queue_size_unknown, [{amqqueue:get_name(Q), timeout} || Q <- HungQueues]}},
+            Result
         ),
         %% One at a time, four queues would take four 500 ms timeouts.
         ?assert(Elapsed < 1000, {elapsed_ms, Elapsed}),
@@ -5935,13 +6003,13 @@ stuck_queue_size_asker_unanswered_test(_Config) ->
         Resource, none, true, false, none, [], <<"/">>, #{}, rabbit_quorum_queue
     ),
     ?assertEqual(
-        {error, {queue_size_unknown, [Resource]}},
+        {error, {queue_size_unknown, [{Resource, timeout}]}},
         from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
     ),
-    %% So does an asker that crashes there.
+    %% An asker that crashes there counts as unreachable.
     ok = meck:expect(rabbit_amqqueue, info, fun(_, _) -> exit(noproc) end),
     ?assertEqual(
-        {error, {queue_size_unknown, [Resource]}},
+        {error, {queue_size_unknown, [{Resource, unreachable}]}},
         from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
     ).
 

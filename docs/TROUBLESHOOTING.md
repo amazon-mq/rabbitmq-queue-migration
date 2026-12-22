@@ -61,7 +61,7 @@ Disk usage rises during migration because pre-migration snapshots, the new quoru
 Required = (total_queue_data × multiplier) + buffer
 ```
 
-`total_queue_data` is the sum of `message_bytes` for all migratable queues (if a queue does not report its size within 30 seconds, or cannot be asked because its process or node is gone, the check fails and names it); `multiplier` is `disk_usage_peak_multiplier` (default 2.0, configurable); and `buffer` is `min_disk_space_buffer` (default 500MB, configurable). For example, 5GB of queue data needs `(5GB × 2.0) + 500MB = 10.5GB`. The 2x multiplier covers holding classic and quorum data at once, with margin from empirical testing.
+`total_queue_data` is the sum of `message_bytes` for all migratable queues (if a queue does not report its size within 30 seconds, or cannot be asked because its process or node is gone, the check fails and names it, up to 20 queues of each kind; a queue deleted since it was listed counts as empty); `multiplier` is `disk_usage_peak_multiplier` (default 2.0, configurable); and `buffer` is `min_disk_space_buffer` (default 500MB, configurable). For example, 5GB of queue data needs `(5GB × 2.0) + 500MB = 10.5GB`. The 2x multiplier covers holding classic and quorum data at once, with margin from empirical testing.
 
 Actual peak usage can reach roughly 3-4x when quorum-queue write amplification (Raft log overhead), delayed source cleanup, filesystem fragmentation, and concurrent migrations compound.
 
