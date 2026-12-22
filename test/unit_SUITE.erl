@@ -9174,29 +9174,28 @@ init_state_failed_body_hides_setup_error_test(_Config) ->
 
 %% Each node holds the plugin's tables in the copy type RabbitMQ uses for its
 %% own: disc copies on a disc node, RAM copies on a RAM node, which cannot
-%% hold a disc copy, so the plugin becomes ready there too (#391). The marker
-%% table is created with disc copies on the running disc nodes only.
+%% hold a disc copy, so the plugin becomes ready there too (#391). A table a
+%% RAM node creates also gets a disc copy on every running disc node, so that
+%% its records are never in memory only.
 init_state_local_copy_type_test(_Config) ->
     Other = 'rabbit@other',
+    Tables = [queue_migration, queue_migration_status, queue_migration_meta],
     Cases = [
-        {disc_copies, [Other, node()], lists:sort([Other, node()])},
-        {ram_copies, [Other], [Other]}
+        %% {local copy type, disc nodes, expected copies per table}
+        {disc_copies, [Other, node()], #{
+            queue_migration => [{disc_copies, [node()]}],
+            queue_migration_status => [{disc_copies, [node()]}],
+            queue_migration_meta => [{disc_copies, lists:sort([Other, node()])}]
+        }},
+        {ram_copies, [Other],
+            maps:from_list([
+                {T, [{disc_copies, [Other]}, {ram_copies, [node()]}]}
+             || T <- Tables
+            ])}
     ],
     lists:foreach(
-        fun({CopyType, DiscNodes, MetaDiscNodes}) ->
-            ok = meck:new(rabbit_table, [no_link]),
-            ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
-            ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
-            ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
-            ok = meck:new(rabbit_nodes, [passthrough, no_link]),
-            ok = meck:expect(rabbit_nodes, list_running, fun() -> [Other, node()] end),
-            ok = meck:new(rabbit_mnesia, [no_link]),
-            ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> DiscNodes end),
-            ok = meck:new(rqm_db, [passthrough, no_link]),
-            ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
-                {ok, already_done}
-            end),
-            {ok, Pid} = rqm_init_state:start_link(),
+        fun({CopyType, DiscNodes, Expected}) ->
+            {ok, Pid} = start_init_state_for_copy_test(DiscNodes, [Other, node()]),
             try
                 ?assertEqual(ready, rqm_init_state:status()),
                 History = meck:history(rabbit_table),
@@ -9206,37 +9205,57 @@ init_state_local_copy_type_test(_Config) ->
                 ]),
                 lists:foreach(
                     fun(Table) ->
-                        Def = maps:get(Table, Defs),
-                        ?assertEqual([node()], proplists:get_value(CopyType, Def)),
-                        ?assertEqual(1, length([K || {K, _} <- Def, is_copy_key(K)]))
+                        Copies = lists:sort([
+                            {K, lists:sort(V)}
+                         || {K, V} <- maps:get(Table, Defs), is_copy_key(K)
+                        ]),
+                        ?assertEqual({Table, maps:get(Table, Expected)}, {Table, Copies})
                     end,
-                    [queue_migration, queue_migration_status]
+                    Tables
                 ),
-                MetaDef = maps:get(queue_migration_meta, Defs),
-                ?assertEqual(
-                    MetaDiscNodes, lists:sort(proplists:get_value(disc_copies, MetaDef))
-                ),
-                ?assertEqual(undefined, proplists:get_value(ram_copies, MetaDef)),
-                Copies = [
+                LocalCopies = [
                     {Table, Type}
                  || {_, {rabbit_table, ensure_table_copy, [Table, N, Type]}, _} <- History,
                     N =:= node()
                 ],
                 ?assertEqual(
-                    lists:sort([
-                        {T, CopyType}
-                     || T <- [queue_migration, queue_migration_status, queue_migration_meta]
-                    ]),
-                    lists:sort(Copies)
+                    lists:sort([{T, CopyType} || T <- Tables]), lists:sort(LocalCopies)
                 )
             after
-                true = unlink(Pid),
-                ok = gen_server:stop(Pid),
-                _ = [meck:unload(M) || M <- [rabbit_table, rabbit_nodes, rabbit_mnesia, rqm_db]]
+                stop_init_state_for_copy_test(Pid)
             end
         end,
         Cases
-    ).
+    ),
+    %% A RAM node creates nothing while no disc node runs.
+    {ok, Pid} = start_init_state_for_copy_test([Other], [node()]),
+    try
+        ?assertEqual(initializing, rqm_init_state:status()),
+        ?assertNot(meck:called(rabbit_table, create, '_'))
+    after
+        stop_init_state_for_copy_test(Pid)
+    end.
+
+start_init_state_for_copy_test(DiscNodes, Running) ->
+    ok = meck:new(rabbit_table, [no_link]),
+    ok = meck:expect(rabbit_table, create, fun(_, _) -> ok end),
+    ok = meck:expect(rabbit_table, ensure_table_copy, fun(_, _, _) -> ok end),
+    ok = meck:expect(rabbit_table, wait, fun(_) -> ok end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, fun() -> Running end),
+    ok = meck:new(rabbit_mnesia, [no_link]),
+    ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> DiscNodes end),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() ->
+        {ok, already_done}
+    end),
+    rqm_init_state:start_link().
+
+stop_init_state_for_copy_test(Pid) ->
+    true = unlink(Pid),
+    ok = gen_server:stop(Pid),
+    _ = [meck:unload(M) || M <- [rabbit_table, rabbit_nodes, rabbit_mnesia, rqm_db]],
+    ok.
 
 is_copy_key(K) ->
     lists:member(K, [disc_copies, ram_copies, disc_only_copies]).
