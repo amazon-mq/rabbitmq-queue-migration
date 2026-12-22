@@ -81,6 +81,9 @@
 -define(QUEUE_ASK_MARGIN_MS, 5000).
 -endif.
 
+%% How many queue names a refusal lists before it counts the rest.
+-define(MAX_LISTED_QUEUES, 20).
+
 %%----------------------------------------------------------------------------
 %% API
 %%----------------------------------------------------------------------------
@@ -182,6 +185,8 @@ check_khepri_disabled() ->
 %% plugin on this node is not ready, so it reports that first, as
 %% check_plugin_ready_on_all_nodes/0 does, rather than raising (#387).
 -type unresolved_migration() :: {term(), rabbit_types:vhost(), boolean()}.
+-type unanswered_cause() :: timeout | unreachable.
+-type unanswered_queue() :: {rabbit_types:r(queue), unanswered_cause()}.
 -spec check_no_rollback_pending(boolean()) ->
     ok
     | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
@@ -556,7 +561,8 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
                     {error,
                         {insufficient_disk_space, #{
                             reason => queue_size_unknown,
-                            queues => Unanswered
+                            queues => Unanswered,
+                            timeout_ms => ?CHECK_CALL_TIMEOUT_MS
                         }}}
             end
     end.
@@ -604,7 +610,7 @@ find_most_constrained_node(NodeResults) ->
 -spec estimate_migration_disk_usage(
     rabbit_types:vhost(), undefined | [binary()], list(), [amqqueue:amqqueue()]
 ) ->
-    {ok, non_neg_integer()} | {error, {queue_size_unknown, [rabbit_types:r(queue)]}}.
+    {ok, non_neg_integer()} | {error, {queue_size_unknown, [unanswered_queue()]}}.
 estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
     MigratableQueues = exclude_skipped(
         select_migration_queues(VHostQueues, QueueNames), UnsuitableQueues
@@ -622,7 +628,7 @@ estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) 
 
 estimate_queues_disk_usage(Queues) ->
     Usages = queues_disk_usage(Queues),
-    case [Name || {unanswered, Name} <- Usages] of
+    case [{Name, Cause} || {unanswered, Name, Cause} <- Usages] of
         [] ->
             {ok, estimate_peak_usage(length(Queues), lists:sum(Usages))};
         Unanswered ->
@@ -632,48 +638,68 @@ estimate_queues_disk_usage(Queues) ->
 %% Ask every queue for its size at once, so that queues which do not answer
 %% cost one call timeout in all rather than one each (#254). Each queue is
 %% asked from its own process. A queue whose process has not answered by the
-%% deadline, or crashed, counts as unanswered. Results keep the queues' order.
+%% deadline counts as timed out, and one whose asker crashed as unreachable.
+%% Answers are taken as they arrive, so a late queue does not make the
+%% others wait behind it (#317); results keep the queues' order.
 -spec queues_disk_usage([amqqueue:amqqueue()]) ->
-    [non_neg_integer() | {unanswered, rabbit_types:r(queue)}].
+    [non_neg_integer() | {unanswered, rabbit_types:r(queue), unanswered_cause()}].
 queues_disk_usage(Queues) ->
     Ref = make_ref(),
     Self = self(),
-    Askers = [
-        {
-            amqqueue:get_name(Queue),
-            spawn_monitor(fun() -> Self ! {Ref, self(), get_queue_disk_usage(Queue)} end)
-        }
-     || Queue <- Queues
-    ],
+    Askers = maps:from_list([
+        begin
+            {Pid, MRef} = spawn_monitor(fun() ->
+                Self ! {Ref, self(), get_queue_disk_usage(Queue)}
+            end),
+            {Pid, {Index, amqqueue:get_name(Queue), MRef}}
+        end
+     || {Index, Queue} <- lists:enumerate(Queues)
+    ]),
     %% Each call has its own timeout, so this deadline only bounds an asker
     %% that is stuck somewhere else.
     Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
-    [await_disk_usage(Ref, Name, Pid, MRef, Deadline) || {Name, {Pid, MRef}} <- Askers].
+    Results = await_disk_usages(Ref, Askers, Deadline, #{}),
+    [maps:get(Index, Results) || Index <- lists:seq(1, length(Queues))].
 
-await_disk_usage(Ref, Name, Pid, MRef, Deadline) ->
+await_disk_usages(_Ref, Askers, _Deadline, Results) when map_size(Askers) =:= 0 ->
+    Results;
+await_disk_usages(Ref, Askers, Deadline, Results) ->
     Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {Ref, Pid, Usage} ->
+        {Ref, Pid, Usage} when is_map_key(Pid, Askers) ->
+            {Index, _Name, MRef} = maps:get(Pid, Askers),
             erlang:demonitor(MRef, [flush]),
-            Usage;
-        {'DOWN', MRef, process, Pid, Reason} ->
+            await_disk_usages(Ref, maps:remove(Pid, Askers), Deadline, Results#{Index => Usage});
+        {'DOWN', _, process, Pid, Reason} when is_map_key(Pid, Askers) ->
+            {Index, Name, _} = maps:get(Pid, Askers),
             ?LOG_WARNING(
                 "rqm: disk: asking queue ~ts for its size failed: ~tp",
                 [rabbit_misc:rs(Name), Reason]
             ),
-            {unanswered, Name}
+            Results1 = Results#{Index => {unanswered, Name, unreachable}},
+            await_disk_usages(Ref, maps:remove(Pid, Askers), Deadline, Results1)
     after Timeout ->
-        exit(Pid, kill),
-        erlang:demonitor(MRef, [flush]),
-        %% The asker may have answered before it was killed.
-        receive
-            {Ref, Pid, _} -> ok
-        after 0 -> ok
-        end,
+        maps:fold(
+            fun(Pid, Asker, Acc) -> stop_disk_usage_asker(Ref, Pid, Asker, Acc) end, Results, Askers
+        )
+    end.
+
+%% Stops an asker that has not answered by the deadline, and waits for it
+%% to be gone, so that no answer it sent is left in the caller's mailbox. An
+%% answer it sent just before it was stopped is still used.
+stop_disk_usage_asker(Ref, Pid, {Index, Name, MRef}, Results) ->
+    exit(Pid, kill),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    end,
+    receive
+        {Ref, Pid, Usage} ->
+            Results#{Index => Usage}
+    after 0 ->
         ?LOG_WARNING("rqm: disk: queue ~ts did not report its size in time", [
             rabbit_misc:rs(Name)
         ]),
-        {unanswered, Name}
+        Results#{Index => {unanswered, Name, timeout}}
     end.
 
 estimate_peak_usage(QueueCount, TotalUsage) ->
@@ -698,16 +724,47 @@ estimate_peak_usage(QueueCount, TotalUsage) ->
 
     RequiredSpace.
 
-%% @doc Get disk usage for a single queue, or `{unanswered, QueueName}' if it
-%% does not report it in time or cannot be asked.
+%% @doc Get disk usage for a single queue, or `{unanswered, QueueName, Cause}'
+%% if it does not report it in time or cannot be asked. A queue that cannot
+%% be asked is looked up again by name, since it may have been deleted or
+%% moved since the queue list was read: a deleted queue counts as 0 bytes,
+%% and a moved one is asked again (#317).
 -spec get_queue_disk_usage(amqqueue:amqqueue()) ->
-    non_neg_integer() | {unanswered, rabbit_types:r(queue)}.
+    non_neg_integer() | {unanswered, rabbit_types:r(queue), unanswered_cause()}.
 get_queue_disk_usage(Queue) ->
+    case queue_disk_usage(Queue) of
+        unreachable -> reread_queue_disk_usage(Queue);
+        Usage -> Usage
+    end.
+
+reread_queue_disk_usage(Queue) ->
+    QueueName = amqqueue:get_name(Queue),
+    case rabbit_amqqueue:lookup(QueueName) of
+        {error, not_found} ->
+            ?LOG_DEBUG("rqm: disk: queue ~ts is gone, counting it as empty", [
+                rabbit_misc:rs(QueueName)
+            ]),
+            0;
+        {ok, Current} ->
+            case amqqueue:get_pid(Current) =:= amqqueue:get_pid(Queue) of
+                true -> {unanswered, QueueName, unreachable};
+                false -> unanswered_cause(QueueName, queue_disk_usage(Current))
+            end
+    end.
+
+unanswered_cause(QueueName, unreachable) ->
+    {unanswered, QueueName, unreachable};
+unanswered_cause(_QueueName, Usage) ->
+    Usage.
+
+queue_disk_usage(Queue) ->
     QueueName = amqqueue:get_name(Queue),
     % Get queue information including message count and message bytes usage
     case queue_info(Queue, [messages, message_bytes]) of
-        Unanswered when Unanswered =:= timeout; Unanswered =:= unreachable ->
-            {unanswered, QueueName};
+        timeout ->
+            {unanswered, QueueName, timeout};
+        unreachable ->
+            unreachable;
         QueueInfo ->
             Messages = proplists:get_value(messages, QueueInfo, 0),
             MessageBytes = proplists:get_value(message_bytes, QueueInfo, 0),
@@ -1658,13 +1715,31 @@ format_validation_error({error, in_progress}) ->
         "before starting a migration."
     >>;
 format_validation_error(
-    {error, {insufficient_disk_space, #{reason := queue_size_unknown, queues := Queues}}}
+    {error, {insufficient_disk_space, #{reason := queue_size_unknown, queues := Queues} = Details}}
 ) ->
+    TimeoutMs = maps:get(timeout_ms, Details, ?CHECK_CALL_TIMEOUT_MS),
+    TimedOut = [Name || {Name, timeout} <- Queues],
+    Unreachable = [Name || {Name, unreachable} <- Queues],
+    Parts =
+        [
+            rqm_util:unicode_format(
+                "~b queue(s) did not report their size within ~b seconds: ~ts",
+                [length(TimedOut), TimeoutMs div 1000, format_capped_queue_list(TimedOut)]
+            )
+         || TimedOut =/= []
+        ] ++
+            [
+                rqm_util:unicode_format(
+                    "~b queue(s) could not be asked for their size, because their process "
+                    "or node is gone: ~ts",
+                    [length(Unreachable), format_capped_queue_list(Unreachable)]
+                )
+             || Unreachable =/= []
+            ],
     rqm_util:unicode_format(
-        "Queue(s) did not report their size within ~b seconds, so the disk space "
-        "needed cannot be estimated: ~ts. Check that these queues are responsive "
-        "before migration.",
-        [?CHECK_CALL_TIMEOUT_MS div 1000, format_queue_list(Queues)]
+        "The disk space needed cannot be estimated. ~ts. Check that these queues are "
+        "responsive before migration.",
+        [lists:join("; ", Parts)]
     );
 format_validation_error({error, {migration_exists, _}}) ->
     <<"Another migration already has this start's migration ID. Start the migration again.">>;
@@ -1915,6 +1990,14 @@ format_leader_balance_error({imbalanced, Details}) ->
 
 format_queue_list(Resources) ->
     lists:join(", ", [rabbit_misc:rs(R) || R <- Resources]).
+
+%% As format_queue_list/1, naming at most ?MAX_LISTED_QUEUES queues and
+%% counting the rest, so that a refusal stays readable for many queues (#317).
+format_capped_queue_list(Resources) when length(Resources) =< ?MAX_LISTED_QUEUES ->
+    format_queue_list(Resources);
+format_capped_queue_list(Resources) ->
+    {Listed, Rest} = lists:split(?MAX_LISTED_QUEUES, Resources),
+    [format_queue_list(Listed), rqm_util:unicode_format(" and ~b more", [length(Rest)])].
 
 format_disk_space_error({insufficient_disk_space, Details}) ->
     % Extract specific disk space details from the error map
