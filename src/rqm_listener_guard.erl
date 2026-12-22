@@ -56,6 +56,7 @@
 -behaviour(gen_server).
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("rabbit_common/include/rabbit.hrl").
 -include("rqm.hrl").
 
 -export([
@@ -635,7 +636,8 @@ suspend_listeners() ->
 %% A suspension can fail after suspending some listeners. With no earlier
 %% suspension watched, nothing would resume those, so they are resumed now,
 %% unless this node is being drained. An earlier suspension still watched
-%% covers them.
+%% covers the listeners it saved, but not one added since, which is resumed
+%% now as well (#301).
 undo_partial_suspend(undefined, []) ->
     ok;
 undo_partial_suspend(undefined, Suspended) ->
@@ -652,8 +654,18 @@ undo_partial_suspend(undefined, Suspended) ->
             ]),
             lists:foreach(fun resume_listener/1, Suspended)
     end;
-undo_partial_suspend(#suspension{}, _Suspended) ->
-    ok.
+undo_partial_suspend(#suspension{listeners = Watched}, Suspended) ->
+    %% A listener is suspended and resumed by its address and port, its
+    %% ranch ref, so that is what is compared: a restarted listener's record
+    %% can differ in other fields.
+    WatchedAddrs = [listener_addr(L) || L <- Watched],
+    undo_partial_suspend(undefined, [
+        L
+     || L <- Suspended, not lists:member(listener_addr(L), WatchedAddrs)
+    ]).
+
+listener_addr(#listener{ip_address = Addr, port = Port}) ->
+    {Addr, Port}.
 
 forget(undefined) ->
     ok;

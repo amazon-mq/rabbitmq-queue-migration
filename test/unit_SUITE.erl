@@ -7596,26 +7596,34 @@ guard_ignores_task_without_pool_test(_Config) ->
 
 %% A suspension that fails part way resumes the listeners it suspended,
 %% and only those, unless an earlier suspension still watches them (#296).
+%% A listener added since that earlier suspension is not watched by it, so
+%% it is resumed (#301). Listeners are compared by address and port, which
+%% their ranch ref is made of: a watched listener restarted with another
+%% record is still watched.
 guard_undoes_partial_suspend_test(_Config) ->
+    L1 = #listener{node = node(), protocol = amqp, host = "h", ip_address = {0, 0, 0, 0}, port = 1},
+    L1Restarted = L1#listener{host = "other"},
+    L2 = #listener{node = node(), protocol = amqp, host = "h", ip_address = {0, 0, 0, 0}, port = 2},
     Guard = start_listener_guard(),
     try
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
-            {error, failed, [l2]}
+            {error, failed, [L2]}
         end),
         First = coordinator(),
         ?assertEqual({error, failed}, rqm_listener_guard:suspend({First, migration_id(1)})),
-        assert_resumed([l2]),
+        assert_resumed([L2]),
         assert_not_resumed(),
-        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [l1]} end),
-        {ok, [l1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
+        ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() -> {ok, [L1]} end),
+        {ok, [L1], _} = rqm_listener_guard:suspend({First, migration_id(2)}),
         ok = meck:expect(rqm_util, suspend_each_non_http_listener, fun() ->
-            {error, failed, [l2]}
+            {error, failed, [L1Restarted, L2]}
         end),
         Second = coordinator(),
         ?assertEqual({error, failed}, rqm_listener_guard:suspend({Second, migration_id(3)})),
+        assert_resumed([L2]),
         assert_not_resumed(),
         ok = stop_coordinator(First),
-        assert_resumed([l1])
+        assert_resumed([L1])
     after
         stop_listener_guard(Guard)
     end.
