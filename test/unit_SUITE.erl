@@ -446,6 +446,7 @@
     completed_shovel_wait_ok_after_budget_test/1,
     timed_out_child_shovels_cleared_after_failing_queue_test/1,
     killed_child_queue_failed_before_shovels_cleared_test/1,
+    killed_child_keeps_recorded_failure_test/1,
     shovel_without_parameter_cleared_test/1,
     stopped_shovel_without_parameter_test/1,
     shovel_stopped_from_other_node_test/1,
@@ -988,6 +989,7 @@ groups() ->
             completed_shovel_wait_ok_after_budget_test,
             timed_out_child_shovels_cleared_after_failing_queue_test,
             killed_child_queue_failed_before_shovels_cleared_test,
+            killed_child_keeps_recorded_failure_test,
             shovel_without_parameter_cleared_test,
             stopped_shovel_without_parameter_test,
             shovel_stopped_from_other_node_test,
@@ -5263,6 +5265,51 @@ killed_child_queue_failed_before_shovels_cleared_test(_Config) ->
     ?assertMatch(
         [{_, {rqm_shovel, cleanup, [<<"migration_q_p1">>, <<"/">>]}, {failed_before, 1}}],
         shovel_cleanups()
+    ).
+
+%% A child killed after it marked its queue failed keeps its own error: the
+%% worker reports it and marks the migration rollback_pending with it, rather
+%% than failing the queue again with the exit reason. Its shovels are still
+%% cleared (#286).
+killed_child_keeps_recorded_failure_test(_Config) ->
+    mock_worker_db(),
+    Killer = spawn(fun() ->
+        receive
+            {child, CPid} -> exit(CPid, killed_by_test)
+        after 5000 -> ok
+        end
+    end),
+    ok = meck:expect(
+        rqm_db,
+        is_current_status,
+        2,
+        meck:seq([
+            true,
+            meck:exec(fun(_, _) ->
+                Killer ! {child, self()},
+                timer:sleep(infinity)
+            end)
+        ])
+    ),
+    ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
+        {ok, #queue_migration_status{
+            key = {R, M},
+            queue_resource = R,
+            migration_id = M,
+            status = failed,
+            error = <<"error: boom">>
+        }}
+    end),
+    ok = mock_one_running_shovel(),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    ?assertEqual([{error, Resource, <<"error: boom">>}], run_worker(Resource)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(
+        1, meck:num_calls(rqm_db, update_migration_rollback_pending, ['_', <<"error: boom">>])
+    ),
+    ?assertEqual(1, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')),
+    ?assertMatch(
+        [{_, {rqm_shovel, cleanup, [<<"migration_q_p1">>, <<"/">>]}, _}], shovel_cleanups()
     ).
 
 %% The worker stops a shovel that runs on after its parameter is gone, and
