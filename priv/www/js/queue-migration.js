@@ -26,6 +26,8 @@ dispatcher_add(function(sammy) {
         }
         var requestBody = rqm_migration_options();
         if (requestBody === null) {
+            // Results of a check run with other options would mislead.
+            $('#compatibility-results').empty();
             return false;
         }
 
@@ -154,30 +156,48 @@ function rqm_render_init_status_if_applicable(req) {
 
 // Preserve batch size form state across page refreshes
 $(document).ready(function() {
-    // Save state on any change
-    $(document).on('change', 'input[name="batch_mode"], #batch_size, #migration-vhost, #skip_unsuitable_queues, #allow_message_ttl, #batch_order, #tolerance, #set_default_queue_type', function() {
-        // Keep the saved vhost while none is selected
-        var vhost = $('#migration-vhost').val();
-        if (vhost) {
-            localStorage.setItem('rqm_vhost', vhost);
-        }
-        localStorage.setItem('rqm_skip_unsuitable', $('#skip_unsuitable_queues').is(':checked'));
-        localStorage.setItem('rqm_allow_message_ttl', $('#allow_message_ttl').is(':checked'));
-        // The start-only options are rendered for administrators only
-        if ($('#batch_limited').length > 0) {
+    // Save each option as it changes, and only that option: saving the whole
+    // form would write a stale tab's values over options saved from another
+    // tab. Batch Size and Tolerance are saved on input too, because a refresh
+    // can re-render the form while a value is being typed.
+    $(document).on('change input', 'input[name="batch_mode"], #batch_size, #migration-vhost, #skip_unsuitable_queues, #allow_message_ttl, #batch_order, #tolerance, #set_default_queue_type', function() {
+        switch (this.id) {
+        case 'migration-vhost':
+            // Keep the saved vhost while none is selected
+            if ($(this).val()) {
+                localStorage.setItem('rqm_vhost', $(this).val());
+            }
+            break;
+        case 'skip_unsuitable_queues':
+            localStorage.setItem('rqm_skip_unsuitable', $(this).is(':checked'));
+            break;
+        case 'allow_message_ttl':
+            localStorage.setItem('rqm_allow_message_ttl', $(this).is(':checked'));
+            break;
+        case 'batch_limited':
+        case 'batch_all':
             localStorage.setItem('rqm_batch_mode', $('input[name="batch_mode"]:checked').val() || 'limited');
-            localStorage.setItem('rqm_batch_size', $('#batch_size').val() || '10');
-            localStorage.setItem('rqm_batch_order', $('#batch_order').val() || 'smallest_first');
-            localStorage.setItem('rqm_tolerance', $('#tolerance').val() || '');
-            localStorage.setItem('rqm_set_default_queue_type', $('#set_default_queue_type').val() || '');
+            break;
+        case 'batch_size':
+            localStorage.setItem('rqm_batch_size', $(this).val() || '10');
+            break;
+        case 'batch_order':
+            localStorage.setItem('rqm_batch_order', $(this).val() || 'smallest_first');
+            break;
+        case 'tolerance':
+            localStorage.setItem('rqm_tolerance', $(this).val() || '');
+            break;
+        case 'set_default_queue_type':
+            localStorage.setItem('rqm_set_default_queue_type', $(this).val() || '');
+            break;
         }
     });
 
     // Restore state when the form is rendered (use MutationObserver to detect
     // DOM changes). Restore each rendered form only once: the management UI's
     // periodic refresh also changes the DOM, and restoring again would
-    // overwrite a value being typed, which is saved only on change.
-    var observer = new MutationObserver(function() {
+    // overwrite a value being typed.
+    var restore = function() {
         var vhostSelect = $('#migration-vhost');
         if (vhostSelect.length > 0 && !vhostSelect.data('rqm-restored')) {
             vhostSelect.data('rqm-restored', true);
@@ -223,9 +243,11 @@ $(document).ready(function() {
             // Update input disabled state based on radio selection
             $('#batch_size').prop('disabled', $('#batch_all').is(':checked'));
         }
-    });
+    };
 
-    observer.observe(document.body, { childList: true, subtree: true });
+    new MutationObserver(restore).observe(document.body, { childList: true, subtree: true });
+    // The form may have been rendered before the observer was attached.
+    restore();
 });
 
 // Enable/disable batch size input based on radio button selection
@@ -264,9 +286,10 @@ function rqm_selected_vhost() {
 
 // The options a migration start sends. The compatibility check sends the
 // same ones, so it passes or fails as the start would. Returns null after
-// telling the user when a limited batch has no valid size, or the tolerance
-// cannot be read: leaving either out would apply a default the user did not
-// choose, and no batch_size migrates every queue.
+// telling the user when no batch is selected, a limited batch has no valid
+// size, or the tolerance cannot be read or is outside 0-100: leaving either
+// out would apply a default the user did not choose, and no batch_size
+// migrates every queue.
 function rqm_migration_options() {
     var requestBody = {};
     if ($('#skip_unsuitable_queues').is(':checked')) {
@@ -275,11 +298,21 @@ function rqm_migration_options() {
     if ($('#allow_message_ttl').is(':checked')) {
         requestBody.allow_message_ttl = true;
     }
+    if ($('#batch_limited').length > 0 &&
+        !$('#batch_limited').is(':checked') && !$('#batch_all').is(':checked')) {
+        show_popup('warn', 'Select a Batch Size or All.');
+        return null;
+    }
     if ($('#batch_limited').is(':checked')) {
         var batchSizeText = String($('#batch_size').val() || '').trim();
         var batchSize = parseInt(batchSizeText, 10);
         if (!/^[0-9]+$/.test(batchSizeText) || batchSize < 1) {
             show_popup('warn', 'Batch Size must be a whole number of at least 1, or select All.');
+            return null;
+        }
+        // Larger numbers are rounded, and JSON writes 1e21 and up as 1e+21.
+        if (!Number.isSafeInteger(batchSize)) {
+            show_popup('warn', 'Batch Size must be at most ' + Number.MAX_SAFE_INTEGER + ', or select All.');
             return null;
         }
         requestBody.batch_size = batchSize;
@@ -290,14 +323,16 @@ function rqm_migration_options() {
     }
     // A number input reports text it cannot parse as an empty value, which
     // would otherwise mean "use the server's tolerance".
+    // A number outside 0-100 is refused too: the server would refuse it.
     var toleranceInput = $('#tolerance').get(0);
+    var tolerance = parseFloat($('#tolerance').val());
     if (toleranceInput && !toleranceInput.disabled &&
-        toleranceInput.validity && toleranceInput.validity.badInput) {
+        ((toleranceInput.validity && toleranceInput.validity.badInput) ||
+         (!isNaN(tolerance) && !(tolerance >= 0 && tolerance <= 100)))) {
         show_popup('warn', 'Message Count Tolerance must be a number from 0 to 100, or empty.');
         return null;
     }
-    var tolerance = parseFloat($('#tolerance').val());
-    if (!$('#tolerance').prop('disabled') && !isNaN(tolerance) && tolerance >= 0 && tolerance <= 100) {
+    if (!$('#tolerance').prop('disabled') && !isNaN(tolerance)) {
         requestBody.tolerance = tolerance;
     }
     var defaultQueueType = $('#set_default_queue_type').val();
