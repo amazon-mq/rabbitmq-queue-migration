@@ -181,9 +181,21 @@ curl -u guest:guest -X POST \
 
 **Option B:** Skip the queue, and migrate it once the policies allow it.
 
+### 6. `name_too_long`
+
+**Cause:** The queue's name is longer than 237 bytes.
+
+**Why Unsuitable:** The migration moves the queue's messages through a temporary quorum queue named `tmp_<timestamp>_<name>`, which is 18 bytes longer than the queue's name. A shovel refuses a queue name longer than 255 bytes, so it could not move the queue's messages. An empty queue needs no shovel, but it is refused too: messages can be published to it before the migration closes client connections.
+
+**Resolution:**
+
+**Option A:** Declare the queue again with a shorter name, and move its clients to that name.
+
+**Option B:** Skip the queue.
+
 ---
 
-### 6. `interrupted`
+### 7. `interrupted`
 
 **Cause:** Migration was manually interrupted
 

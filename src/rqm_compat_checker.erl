@@ -148,7 +148,14 @@ issue_message(quorum_length_limit) ->
     "A policy would give the quorum queue a max-length or max-length-bytes limit "
     "that the classic queue does not have, so the quorum queue could drop or refuse "
     "messages. Change the policies so that the limit applies to the classic queue "
-    "too, or does not apply to the quorum queue, or skip the queue".
+    "too, or does not apply to the quorum queue, or skip the queue";
+issue_message(name_too_long) ->
+    rabbit_misc:format(
+        "The queue's name is longer than ~b bytes. The migration's temporary name for "
+        "the queue would be longer than a shovel accepts. Declare the queue again with a "
+        "shorter name, or start with skip_unsuitable_queues to skip the queue",
+        [rqm_queue_naming:max_migratable_name_bytes()]
+    ).
 
 %% @doc Run complete migration readiness check (system + queues)
 -spec check_migration_readiness(rabbit_types:vhost()) -> map().

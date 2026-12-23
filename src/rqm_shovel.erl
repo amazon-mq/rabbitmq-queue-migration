@@ -157,10 +157,12 @@ hex_digit(N) -> $A + N - 10.
 calculate_prefetch(MessageCount) ->
     MaxPrefetch = rqm_config:shovel_prefetch_count(),
     if
+        %% Each is kept within 1..MaxPrefetch: a prefetch of 0 means no
+        %% limit (#310).
         MessageCount =< 128 ->
-            max(1, MessageCount div 4);
+            min(MaxPrefetch, max(1, MessageCount div 4));
         MessageCount =< 500 ->
-            MaxPrefetch div 2;
+            max(1, MaxPrefetch div 2);
         true ->
             MaxPrefetch
     end.
