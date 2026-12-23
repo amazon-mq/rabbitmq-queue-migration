@@ -75,6 +75,10 @@
     quorum_count_read_retried_test/1,
     quorum_count_retry_uses_current_leader_test/1,
     quorum_count_read_failure_raises_test/1,
+    classic_count_read_test/1,
+    unanswered_classic_count_raises_test/1,
+    unanswered_queue_fails_before_child_test/1,
+    unanswered_queue_sorted_last_test/1,
     failed_disk_reading_reported_as_unknown_test/1,
     failed_memory_reading_reported_as_unknown_test/1,
     memory_over_limit_reported_before_unknown_test/1,
@@ -546,6 +550,7 @@ all() ->
         {group, cors_preflight},
         {group, shovel_verification},
         {group, quorum_message_count},
+        {group, classic_queue_info},
         {group, resource_readings},
         {group, eligible_queue_count},
         {group, migration_queue_scope},
@@ -866,6 +871,13 @@ groups() ->
             quorum_count_read_retried_test,
             quorum_count_retry_uses_current_leader_test,
             quorum_count_read_failure_raises_test
+        ]},
+        %% Not parallel: meck replaces modules node-wide.
+        {classic_queue_info, [], [
+            classic_count_read_test,
+            unanswered_classic_count_raises_test,
+            unanswered_queue_fails_before_child_test,
+            unanswered_queue_sorted_last_test
         ]},
         {resource_readings, [], [
             failed_disk_reading_reported_as_unknown_test,
@@ -4162,15 +4174,16 @@ node_applies_batch_size_test(_Config) ->
         scope_queue(N, #{leader => node()})
      || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]
     ]),
-    ok = meck:new(rabbit_amqqueue, [non_strict, no_link]),
-    ok = meck:expect(rabbit_amqqueue, info, fun(Q, [message_bytes]) ->
-        case (amqqueue:get_name(Q))#resource.name of
-            <<"m.b">> -> [{message_bytes, 1}];
-            _ -> [{message_bytes, 100}]
-        end
-    end),
+    Sizes = fun() ->
+        ok = meck:expect(rqm_db, classic_queue_info, fun(Q, [message_bytes], _Timeout) ->
+            case (amqqueue:get_name(Q))#resource.name of
+                <<"m.b">> -> [{message_bytes, 1}];
+                _ -> [{message_bytes, 100}]
+            end
+        end)
+    end,
     Opts = node_opts(#migration_opts{vhost = <<"/">>}),
-    ?assertEqual({ok, [<<"m.b">>]}, run_node_selection(1, Opts)).
+    ?assertEqual({ok, [<<"m.b">>]}, run_node_selection(1, Opts, Sizes)).
 
 %% The migration record counts the skipped queues when it is created, so
 %% their status records must exist from then on, even if preparation fails.
@@ -4195,7 +4208,12 @@ node_opts(Opts) ->
 %% Runs one node's queue selection and returns the names of the queues it
 %% would migrate. Workers are not started.
 run_node_selection(NodeBatchSize, Opts) ->
+    run_node_selection(NodeBatchSize, Opts, fun() -> ok end).
+
+%% As run_node_selection/2, with MockDb run once rqm_db is mocked.
+run_node_selection(NodeBatchSize, Opts, MockDb) ->
     ok = meck:new(rqm_db, [no_link]),
+    ok = MockDb(),
     Self = self(),
     ok = meck:expect(rqm_db, update_migration_with_queues, fun(_, Queues, _) ->
         Self ! {selected, queue_names(Queues)},
@@ -6205,10 +6223,14 @@ wait_for_message_queue_len(N) ->
     end.
 
 mock_worker_db() ->
-    ok = meck:new(rqm_db, [no_link]),
+    mock_worker_db([no_link]).
+
+mock_worker_db(MeckOpts) ->
+    ok = meck:new(rqm_db, MeckOpts),
     ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> true end),
     ok = meck:expect(rqm_db, store_original_queue_metadata, fun(_, _, _, _) -> {ok, stored} end),
     ok = meck:expect(rqm_db, get_message_count, fun(_) -> {ok, 0} end),
+    ok = meck:expect(rqm_db, get_message_count, fun(_, _) -> {ok, 0} end),
     ok = meck:expect(rqm_db, update_queue_status_started, fun(R, M, N) ->
         {ok, #queue_migration_status{
             key = {R, M}, queue_resource = R, migration_id = M, total_messages = N
@@ -11073,6 +11095,89 @@ quorum_count_read_failure_raises_test(_Config) ->
         rqm_db:get_message_count(quorum_queue_for_count())
     ),
     ?assertEqual(4, meck:num_calls(ra, local_query, '_')).
+
+%% =============================================================================
+%% Bounded classic queue info calls (#268)
+%% =============================================================================
+
+%% A classic queue whose process answers info calls with Reply, or, given
+%% no_answer, never answers them.
+classic_queue_answering(Name, Reply) ->
+    Pid = spawn(fun() -> answer_info_calls(Reply) end),
+    Q = amqqueue:new(
+        rabbit_misc:r(<<"/">>, queue, Name), Pid, true, false, none, [], <<"/">>, #{}
+    ),
+    {Q, Pid}.
+
+answer_info_calls(Reply) ->
+    receive
+        {'$gen_call', From, {info, _}} when Reply =/= no_answer ->
+            gen_server2:reply(From, Reply),
+            answer_info_calls(Reply);
+        stop ->
+            ok
+    end.
+
+classic_count_read_test(_Config) ->
+    {Q, Pid} = classic_queue_answering(<<"q">>, {ok, [{messages, 3}]}),
+    try
+        ?assertEqual({ok, 3}, rqm_db:get_message_count(Q)),
+        ?assertEqual({ok, 3}, rqm_db:get_message_count(Q, 100))
+    after
+        Pid ! stop
+    end.
+
+%% A queue that does not answer within the given time raises, as a quorum
+%% queue whose count cannot be read does, instead of blocking its caller.
+unanswered_classic_count_raises_test(_Config) ->
+    {Q, Pid} = classic_queue_answering(<<"q">>, no_answer),
+    try
+        ?assertError(
+            {message_count_unavailable, #resource{name = <<"q">>}, timeout},
+            rqm_db:get_message_count(Q, 100)
+        )
+    after
+        Pid ! stop
+    end.
+
+%% A queue that stops answering after the checks passed fails, and its worker
+%% reports, before the worker starts its child.
+unanswered_queue_fails_before_child_test(_Config) ->
+    {Q, Pid} = classic_queue_answering(<<"q">>, no_answer),
+    try
+        mock_worker_db([no_link, passthrough]),
+        ok = meck:expect(rqm_db, get_message_count, fun(R, T) -> meck:passthrough([R, T]) end),
+        ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
+        ok = meck:expect(rabbit_amqqueue, lookup, 1, {ok, Q}),
+        Resource = amqqueue:get_name(Q),
+        ?assertMatch(
+            [{error, Resource, {error, {message_count_unavailable, Resource, timeout}, _}}],
+            run_worker(Resource)
+        ),
+        ?assertEqual(1, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+        ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_started, '_'))
+    after
+        Pid ! stop
+    end.
+
+%% A queue that does not report its size in time goes last when a batch is
+%% ordered, in either order, rather than fail its node's dispatch.
+unanswered_queue_sorted_last_test(_Config) ->
+    {Unanswered, Pid1} = classic_queue_answering(<<"a">>, no_answer),
+    {Small, Pid2} = classic_queue_answering(<<"b">>, {ok, [{message_bytes, 1}]}),
+    {Large, Pid3} = classic_queue_answering(<<"c">>, {ok, [{message_bytes, 100}]}),
+    Queues = [Unanswered, Large, Small],
+    try
+        ?assertEqual(
+            [Small, Large, Unanswered], rqm:sort_and_limit_queues(Queues, 3, smallest_first)
+        ),
+        ?assertEqual(
+            [Large, Small, Unanswered], rqm:sort_and_limit_queues(Queues, 3, largest_first)
+        ),
+        ?assertEqual([Small], rqm:sort_and_limit_queues(Queues, 1, smallest_first))
+    after
+        [P ! stop || P <- [Pid1, Pid2, Pid3]]
+    end.
 
 %% =============================================================================
 %% Disk, memory and boot readings (#315, #316)
