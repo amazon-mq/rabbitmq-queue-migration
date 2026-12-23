@@ -73,6 +73,7 @@
     prepare_node_connections/2,
     clean_up_preparation_snapshots/1,
     do_migration/3,
+    sort_and_limit_queues/3,
     wait_for_migration/4,
     stop_child/3,
     run_validated_migration/4,
@@ -3572,7 +3573,7 @@ sort_and_limit_queues(Queues, Limit, BatchOrder) when is_integer(Limit) ->
 sort_queues_by_size(Queues, BatchOrder) ->
     QueuesWithSize = lists:map(
         fun(Q) ->
-            Info = rabbit_amqqueue:info(Q, [message_bytes]),
+            Info = rqm_db:classic_queue_info(Q, [message_bytes]),
             Size = proplists:get_value(message_bytes, Info, 0),
             {Size, Q}
         end,
