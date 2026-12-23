@@ -169,9 +169,9 @@ to_json(ReqData, {rollback_pending, Context}) ->
         [Migration | _] = Pending ->
             %% The most recent one, and how many there are: every one of them
             %% blocks new migrations until it is marked.
-            Json = rabbit_json:encode(
-                (migration_to_json_detail(Migration))#{rollback_pending_count => length(Pending)}
-            ),
+            Detail0 = migration_to_json_detail(Migration),
+            Detail1 = Detail0#{rollback_pending_count => length(Pending)},
+            Json = rabbit_json:encode(Detail1),
             {Json, ReqData, {rollback_pending, Context}};
         [] ->
             ReqData2 = cowboy_req:reply(
@@ -631,7 +631,8 @@ format_snapshots(Snapshots) ->
 
 %% A snapshot kept after a preparation that never reached queue work (#298).
 format_snapshot({Node, SnapshotId, VolumeId, InstanceId, preparation}) ->
-    (format_snapshot({Node, SnapshotId, VolumeId, InstanceId}))#{kept_after_preparation => true};
+    Snapshot = format_snapshot({Node, SnapshotId, VolumeId, InstanceId}),
+    Snapshot#{kept_after_preparation => true};
 format_snapshot({Node, SnapshotId, VolumeId, InstanceId}) ->
     #{
         node => Node,

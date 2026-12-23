@@ -3138,16 +3138,17 @@ exited_process() ->
 connection_sup(ChildId, Child) ->
     spawn(fun() ->
         MRef = monitor(process, Child),
-        (fun Loop() ->
-            receive
-                {'$gen_call', From, which_children} ->
-                    gen:reply(From, [{ChildId, Child, worker, []}]),
-                    Loop();
-                {'DOWN', MRef, process, Child, _} ->
-                    ok
-            end
-        end)()
+        connection_sup_loop(ChildId, Child, MRef)
     end).
+
+connection_sup_loop(ChildId, Child, MRef) ->
+    receive
+        {'$gen_call', From, which_children} ->
+            gen:reply(From, [{ChildId, Child, worker, []}]),
+            connection_sup_loop(ChildId, Child, MRef);
+        {'DOWN', MRef, process, Child, _} ->
+            ok
+    end.
 
 %% Mocks each protocol's listing and closing. Conns gives each protocol's
 %% connections; a listing shows those still alive.
@@ -4865,10 +4866,9 @@ batch_allocation_stays_balanced_test(_Config) ->
     ],
     lists:foreach(
         fun({Start, Skip, BatchSize}) ->
-            Opts = (allocation_opts(BatchSize, smallest_first))#migration_opts{
-                unsuitable_queues = Skip
-            },
-            run_batches(Start, Skip, Opts, 5)
+            Opts0 = allocation_opts(BatchSize, smallest_first),
+            Opts1 = Opts0#migration_opts{unsuitable_queues = Skip},
+            run_batches(Start, Skip, Opts1, 5)
         end,
         Layouts
     ).
@@ -4928,12 +4928,11 @@ batch_allocation_moves_only_as_needed_test(_Config) ->
     #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(
         undefined, [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 5)]
     ),
+    Opts0 = allocation_opts(3, smallest_first),
+    Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
-        rqm:compute_node_allocations(
-            ?ALLOC_NODES,
-            (allocation_opts(3, smallest_first))#migration_opts{unsuitable_queues = Skipped}
-        )
+        rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
     ).
 
 %% When no move between the shares passes the check, the nodes leading the
@@ -4972,7 +4971,8 @@ skipped_a_opts(SkippedCount, BatchSize) ->
         undefined,
         [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, SkippedCount)]
     ),
-    (allocation_opts(BatchSize, smallest_first))#migration_opts{unsuitable_queues = Skipped}.
+    Opts = allocation_opts(BatchSize, smallest_first),
+    Opts#migration_opts{unsuitable_queues = Skipped}.
 
 %% If no split passes the check, the even split is kept and a warning says
 %% the next start may be refused (#217); a split that passes logs nothing.
@@ -4999,12 +4999,11 @@ batch_allocation_warns_when_unbalanced_test(_Config) ->
         #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(
             undefined, [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 5)]
         ),
+        Opts0 = allocation_opts(3, smallest_first),
+        Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
         ?assertEqual(
             [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
-            rqm:compute_node_allocations(
-                ?ALLOC_NODES,
-                (allocation_opts(3, smallest_first))#migration_opts{unsuitable_queues = Skipped}
-            )
+            rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
         ),
         ?assertEqual(1, count_unbalanced_warnings()),
         _ = meck:unload(),
@@ -5019,12 +5018,11 @@ batch_allocation_warns_when_unbalanced_test(_Config) ->
             [<<"m.a@host.", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 6)] ++
                 [<<"m.b@host.1">>]
         ),
+        OptsAB0 = allocation_opts(4, smallest_first),
+        OptsAB1 = OptsAB0#migration_opts{unsuitable_queues = SkippedAB},
         ?assertEqual(
             [{'a@host', 0}, {'b@host', 2}, {'c@host', 2}],
-            rqm:compute_node_allocations(
-                ?ALLOC_NODES,
-                (allocation_opts(4, smallest_first))#migration_opts{unsuitable_queues = SkippedAB}
-            )
+            rqm:compute_node_allocations(?ALLOC_NODES, OptsAB1)
         ),
         ?assertEqual(1, count_unbalanced_warnings()),
         %% A split that only draining gets to pass logs nothing either.
@@ -5047,10 +5045,11 @@ batch_allocation_excludes_skipped_queues_test(_Config) ->
         scope_queue(<<"m.b">>, #{leader => 'b@host'})
     ]),
     #migration_opts{unsuitable_queues = Skipped} = eligible_count_opts(undefined, [<<"m.a">>]),
-    Opts = (allocation_opts(1, smallest_first))#migration_opts{unsuitable_queues = Skipped},
+    Opts0 = allocation_opts(1, smallest_first),
+    Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 1}, {'c@host', 0}],
-        rqm:compute_node_allocations(?ALLOC_NODES, Opts)
+        rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
     ).
 
 batch_allocation_caps_at_eligible_queues_test(_Config) ->
@@ -5071,7 +5070,8 @@ batch_allocation_without_batch_size_test(_Config) ->
         [{N, all} || N <- ?ALLOC_NODES],
         rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(all, smallest_first))
     ),
-    Named = (allocation_opts(1, smallest_first))#migration_opts{queue_names = [<<"m.a">>]},
+    Opts = allocation_opts(1, smallest_first),
+    Named = Opts#migration_opts{queue_names = [<<"m.a">>]},
     ?assertEqual(
         [{N, all} || N <- ?ALLOC_NODES], rqm:compute_node_allocations(?ALLOC_NODES, Named)
     ).
