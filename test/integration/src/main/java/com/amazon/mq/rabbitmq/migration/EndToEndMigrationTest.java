@@ -216,7 +216,6 @@ public class EndToEndMigrationTest {
     while (true) {
       checkCount++;
       long currentTime = System.currentTimeMillis();
-      ;
       long elapsed = (currentTime - startTime) / 1000;
 
       QueueMigrationClient.MigrationStatusResponse statusResponse =
@@ -872,18 +871,16 @@ public class EndToEndMigrationTest {
 
     List<BindingInfo> preBindings =
         preMigrationDefs.getBindings().stream()
-            .filter(
-                b ->
-                    b.getSource().startsWith(exchangePrefix)
-                        || b.getDestination().startsWith(queuePrefix))
+            .filter(b ->
+                b.getSource().startsWith(exchangePrefix)
+                    || b.getDestination().startsWith(queuePrefix))
             .toList();
 
     List<BindingInfo> postBindings =
         postMigrationDefs.getBindings().stream()
-            .filter(
-                b ->
-                    b.getSource().startsWith(exchangePrefix)
-                        || b.getDestination().startsWith(queuePrefix))
+            .filter(b ->
+                b.getSource().startsWith(exchangePrefix)
+                    || b.getDestination().startsWith(queuePrefix))
             .toList();
 
     boolean passed = true;
@@ -899,11 +896,10 @@ public class EndToEndMigrationTest {
     for (BindingInfo preBinding : preBindings) {
       BindingInfo postBinding =
           postBindings.stream()
-              .filter(
-                  b ->
-                      b.getSource().equals(preBinding.getSource())
-                          && b.getDestination().equals(preBinding.getDestination())
-                          && b.getRoutingKey().equals(preBinding.getRoutingKey()))
+              .filter(b ->
+                  b.getSource().equals(preBinding.getSource())
+                      && b.getDestination().equals(preBinding.getDestination())
+                      && b.getRoutingKey().equals(preBinding.getRoutingKey()))
               .findFirst()
               .orElse(null);
 

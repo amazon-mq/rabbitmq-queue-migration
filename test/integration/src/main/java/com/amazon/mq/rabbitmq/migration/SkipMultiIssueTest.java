@@ -14,9 +14,8 @@ import org.slf4j.LoggerFactory;
  * Skips unsuitable queues that each have more than one issue. Two queues with both {@code
  * x-expires} and {@code x-message-ttl} yield four issue records, more than the one suitable queue
  * named in {@code queue_names} with them, so that queue must still migrate and each skipped queue
- * must count once.
- * Without {@code skip_unsuitable_queues}, the 400 must also count each queue once, and naming only
- * an unsuitable queue must say that it is unsuitable.
+ * must count once. Without {@code skip_unsuitable_queues}, the 400 must also count each queue once,
+ * and naming only an unsuitable queue must say that it is unsuitable.
  */
 public class SkipMultiIssueTest {
 
@@ -167,8 +166,7 @@ public class SkipMultiIssueTest {
       valid = false;
     }
     if (skipped != UNSUITABLE_QUEUE_COUNT) {
-      logger.error(
-          "❌ Expected {} skipped queue statuses, got {}", UNSUITABLE_QUEUE_COUNT, skipped);
+      logger.error("❌ Expected {} skipped queue statuses, got {}", UNSUITABLE_QUEUE_COUNT, skipped);
       valid = false;
     }
     if (skippedWithBothReasons != UNSUITABLE_QUEUE_COUNT) {

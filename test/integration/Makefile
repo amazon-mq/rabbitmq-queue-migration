@@ -115,12 +115,15 @@ integration-vhost-with-space: package
 
 # formatting
 
-GJF_JAR := $(CURDIR)/target/google-java-format.jar
+# Pinned, so that the result does not depend on when the jar was downloaded
+# (#416). Changing the version means reformatting every file once with it.
+GJF_VERSION := 2.0.0
+GJF_JAR := $(CURDIR)/target/google-java-format-$(GJF_VERSION).jar
 
 $(GJF_JAR):
 	@mkdir -p $(CURDIR)/target
-	gh release download --repo google/google-java-format \
-		--pattern '*-all-deps.jar' \
+	gh release download v$(GJF_VERSION) --repo google/google-java-format \
+		--pattern 'google-java-format-$(GJF_VERSION)-all-deps.jar' \
 		--output $(GJF_JAR)
 
 .PHONY: format format-check

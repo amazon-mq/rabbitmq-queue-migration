@@ -844,10 +844,9 @@ public class RabbitMQSetup {
       List<BindingInfo> bindings = getNextHttpClient().getBindings();
       long testBindings =
           bindings.stream()
-              .filter(
-                  b ->
-                      b.getSource().startsWith(config.getExchangePrefix())
-                          || b.getDestination().startsWith(config.getQueuePrefix()))
+              .filter(b ->
+                  b.getSource().startsWith(config.getExchangePrefix())
+                      || b.getDestination().startsWith(config.getQueuePrefix()))
               .count();
 
       logger.info("Test bindings: {}", testBindings);
@@ -917,10 +916,9 @@ public class RabbitMQSetup {
       List<BindingInfo> bindings = getNextHttpClient().getBindings();
       long testBindings =
           bindings.stream()
-              .filter(
-                  b ->
-                      b.getSource().startsWith(config.getExchangePrefix())
-                          || b.getDestination().startsWith(config.getQueuePrefix()))
+              .filter(b ->
+                  b.getSource().startsWith(config.getExchangePrefix())
+                      || b.getDestination().startsWith(config.getQueuePrefix()))
               .count();
 
       // Use the configured message count (represents confirmed published messages)
