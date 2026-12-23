@@ -25,6 +25,8 @@
 ).
 
 %% Common Test callbacks
+-define(TEST_POLICIES_KEY, {?MODULE, policies}).
+
 -export([
     earlier_version_fix_fresh_install_test/1,
     earlier_version_fix_records_test/1,
@@ -103,6 +105,11 @@
     queue_work_may_have_started_test/1,
     kept_prep_snapshots_not_restorable_test/1,
     kept_prep_snapshot_handed_to_cleanup_test/1,
+    quorum_only_policy_limit_unsuitable_test/1,
+    classic_limit_covers_quorum_limit_test/1,
+    temporary_queue_limit_unsuitable_test/1,
+    operator_policy_limit_unsuitable_test/1,
+    quorum_length_limit_issue_message_test/1,
     every_protocol_closed_and_waited_for_test/1,
     stopped_plugins_not_touched_test/1,
     closing_connection_supervisor_skipped_test/1,
@@ -873,6 +880,11 @@ groups() ->
         ]},
         %% Not parallel: meck replaces modules node-wide.
         {migration_queue_scope, [], [
+            quorum_only_policy_limit_unsuitable_test,
+            classic_limit_covers_quorum_limit_test,
+            temporary_queue_limit_unsuitable_test,
+            operator_policy_limit_unsuitable_test,
+            quorum_length_limit_issue_message_test,
             migration_queues_excludes_unmigratable_queues_test,
             migration_queues_filters_by_queue_names_test,
             migration_eligibility_reasons_test,
@@ -1138,6 +1150,7 @@ end_per_testcase(_TestCase, _Config) ->
     %% A guard or fake pool left by a test that failed or timed out.
     _ = catch gen_server:stop(rqm_listener_guard),
     _ = persistent_term:erase(?START_FAILURE_KEY),
+    _ = persistent_term:erase(?TEST_POLICIES_KEY),
     _ = catch gen_server:stop(rqm_init_state),
     _ = catch exit(whereis(rqm_test_pool), kill),
     _ = catch gen_server:stop(rqm_test_real_pool),
@@ -3471,6 +3484,7 @@ mock_mirrored_queues(Names) ->
     mock_classic_queues([scope_queue(Name, #{}) || Name <- Names]).
 
 mock_classic_queues(Queues) ->
+    ok = mock_test_policies(),
     ok = meck:new(rqm_db_queue, [no_link]),
     ok = meck:expect(
         rqm_db_queue, get_all_by_vhost_and_type, fun(<<"/">>, rabbit_classic_queue) -> Queues end
@@ -4419,6 +4433,7 @@ check_lists_checks_in_start_order_test(_Config) ->
 %% The first read of the vhost's queues finds m.a suitable; every later read
 %% finds it with x-expires, and m.b declared.
 mock_queue_set_change() ->
+    ok = mock_test_policies(),
     Before = [scope_queue(<<"m.a">>, #{})],
     After = [
         scope_queue(<<"m.a">>, #{args => [{<<"x-expires">>, long, 3600000}]}),
@@ -10946,3 +10961,129 @@ kept_prep_snapshot_handed_to_cleanup_test(_Config) ->
     after
         stop_listener_guard(Guard)
     end.
+
+%% =============================================================================
+%% Length limits only the quorum queue would get (#427)
+%% =============================================================================
+
+set_test_policies(Policies, OpPolicies) ->
+    persistent_term:put(?TEST_POLICIES_KEY, {Policies, OpPolicies}).
+
+%% The policies rabbit_policy reads, for the suitability check of a quorum
+%% queue (#427): none, unless a test sets them with set_test_policies/2.
+mock_test_policies() ->
+    case lists:member(rabbit_runtime_parameters, meck:mocked()) of
+        true ->
+            ok;
+        false ->
+            ok = meck:new(rabbit_runtime_parameters, [passthrough, no_link]),
+            ok = meck:expect(rabbit_runtime_parameters, list, fun(_VHost, Component) ->
+                {Policies, OpPolicies} = persistent_term:get(?TEST_POLICIES_KEY, {[], []}),
+                case Component of
+                    <<"policy">> -> Policies;
+                    <<"operator_policy">> -> OpPolicies
+                end
+            end)
+    end.
+
+test_policy(Name, Pattern, ApplyTo, Priority, Definition) ->
+    [
+        {vhost, <<"/">>},
+        {name, Name},
+        {value, [
+            {<<"pattern">>, Pattern},
+            {<<"apply-to">>, ApplyTo},
+            {<<"priority">>, Priority},
+            {<<"definition">>, Definition}
+        ]}
+    ].
+
+ha_test_policy() ->
+    test_policy(<<"ha">>, <<"^q">>, <<"queues">>, 0, [{<<"ha-mode">>, <<"all">>}]).
+
+%% A mirrored classic queue with the policy RabbitMQ would give it.
+limited_queue(Name, Args) ->
+    ok = mock_test_policies(),
+    rabbit_policy:set(scope_queue(Name, #{args => Args, mirrored => false})).
+
+length_limit_issues(Queue) ->
+    mock_classic_queues([Queue]),
+    case rqm_checks:check_queue_suitability(<<"/">>, #{}) of
+        ok ->
+            [];
+        {error, {unsuitable_queues, #{problematic_queues := Issues}}} ->
+            [D || #unsuitable_queue{reason = quorum_length_limit, details = D} <- Issues]
+    end.
+
+%% The ha-mode policy does not apply to a quorum queue, so a lower-priority
+%% policy for quorum queues only gives it a limit the classic queue lacks.
+quorum_only_policy_limit_unsuitable_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(<<"qq">>, <<"^q">>, <<"quorum_queues">>, -1, [{<<"max-length">>, 5}])
+        ],
+        []
+    ),
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length">>, value => 5}]}],
+        length_limit_issues(limited_queue(<<"q1">>, []))
+    ).
+
+%% A classic queue whose own limit is the same or lower is not refused; a
+%% higher one is.
+classic_limit_covers_quorum_limit_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(<<"qq">>, <<"^q">>, <<"quorum_queues">>, -1, [{<<"max-length">>, 5}])
+        ],
+        []
+    ),
+    ?assertEqual([], length_limit_issues(limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}]))),
+    meck:unload(),
+    ?assertEqual([], length_limit_issues(limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 3}]))),
+    meck:unload(),
+    ?assertMatch(
+        [#{limits := [#{limit := <<"max-length">>, value := 5}]}],
+        length_limit_issues(limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 10}]))
+    ).
+
+%% The temporary quorum queue, tmp_<timestamp>_<name>, is checked too.
+temporary_queue_limit_unsuitable_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(
+                <<"tmp">>, <<"^tmp_">>, <<"quorum_queues">>, 0, [{<<"max-length-bytes">>, 100}]
+            )
+        ],
+        []
+    ),
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length-bytes">>, value => 100}]}],
+        length_limit_issues(limited_queue(<<"q1">>, []))
+    ).
+
+%% An operator policy's limit counts as well.
+operator_policy_limit_unsuitable_test(_Config) ->
+    set_test_policies(
+        [ha_test_policy()],
+        [test_policy(<<"op">>, <<"^q">>, <<"quorum_queues">>, 0, [{<<"max-length">>, 7}])]
+    ),
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length">>, value => 7}]}],
+        length_limit_issues(limited_queue(<<"q1">>, []))
+    ).
+
+quorum_length_limit_issue_message_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(<<"qq">>, <<"^q">>, <<"quorum_queues">>, -1, [{<<"max-length">>, 5}])
+        ],
+        []
+    ),
+    mock_classic_queues([limited_queue(<<"q1">>, [])]),
+    {<<"/">>, [{_, {unsuitable, Issues}}], _} = rqm_compat_checker:check_vhost(<<"/">>),
+    ?assertMatch([{quorum_length_limit, _}], Issues).
