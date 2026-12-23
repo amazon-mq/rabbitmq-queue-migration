@@ -273,6 +273,9 @@
     start_retry_refused_while_cleanup_holds_lock_test/1,
     lost_node_fails_preparation_wait_test/1,
     peer_lost_during_preparation_test/1,
+    cleanup_takes_no_lock_when_nothing_pending_test/1,
+    cleanup_without_lock_skips_late_resume_test/1,
+    drained_node_not_resumed_after_failed_preparation_test/1,
     kept_ebs_snapshot_ids_test/1,
     kept_ebs_snapshot_ids_other_modes_test/1,
     service_available_init_state_timeout_test/1,
@@ -705,6 +708,9 @@ groups() ->
             start_retry_refused_while_cleanup_holds_lock_test,
             lost_node_fails_preparation_wait_test,
             peer_lost_during_preparation_test,
+            cleanup_takes_no_lock_when_nothing_pending_test,
+            cleanup_without_lock_skips_late_resume_test,
+            drained_node_not_resumed_after_failed_preparation_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
             preparation_cleanup_honours_setting_test,
@@ -8082,7 +8088,7 @@ unsynchronized_queues_message_keeps_unicode_test(_Config) ->
 %% Preparation failure
 %% =============================================================================
 
-%% Run collect_preparation_results/2 over these node results, in this order.
+%% Run collect_preparation_results/3 over these node results, in this order.
 collect_preparation(Results) ->
     {ok, Gatherer} = rqm_gatherer:start_link(),
     lists:foreach(fun(Result) -> report_preparation(Gatherer, Result) end, Results),
@@ -8099,7 +8105,14 @@ test_lock() ->
     {{rqm, make_ref()}, [node()]}.
 
 prepared(SnapshotState) ->
-    {ok, #{node() => #{ebs_snapshot_state => SnapshotState}}}.
+    {ok, #{
+        node() => #{
+            ebs_snapshot_state => SnapshotState,
+            connection_preparation_state => #{
+                node => node(), vhost => <<"/">>, suspended_listeners => []
+            }
+        }
+    }}.
 
 mock_snapshot_cleanup() ->
     ok = meck:new(rqm_snapshot, [passthrough, no_link]),
@@ -8396,10 +8409,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
         )
     after
         rqm:stop_node_watch(Watch),
-        stop_fake_pool(Pool),
-        %% End the cleanup, which would otherwise hold its lock while it
-        %% waits for the lost node.
-        ok = rqm_gatherer:finish(Gatherer)
+        stop_fake_pool(Pool)
     end,
     ok = wait_until_status(not_running, 50).
 
@@ -8497,6 +8507,69 @@ split_forms([{dot, _} = Dot | Rest], Acc) ->
     [lists:reverse([Dot | Acc]) | split_forms(Rest, [])];
 split_forms([T | Rest], Acc) ->
     split_forms(Rest, [T | Acc]).
+
+%% With no node left to report, the cleanup does not take the migration
+%% lock: it would hold it through the snapshot cleanup for nothing (#292).
+cleanup_takes_no_lock_when_nothing_pending_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Holder = hold_migration_lock(),
+    try
+        Logged = capture_log_messages(fun() ->
+            ?assertEqual(
+                {error, {migration_preparation, ?PREPARATION_ERROR}},
+                collect_preparation([{error, ?PREPARATION_ERROR}])
+            )
+        end),
+        ?assertEqual([], [M || M <- Logged, string:find(M, "could not take") =/= nomatch]),
+        %% Nor when the last node still to report went down: it is not
+        %% waited for.
+        Lost = 'rqm_lost_node@nowhere',
+        LoggedLost = capture_log_messages(fun() ->
+            ?assertEqual(
+                {error, {migration_preparation, {node_down, Lost}}},
+                collect_preparation([{error, {node_down, Lost}}])
+            )
+        end),
+        ?assertEqual([], [M || M <- LoggedLost, string:find(M, "could not take") =/= nomatch])
+    after
+        exit(Holder, kill)
+    end.
+
+%% A cleanup that could not take the migration lock leaves a late node's
+%% listeners to its listener guard: without the lock, it could resume ones a
+%% later migration suspended (#258, #292).
+cleanup_without_lock_skips_late_resume_test(_Config) ->
+    mock_snapshot_cleanup(),
+    ok = meck:new(rqm, [passthrough, no_link]),
+    Holder = hold_migration_lock(),
+    try
+        Logged = capture_log_messages(fun() ->
+            ?assertEqual(
+                {error, {migration_preparation, ?PREPARATION_ERROR}},
+                collect_preparation([{error, ?PREPARATION_ERROR}, prepared(<<"none">>)])
+            )
+        end),
+        ?assertMatch([_], [M || M <- Logged, string:find(M, "could not take") =/= nomatch]),
+        %% The cleanup reads the late result at once; give it time to act on it.
+        timer:sleep(500),
+        ?assertEqual(0, meck:num_calls(rqm, resume_preparation_listeners, '_'))
+    after
+        exit(Holder, kill)
+    end.
+
+%% A node an operator drained after it prepared late is left suspended.
+drained_node_not_resumed_after_failed_preparation_test(_Config) ->
+    ok = meck:new(rqm_listener_guard, [passthrough, no_link]),
+    ok = meck:expect(rqm_listener_guard, owns, 1, false),
+    ok = meck:expect(rqm_listener_guard, is_being_drained, 0, true),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    {ok, PreparationState} = prepared(<<"none">>),
+    ?assertMatch(
+        {ok, #{resumed := false, reason := draining}},
+        rqm:resume_preparation_listeners(PreparationState)
+    ),
+    ?assertEqual(0, meck:num_calls(rqm_util, resume_non_http_listeners, '_')),
+    ?assertEqual(0, meck:num_calls(rqm_listener_guard, resume, '_')).
 
 %% A node that goes down after it reported still fails preparation, but the
 %% cleanup goes on waiting for the node still preparing, and cleans up its
@@ -8644,10 +8717,7 @@ prepared_state(SnapshotId) ->
 successful_preparation_keeps_snapshots_test(_Config) ->
     mock_snapshot_cleanup(),
     Snapshot = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
-    ?assertEqual(
-        {ok, #{node() => #{ebs_snapshot_state => Snapshot}}},
-        collect_preparation([prepared(Snapshot)])
-    ),
+    ?assertEqual(prepared(Snapshot), collect_preparation([prepared(Snapshot)])),
     ?assertError(timeout, meck:wait(rqm_snapshot, cleanup_snapshot, '_', 500)).
 
 %% =============================================================================
