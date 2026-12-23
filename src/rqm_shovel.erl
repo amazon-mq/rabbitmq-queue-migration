@@ -24,7 +24,8 @@
     build_definition/4,
     cleanup/2,
     stop_if_running/2,
-    stop_if_running_here/2
+    stop_if_running_here/2,
+    running_dynamic_shovels/0
 ]).
 
 %% @doc Create shovel and verify it starts, with retry logic
@@ -359,6 +360,34 @@ stop_if_running_here(VHost, ShovelName) ->
     end.
 
 %% A dynamic shovel's child id; 3.13 also uses a temporary form.
+%% The dynamic shovels running anywhere in the cluster, as {VHost, Name}, or
+%% unknown if this node's shovel supervisor does not answer.
+-spec running_dynamic_shovels() -> {ok, [{binary(), binary()}]} | unknown.
+running_dynamic_shovels() ->
+    case
+        with_timeout(
+            fun() -> mirrored_supervisor:which_children(rabbit_shovel_dyn_worker_sup_sup) end,
+            ?CHILDREN_TIMEOUT_MS
+        )
+    of
+        {ok, Children} when is_list(Children) ->
+            {ok,
+                lists:usort([
+                    Key
+                 || {Id, Pid, _, _} <- Children,
+                    is_pid(Pid),
+                    {VHost, Name} = Key <- [shovel_key(Id)],
+                    is_binary(VHost),
+                    is_binary(Name)
+                ])};
+        _ ->
+            unknown
+    end.
+
+shovel_key({_, {_, _} = Key}) -> Key;
+shovel_key({_, _} = Key) -> Key;
+shovel_key(_) -> undefined.
+
 child_of(Name, Name) -> true;
 child_of({_, Name}, Name) -> true;
 child_of(_, _) -> false.

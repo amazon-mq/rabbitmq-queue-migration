@@ -181,15 +181,26 @@ check_khepri_disabled() ->
 %% {orphaned_in_progress, Migrations}, only when no migration is
 %% rollback_pending.
 %%
+%% Once those are marked, a lost coordinator's work can still be going on:
+%% tasks on the other nodes, and its node's migration shovels, restarted on
+%% another node. A later migration could reuse their names and queues (#293),
+%% so while an orphan is detectable a start is also refused while any node
+%% has migration work queued or running, or a migration shovel parameter is
+%% left in any vhost, as {earlier_migration_work, #{nodes, shovels}}.
+%%
 %% It reads the plugin's tables, which may not exist or be loaded while the
 %% plugin on this node is not ready, so it reports that first, as
 %% check_plugin_ready_on_all_nodes/0 does, rather than raising (#387).
 -type unresolved_migration() :: {term(), rabbit_types:vhost(), boolean()}.
 -type unanswered_cause() :: timeout | unreachable.
 -type unanswered_queue() :: {rabbit_types:r(queue), unanswered_cause()}.
+-type earlier_migration_work() :: #{
+    nodes := [node()], shovels := [{rabbit_types:vhost(), binary()}]
+}.
 -spec check_no_rollback_pending(boolean()) ->
     ok
     | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {earlier_migration_work, earlier_migration_work()}}
     | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending(LockHeld) ->
     case ?MODULE:local_plugin_status() of
@@ -211,6 +222,7 @@ check_no_unresolved_migration(LockHeld) ->
 -spec check_no_rollback_pending() ->
     ok
     | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {earlier_migration_work, earlier_migration_work()}}
     | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending() ->
     check_no_rollback_pending(false).
@@ -218,13 +230,100 @@ check_no_rollback_pending() ->
 check_no_orphaned_in_progress(LockHeld) ->
     case rqm_db:get_in_progress_migrations() of
         [] ->
-            ok;
+            check_no_earlier_migration_work(LockHeld);
         Migrations ->
             case orphans_detectable(LockHeld) of
                 true -> {error, {orphaned_in_progress, unresolved_migrations(Migrations)}};
                 false -> ok
             end
     end.
+
+check_no_earlier_migration_work(LockHeld) ->
+    case {nodes_with_migration_work(), migration_shovels()} of
+        {[], []} ->
+            ok;
+        {Nodes, Shovels} ->
+            case orphans_detectable(LockHeld) of
+                true -> {error, {earlier_migration_work, #{nodes => Nodes, shovels => Shovels}}};
+                false -> ok
+            end
+    end.
+
+%% A node that does not answer may have work, so it is listed too.
+nodes_with_migration_work() ->
+    Nodes = rabbit_nodes:list_running(),
+    Results = erpc:multicall(Nodes, rqm_listener_guard, has_work, [], ?CHECK_CALL_TIMEOUT_MS),
+    [Node || {Node, Result} <- lists:zip(Nodes, Results), Result =/= {ok, false}].
+
+%% Shovel parameters with a migration shovel's name and definition, and
+%% dynamic shovels with a migration shovel's name still running after their
+%% parameter was deleted (#214). A shovel of the user's own named like one
+%% does not count, as it moves no messages through a temporary queue.
+migration_shovels() ->
+    Stored = [
+        {{VHost, Name}, Value}
+     || Param <- rabbit_runtime_parameters:list_component(<<"shovel">>),
+        {vhost, VHost} <- [lists:keyfind(vhost, 1, Param)],
+        {name, Name} <- [lists:keyfind(name, 1, Param)],
+        {value, Value} <- [lists:keyfind(value, 1, Param)]
+    ],
+    FromParameters = [Key || {{_, Name} = Key, Value} <- Stored, is_migration_shovel(Name, Value)],
+    Running =
+        case rqm_shovel:running_dynamic_shovels() of
+            {ok, Shovels} -> Shovels;
+            %% check_shovel_plugin/0 refuses the start.
+            unknown -> []
+        end,
+    WithoutParameter = [
+        Key
+     || {_, Name} = Key <- Running,
+        not lists:keymember(Key, 1, Stored),
+        migration_shovel_queue(Name) =/= error
+    ],
+    lists:usort(FromParameters ++ WithoutParameter).
+
+%% As rqm:create_migration_shovel_name/2 names it, and moving from the queue
+%% to its temporary queue (phase one) or back (phase two), as
+%% rqm_shovel:build_definition/4 defines it.
+is_migration_shovel(Name, Value) ->
+    case migration_shovel_queue(Name) of
+        {ok, Queue, phase_one} ->
+            definition(<<"src-queue">>, Value) =:= Queue andalso
+                is_temp_name(definition(<<"dest-queue">>, Value), Queue);
+        {ok, Queue, phase_two} ->
+            is_temp_name(definition(<<"src-queue">>, Value), Queue) andalso
+                definition(<<"dest-queue">>, Value) =:= Queue;
+        error ->
+            false
+    end.
+
+migration_shovel_queue(<<"migration_", Rest/binary>>) when byte_size(Rest) > 3 ->
+    Size = byte_size(Rest) - 3,
+    case Rest of
+        <<Queue:Size/binary, "_p1">> -> {ok, Queue, phase_one};
+        <<Queue:Size/binary, "_p2">> -> {ok, Queue, phase_two};
+        _ -> error
+    end;
+migration_shovel_queue(_) ->
+    error.
+
+definition(Key, Value) when is_map(Value) ->
+    maps:get(Key, Value, undefined);
+definition(Key, Value) when is_list(Value) ->
+    proplists:get_value(Key, Value);
+definition(_Key, _Value) ->
+    undefined.
+
+%% As rqm_queue_naming:add_temp_prefix/2 names it: tmp_<timestamp>_<queue>.
+is_temp_name(<<"tmp_", Rest/binary>>, Queue) ->
+    case binary:split(Rest, <<"_">>) of
+        [Timestamp, Queue] when Timestamp =/= <<>> ->
+            lists:all(fun(C) -> C >= $0 andalso C =< $9 end, binary_to_list(Timestamp));
+        _ ->
+            false
+    end;
+is_temp_name(_, _Queue) ->
+    false.
 
 %% A migration is only known to have lost its coordinator when nothing runs
 %% and every cluster node is up and connected: across a partition, or while a
@@ -1762,6 +1861,8 @@ format_validation_error({error, {rollback_pending, Migrations}}) ->
     format_rollback_pending_error(Migrations);
 format_validation_error({error, {orphaned_in_progress, Migrations}}) ->
     format_orphaned_in_progress_error(Migrations);
+format_validation_error({error, {earlier_migration_work, Work}}) ->
+    format_earlier_migration_work_error(Work);
 format_validation_error({error, nodes_down}) ->
     <<"Some cluster nodes are down. Ensure all cluster nodes are running before migration.">>;
 format_validation_error({error, nodes_not_booted}) ->
@@ -1914,6 +2015,34 @@ format_orphaned_in_progress_error(Migrations) ->
             migration_names(Migrations),
             rollback_pending_restore_advice(AnySnapshots)
         ]
+    ).
+
+%% Work a lost coordinator left, after its migration was marked (#293).
+format_earlier_migration_work_error(#{nodes := Nodes, shovels := Shovels}) ->
+    Parts =
+        [
+            rqm_util:unicode_format(
+                "migration tasks are still running, or did not answer, on ~ts", [
+                    lists:join(", ", [atom_to_list(N) || N <- Nodes])
+                ]
+            )
+         || Nodes =/= []
+        ] ++
+            [
+                rqm_util:unicode_format("migration shovels are left: ~ts", [
+                    lists:join(", ", [
+                        io_lib:format("~ts in vhost ~ts", [Name, VHost])
+                     || {VHost, Name} <- Shovels
+                    ])
+                ])
+             || Shovels =/= []
+            ],
+    rqm_util:unicode_format(
+        "Work from an earlier migration whose coordinator stopped is still going on: ~ts. "
+        "Before starting another migration, wait for its queues' statuses to stop changing, "
+        "and delete the migration shovels left for its queues. See Coordinator Stopped in "
+        "the plugin's troubleshooting guide.",
+        [lists:join("; ", Parts)]
     ).
 
 migration_names(Migrations) ->

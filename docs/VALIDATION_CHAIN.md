@@ -12,7 +12,7 @@ The validation chain is implemented as a series of recursive function calls. Eac
 
 1. `shovel_plugin` - Check rabbitmq_shovel plugin enabled, and its dynamic shovel supervisor running on every running node
 2. `khepri_disabled` - Check Khepri database disabled
-3. `no_rollback_pending` - Check no earlier migration, in any vhost, is `rollback_pending`, or left `in_progress` while no migration is running (#246). Restoring the cluster from that migration's snapshots would undo a later migration, so it must first be marked `rollback_completed` or `rollback_skipped`. It reads the plugin's tables, so while the plugin on the checking node is not `ready` it fails with `plugin_not_ready_on_nodes` for that node instead (#387)
+3. `no_rollback_pending` - Check no earlier migration, in any vhost, is `rollback_pending`, or left `in_progress` while no migration is running (#246). Restoring the cluster from that migration's snapshots would undo a later migration, so it must first be marked `rollback_completed` or `rollback_skipped`. Once it is marked, a start is also refused while its work is still going on, with `earlier_migration_work`: while any node has migration tasks queued or running, or any vhost has a migration shovel parameter (`migration_<queue>_p1` or `_p2`), since a later migration could reuse their names and queues (#293). It reads the plugin's tables, so while the plugin on the checking node is not `ready` it fails with `plugin_not_ready_on_nodes` for that node instead (#387)
 4. `relaxed_checks_setting` - Check quorum queue relaxed checks enabled
 5. `balanced_queue_leaders` - Check queue leaders balanced across nodes
 6. `queue_synchronization` - Check all mirrors synchronized
