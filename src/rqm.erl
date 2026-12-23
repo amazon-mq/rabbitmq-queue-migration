@@ -2320,19 +2320,27 @@ worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ok = fail_queue(Resource, MigrationId, Status, Class, Reason, Stack),
     {error, Resource, {Class, Reason, Stack}}.
 
-%% The child ended without reporting, killed by an exit signal: it has not
-%% marked the queue failed, and it did not clear the shovel it may have been
-%% running, which would otherwise go on moving messages once listeners are
-%% resumed. The queue is marked failed first, because clearing a shovel can
-%% take minutes on a contended lock (#214).
+%% The child ended without reporting, killed by an exit signal. It did not
+%% clear the shovel it may have been running, which would otherwise go on
+%% moving messages once listeners are resumed. The queue is marked failed
+%% first, because clearing a shovel can take minutes on a contended lock
+%% (#214), unless the child had already marked it failed, whose error is kept
+%% (#286).
 child_exited(Resource, MigrationId, Status, Reason) ->
     ?LOG_ERROR(
         "rqm: worker for ~ts (migration ~s) exited without reporting: ~tp",
         [rabbit_misc:rs(Resource), format_migration_id(MigrationId), Reason]
     ),
-    ok = fail_queue(Resource, MigrationId, Status, exit, Reason, []),
+    Failed =
+        case recorded_failure(Resource, MigrationId, "when its worker exited") of
+            {ok, Error} ->
+                {error, Resource, Error};
+            none ->
+                ok = fail_queue(Resource, MigrationId, Status, exit, Reason, []),
+                {error, Resource, {exit, Reason, []}}
+        end,
     ok = clear_migration_shovels(Resource),
-    {error, Resource, {exit, Reason, []}}.
+    Failed.
 
 %% Never raises: the caller must still report to the gatherer. Each shovel is
 %% cleared in a short-lived process of its own: stopping a shovel takes a
@@ -2474,6 +2482,19 @@ stop_child(CPid, Ref, Timeout) ->
 %% stopped before it did so. Returns the result to report; never raises,
 %% like fail_queue/6.
 fail_timed_out_queue(Resource, MigrationId, Status) ->
+    case recorded_failure(Resource, MigrationId, "when its time ran out") of
+        {ok, Error} ->
+            {error, Resource, Error};
+        none ->
+            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []),
+            {error, Resource, timeout}
+    end.
+
+%% A child stopped before it reported may already have marked its queue
+%% failed. Its error is then kept, rather than replaced by the reason it was
+%% stopped, and the migration is marked rollback_pending with it (#263, #286).
+%% Returns none when the queue's record does not say failed. Never raises.
+recorded_failure(Resource, MigrationId, When) ->
     Recorded =
         try
             rqm_db:get_queue_status(Resource, MigrationId)
@@ -2483,8 +2504,8 @@ fail_timed_out_queue(Resource, MigrationId, Status) ->
     case Recorded of
         {ok, #queue_migration_status{status = failed, error = Error}} ->
             ?LOG_ERROR(
-                "rqm: ~ts was already marked failed when its time ran out; keeping its error",
-                [rabbit_misc:rs(Resource)]
+                "rqm: ~ts was already marked failed ~ts; keeping its error",
+                [rabbit_misc:rs(Resource), When]
             ),
             try
                 {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, Error)
@@ -2494,10 +2515,9 @@ fail_timed_out_queue(Resource, MigrationId, Status) ->
                         format_migration_id(MigrationId), Class, Reason
                     ])
             end,
-            {error, Resource, Error};
+            {ok, Error};
         _ ->
-            ok = fail_queue(Resource, MigrationId, Status, error, timeout, []),
-            {error, Resource, timeout}
+            none
     end.
 
 %% Marks the queue failed and the migration rollback_pending. Never raises:
