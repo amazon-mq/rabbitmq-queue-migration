@@ -594,11 +594,11 @@ See `priv/tools/restore_snapshot_test.sh` for tar snapshot restoration example.
 3. **SkipUnsuitableTest** - Skip unsuitable queues feature (25 suitable + 5 unsuitable)
 4. **SkipMultiIssueTest** - Skip unsuitable queues that each have two issues (10 suitable + 2 unsuitable, one suitable and both unsuitable queues named in `queue_names`)
 5. **UnsynchronizedQueueTest** - The 400 for a queue with unsynchronized mirrors (1 queue with manual sync)
-6. **MigrationScopeTest** - Non-mirrored, exclusive and unnamed queues do not block a migration or get skipped records
+6. **MigrationScopeTest** - Non-mirrored, exclusive and unnamed queues do not block a migration or get skipped records; the `max_queues_for_migration` limit over HTTP, which its Makefile target sets on every node for the run
 7. **BatchMigrationTest** - Batch migration with batch_size/batch_order (50 queues in 3 batches)
 8. **EmptyQueueTest** - Empty queue migration (20 queues, 0 messages)
 9. **AlreadyQuorumTest** - Idempotency validation (15 classic + 10 quorum)
-10. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`
+10. **AllowMessageTtlTest** - Migration of queues with a queue-level message TTL using `allow_message_ttl`, and that a queue whose messages expire reports fewer `migrated_messages` than `total_messages`
 11. **AuthorizationTest** - Which user tags (administrator, monitoring, management, none) can call each HTTP API endpoint, and that a refused start creates no migration and a refused interrupt does not stop a running one
 
 **CI Integration:** All tests run automatically in GitHub Actions

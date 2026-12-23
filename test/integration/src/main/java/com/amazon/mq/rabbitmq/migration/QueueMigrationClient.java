@@ -212,9 +212,19 @@ public class QueueMigrationClient {
    */
   public JsonNode checkMigration(boolean skipUnsuitableQueues, List<String> queueNames)
       throws IOException, InterruptedException {
+    return checkMigration(skipUnsuitableQueues, null, queueNames);
+  }
+
+  /** As {@link #checkMigration(boolean, List)}, with a batch_size unless it is null. */
+  public JsonNode checkMigration(
+      boolean skipUnsuitableQueues, Integer batchSize, List<String> queueNames)
+      throws IOException, InterruptedException {
     Map<String, Object> options = new HashMap<>();
     if (skipUnsuitableQueues) {
       options.put("skip_unsuitable_queues", true);
+    }
+    if (batchSize != null) {
+      options.put("batch_size", batchSize);
     }
     if (queueNames != null) {
       options.put("queue_names", queueNames);
@@ -470,7 +480,14 @@ public class QueueMigrationClient {
         if (skipReasonsNode != null && skipReasonsNode.isArray()) {
           skipReasonsNode.forEach(r -> skipReasons.add(r.asText()));
         }
-        queueStatuses.add(new QueueMigrationStatus(queueName, queueStatus, error, skipReasons));
+        queueStatuses.add(
+            new QueueMigrationStatus(
+                queueName,
+                queueStatus,
+                error,
+                skipReasons,
+                queueNode.path("total_messages").asLong(-1),
+                queueNode.path("migrated_messages").asLong(-1)));
       }
     }
 
@@ -797,6 +814,8 @@ public class QueueMigrationClient {
     private final String status;
     private final String reason;
     private final java.util.List<String> skipReasons;
+    private final long totalMessages;
+    private final long migratedMessages;
 
     public QueueMigrationStatus(String queueName, String status, String reason) {
       this(queueName, status, reason, java.util.List.of());
@@ -804,10 +823,23 @@ public class QueueMigrationClient {
 
     public QueueMigrationStatus(
         String queueName, String status, String reason, java.util.List<String> skipReasons) {
+      this(queueName, status, reason, skipReasons, -1, -1);
+    }
+
+    /** A message count missing from the status is -1. */
+    public QueueMigrationStatus(
+        String queueName,
+        String status,
+        String reason,
+        java.util.List<String> skipReasons,
+        long totalMessages,
+        long migratedMessages) {
       this.queueName = queueName;
       this.status = status;
       this.reason = reason;
       this.skipReasons = skipReasons;
+      this.totalMessages = totalMessages;
+      this.migratedMessages = migratedMessages;
     }
 
     public String getQueueName() {
@@ -824,6 +856,16 @@ public class QueueMigrationClient {
 
     public java.util.List<String> getSkipReasons() {
       return skipReasons;
+    }
+
+    /** The queue's message count when its migration started. */
+    public long getTotalMessages() {
+      return totalMessages;
+    }
+
+    /** For a completed queue, the message count verification counted in the quorum queue. */
+    public long getMigratedMessages() {
+      return migratedMessages;
     }
 
     public boolean isCompleted() {

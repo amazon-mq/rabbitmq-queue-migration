@@ -1,8 +1,14 @@
 package com.amazon.mq.rabbitmq.migration;
 
+import com.amazon.mq.rabbitmq.AmqpEndpoint;
 import com.amazon.mq.rabbitmq.ClusterTopology;
+import com.rabbitmq.client.AMQP;
+import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -20,14 +26,15 @@ import org.slf4j.LoggerFactory;
  *       message_ttl}).
  *   <li>With {@code allow_message_ttl=true}, migration succeeds and every queue becomes quorum.
  *   <li>The migrated quorum queues retain their {@code x-message-ttl} argument.
+ *   <li>A queue whose messages expire during the migration completes with {@code migrated_messages}
+ *       below {@code total_messages} (#163), and every other queue with the two equal.
  * </ol>
  *
- * <p>This test deliberately uses a long TTL so that no messages expire during the migration window:
- * it covers the deterministic behaviors only. The lossy path - where messages actually expire
- * mid-migration and the forced 100% tolerance accepts the resulting count difference - is
- * timing-dependent and is therefore verified manually rather than asserted here. See the
- * "Reproducing message expiry during migration (manual)" section in docs/SKIP_UNSUITABLE_QUEUES.md
- * for the reproduction recipe.
+ * <p>The queue-level TTL is long, so no message expires on its own. The expiry is made
+ * deterministic instead: after the setup, messages with a short per-message TTL are published
+ * behind one TTL queue's messages and left to expire before the migration starts. A classic queue
+ * drops expired messages only once they reach its head, so they are still counted when the queue's
+ * migration starts, and dropped when the shovel reaches them.
  */
 public class AllowMessageTtlTest {
 
@@ -40,6 +47,10 @@ public class AllowMessageTtlTest {
   private static final int EXPECTED_TTL_QUEUE_COUNT = QUEUE_COUNT / 5;
   // Long TTL so nothing expires during migration (keeps this test deterministic).
   private static final long TTL_MILLISECONDS = 3_600_000L; // 1 hour
+  // A TTL queue, given messages that expire before the migration starts.
+  private static final int EXPIRY_QUEUE_INDEX = 0;
+  private static final int EXPIRING_MESSAGES = 50;
+  private static final String EXPIRING_MESSAGE_TTL = "1000";
 
   public static void main(String[] args) {
     try {
@@ -74,6 +85,9 @@ public class AllowMessageTtlTest {
         System.exit(1);
       }
 
+      String expiryQueue = config.getQueuePrefix() + EXPIRY_QUEUE_INDEX;
+      publishExpiringMessages(config, expiryQueue);
+
       // Phase 3: Migrate with the flag (should succeed)
       logger.info("=== Phase 3: Migrate with allow_message_ttl=true ===");
       String migrationId = startMigrationWithFlag(client);
@@ -96,7 +110,8 @@ public class AllowMessageTtlTest {
 
       // Phase 5: Validate results
       logger.info("=== Phase 5: Validate results ===");
-      if (validateResults(config)) {
+      boolean counted = validateMessageCounts(finished, expiryQueue);
+      if (validateResults(config) && counted) {
         logger.info("✅ allow_message_ttl test passed!");
       } else {
         logger.error("❌ allow_message_ttl test failed");
@@ -135,6 +150,79 @@ public class AllowMessageTtlTest {
       logger.info("Migration started with ID: {}", migrationId);
     }
     return migrationId;
+  }
+
+  /**
+   * Publishes messages with a short per-message TTL behind the queue's messages, and waits for them
+   * to expire.
+   */
+  private static void publishExpiringMessages(TestConfiguration config, String queue)
+      throws Exception {
+    AmqpEndpoint endpoint = config.getAmqpEndpoint(0);
+    ConnectionFactory factory = new ConnectionFactory();
+    factory.setHost(endpoint.getHostname());
+    factory.setPort(endpoint.getPort());
+    factory.setUsername(endpoint.getUsername());
+    factory.setPassword(endpoint.getPassword());
+    factory.setVirtualHost(endpoint.getVirtualHost());
+    if (config.isLoadBalancerMode()) {
+      factory.useSslProtocol(config.getSslContext());
+    }
+    AMQP.BasicProperties properties =
+        new AMQP.BasicProperties.Builder().deliveryMode(2).expiration(EXPIRING_MESSAGE_TTL).build();
+    byte[] body = "expiring".getBytes(StandardCharsets.UTF_8);
+    try (Connection connection = factory.newConnection("allow-message-ttl-test");
+        Channel channel = connection.createChannel()) {
+      channel.confirmSelect();
+      for (int i = 0; i < EXPIRING_MESSAGES; i++) {
+        channel.basicPublish("", queue, properties, body);
+      }
+      channel.waitForConfirmsOrDie(30_000);
+    }
+    Thread.sleep(3 * Long.parseLong(EXPIRING_MESSAGE_TTL));
+    logger.info(
+        "Published {} messages with a {} ms TTL to {}, now expired",
+        EXPIRING_MESSAGES,
+        EXPIRING_MESSAGE_TTL,
+        queue);
+  }
+
+  /**
+   * The expiry queue must report fewer migrated messages than it had when its migration started,
+   * and every other queue the same number.
+   */
+  private static boolean validateMessageCounts(
+      QueueMigrationClient.MigrationDetailResponse details, String expiryQueue) {
+    boolean valid = true;
+    boolean expiryQueueSeen = false;
+    for (QueueMigrationClient.QueueMigrationStatus qs : details.getQueueStatuses()) {
+      long total = qs.getTotalMessages();
+      long migrated = qs.getMigratedMessages();
+      boolean expected;
+      if (expiryQueue.equals(qs.getQueueName())) {
+        expiryQueueSeen = true;
+        expected = qs.isCompleted() && migrated >= 0 && migrated < total;
+      } else {
+        expected = qs.isCompleted() && total >= 0 && migrated == total;
+      }
+      if (!expected) {
+        logger.error(
+            "❌ {}: status {}, total_messages {}, migrated_messages {}",
+            qs.getQueueName(),
+            qs.getStatus(),
+            total,
+            migrated);
+        valid = false;
+      } else if (expiryQueue.equals(qs.getQueueName())) {
+        logger.info(
+            "✅ {}: migrated_messages {} below total_messages {}", expiryQueue, migrated, total);
+      }
+    }
+    if (!expiryQueueSeen) {
+      logger.error("❌ No status for {}", expiryQueue);
+      valid = false;
+    }
+    return valid;
   }
 
   private static boolean validateResults(TestConfiguration config) throws Exception {

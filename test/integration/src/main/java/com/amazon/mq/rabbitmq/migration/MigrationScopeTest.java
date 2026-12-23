@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,12 @@ import org.slf4j.LoggerFactory;
  *       connection is closed.
  *   <li>The compatibility check must agree with each start: ready when the start succeeds, not
  *       ready when it returns 400, listing only the queues the migration would move.
+ *   <li>A non-mirrored queue with {@code x-message-ttl} must not count among the unsuitable queues
+ *       that refuse a start without {@code skip_unsuitable_queues} or {@code queue_names}.
+ *   <li>With {@code --max-queues-for-migration=N}, which must match the cluster's {@code
+ *       max_queues_for_migration}, a start over the limit must get a 400 naming the count and the
+ *       limit, which {@code skip_unsuitable_queues} cannot get under and {@code batch_size} and
+ *       {@code queue_names} can.
  * </ul>
  */
 public class MigrationScopeTest {
@@ -52,10 +59,12 @@ public class MigrationScopeTest {
   private static final String TRANSIENT_QUEUE = "test.scope.ha-all.transient";
   private static final String CHECK_VHOST = "test-scope-check";
   private static final String CHECK_PLAIN_QUEUE = "test.scope.plain";
+  private static final String CHECK_PLAIN_TTL_QUEUE = "test.scope.plain.ttl";
   private static final String CHECK_EXPIRES_QUEUE = "test.scope.ha-all.expires";
   private static final String BATCH_VHOST = "test-scope-batch";
   private static final String BATCH_QUEUE_PREFIX = "test.scope.ha-all.batch.";
   private static final int BATCH_QUEUE_COUNT = 3;
+  private static final String MAX_QUEUES_ARG = "--max-queues-for-migration=";
 
   public static void main(String[] args) {
     TestConfiguration config = null;
@@ -98,6 +107,9 @@ public class MigrationScopeTest {
       logger.info("=== Phase 7: Malformed request bodies are rejected ===");
       boolean malformed = rejectsMalformedBodies(config, client);
 
+      logger.info("=== Phase 8: The limit on the number of queues per migration ===");
+      boolean limit = enforcesQueueLimit(config, client, maxQueuesFromArgs(args));
+
       passed =
           checkWithoutSkip
               && withoutSkip
@@ -106,7 +118,8 @@ public class MigrationScopeTest {
               && exclusive
               && allSkipped
               && batchFollowsLeaders
-              && malformed;
+              && malformed
+              && limit;
     } catch (Exception e) {
       logger.error("❌ Migration scope test failed", e);
     } finally {
@@ -305,8 +318,10 @@ public class MigrationScopeTest {
   }
 
   /**
-   * A non-mirrored queue and a mirrored queue with x-expires. With skip_unsuitable_queues the start
-   * has nothing to migrate, with or without queue_names, so the check must not report ready.
+   * Two non-mirrored queues, one with x-message-ttl, and a mirrored queue with x-expires. With
+   * skip_unsuitable_queues the start has nothing to migrate, with or without queue_names, so the
+   * check must not report ready. Without either, the start is refused for the mirrored queue alone
+   * (#148 case 1).
    */
   private static boolean checkAgreesWhenEveryQueueIsSkipped(TestConfiguration config)
       throws Exception {
@@ -326,6 +341,10 @@ public class MigrationScopeTest {
         CHECK_VHOST, CHECK_PLAIN_QUEUE, new QueueInfo(true, false, false, Map.of()));
     httpClient.declareQueue(
         CHECK_VHOST,
+        CHECK_PLAIN_TTL_QUEUE,
+        new QueueInfo(true, false, false, Map.of("x-message-ttl", 60_000)));
+    httpClient.declareQueue(
+        CHECK_VHOST,
         CHECK_EXPIRES_QUEUE,
         new QueueInfo(true, false, false, Map.of("x-expires", 3_600_000)));
     Thread.sleep(2000);
@@ -339,27 +358,73 @@ public class MigrationScopeTest {
             CHECK_VHOST,
             config.getSslContext());
     boolean valid = checkAgrees(client, true, null, false, 1);
-    valid &= startRejected(client, null);
+    valid &=
+        startRejected(
+            client,
+            true,
+            null,
+            "All mirrored classic queues in this vhost are unsuitable for migration.",
+            Map.of("total_queues", "1", "unsuitable_queues", "1"));
     valid &= checkAgrees(client, true, List.of(CHECK_EXPIRES_QUEUE), false, 1);
-    valid &= startRejected(client, List.of(CHECK_EXPIRES_QUEUE));
+    valid &=
+        startRejected(
+            client,
+            true,
+            List.of(CHECK_EXPIRES_QUEUE),
+            "Every queue in queue_names is unsuitable for migration.",
+            Map.of("unsuitable_queues", "1", "not_found", "[]"));
+    valid &= checkAgrees(client, false, null, false, 1);
+    valid &=
+        startRejected(
+            client,
+            false,
+            null,
+            "Found 1 unsuitable queue(s). Run the compatibility check to see each queue's reasons,"
+                + " or start with skip_unsuitable_queues to skip them.",
+            Map.of("problematic_queue_count", "1"));
     return valid;
   }
 
-  private static boolean startRejected(QueueMigrationClient client, List<String> queueNames)
+  /**
+   * The start must return a 400 with this reason, and each of these fields in its body, compared as
+   * JSON text.
+   */
+  private static boolean startRejected(
+      QueueMigrationClient client,
+      boolean skipUnsuitable,
+      List<String> queueNames,
+      String reason,
+      Map<String, String> fields)
       throws Exception {
     try {
-      client.startMigration(true, null, null, false, queueNames);
-      logger.error("❌ Migration started with every queue skipped (queue_names={})", queueNames);
+      client.startMigration(skipUnsuitable, null, null, false, queueNames);
+      logger.error("❌ Migration started (skip={}, queue_names={})", skipUnsuitable, queueNames);
       return false;
     } catch (IOException e) {
-      String message = e.getMessage();
-      if (!(e instanceof MigrationApiException api) || api.getStatusCode() != 400) {
-        logger.error("❌ Expected a 400 (queue_names={}), got: {}", queueNames, message);
-        return false;
-      }
-      logger.info("✅ Migration rejected (queue_names={}): {}", queueNames, message);
-      return true;
+      return rejectedWith(
+          e, "skip=" + skipUnsuitable + ", queue_names=" + queueNames, reason, fields);
     }
+  }
+
+  private static boolean rejectedWith(
+      IOException e, String what, String reason, Map<String, String> fields) {
+    JsonNode body =
+        e instanceof MigrationApiException api && api.getStatusCode() == 400 ? api.getBody() : null;
+    boolean valid = body != null && reason.equals(body.path("reason").asText());
+    for (Map.Entry<String, String> field : fields.entrySet()) {
+      valid &= body != null && field.getValue().equals(body.path(field.getKey()).toString());
+    }
+    if (!valid) {
+      logger.error(
+          "❌ Expected a 400 ({}) with reason \"{}\" and {}, got: {}",
+          what,
+          reason,
+          fields,
+          e.getMessage());
+      return false;
+    }
+    logger.info("✅ Migration rejected ({}): {}", what, body);
+    return true;
   }
 
   /**
@@ -493,6 +558,126 @@ public class MigrationScopeTest {
       logger.info("✅ batch_size 1 migrated one queue led by {}", leaders);
     }
     return valid;
+  }
+
+  private static Integer maxQueuesFromArgs(String[] args) {
+    for (String arg : args) {
+      if (arg.startsWith(MAX_QUEUES_ARG)) {
+        return Integer.parseInt(arg.substring(MAX_QUEUES_ARG.length()));
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The queues left from the earlier phases are more than the limit, so a start with
+   * skip_unsuitable_queues must be refused with the count and the limit (#148 case 4). The check
+   * with a batch_size within the limit must pass its queue_count check, and starts with that
+   * batch_size or as many queue_names must each migrate that many queues.
+   */
+  private static boolean enforcesQueueLimit(
+      TestConfiguration config, QueueMigrationClient client, Integer maxQueues) throws Exception {
+    if (maxQueues == null) {
+      logger.info("Skipping: {}N not given", MAX_QUEUES_ARG);
+      return true;
+    }
+    List<String> classic = classicSuitableQueues(config);
+    // Room for a batch_size run and a queue_names run, each within the limit.
+    if (maxQueues < 1 || classic.size() < 2 * maxQueues) {
+      logger.error(
+          "❌ {} suitable queues left, too few for the test with a limit of {}",
+          classic.size(),
+          maxQueues);
+      return false;
+    }
+
+    boolean valid;
+    try {
+      client.startMigration(true, null, null, false, null);
+      logger.error(
+          "❌ Migration of {} queues started over a limit of {}", classic.size(), maxQueues);
+      return false;
+    } catch (IOException e) {
+      valid =
+          rejectedWith(
+              e,
+              "skip=true over the limit",
+              "This migration would move "
+                  + classic.size()
+                  + " queues, more than the limit of "
+                  + maxQueues
+                  + " (max_queues_for_migration). Use batch_size or queue_names to migrate"
+                  + " fewer queues per run.",
+              Map.of(
+                  "queue_count",
+                  String.valueOf(classic.size()),
+                  "max_queues",
+                  String.valueOf(maxQueues)));
+    }
+
+    valid &= queueCountCheckPasses(client, maxQueues);
+    String batchMigration =
+        client.startMigration(true, maxQueues, null, false, null).getMigrationId();
+    valid &= migratesQueues(client, batchMigration, maxQueues, "batch_size " + maxQueues);
+    // Named after the batch run, which may take any of the queues.
+    List<String> named = classicSuitableQueues(config).subList(0, maxQueues);
+    String namedMigration = client.startMigration(false, null, null, false, named).getMigrationId();
+    valid &= migratesQueues(client, namedMigration, maxQueues, "queue_names " + named);
+    return valid;
+  }
+
+  /** The suitable queues the setup declared that are still classic. */
+  private static List<String> classicSuitableQueues(TestConfiguration config) {
+    Client httpClient = config.createHttpClient();
+    String vhost = config.getAmqpEndpoint(0).getVirtualHost();
+    List<String> classic = new ArrayList<>();
+    for (int i = 0; i < SUITABLE_QUEUE_COUNT; i++) {
+      String name = config.getQueuePrefix() + i;
+      QueueInfo queue = httpClient.getQueue(vhost, name);
+      if (queue != null && "classic".equals(queue.getType())) {
+        classic.add(name);
+      }
+    }
+    return classic;
+  }
+
+  /** One check with a batch_size within the limit: its queue_count check must pass. */
+  private static boolean queueCountCheckPasses(QueueMigrationClient client, int batchSize)
+      throws Exception {
+    JsonNode check = client.checkMigration(true, batchSize, null);
+    for (JsonNode c : check.path("system_checks").path("checks")) {
+      if ("queue_count".equals(c.path("check_type").asText())) {
+        if ("passed".equals(c.path("status").asText())) {
+          logger.info("✅ Check with batch_size {}: queue_count passed", batchSize);
+          return true;
+        }
+        logger.error("❌ Check with batch_size {}: queue_count {}", batchSize, c);
+        return false;
+      }
+    }
+    logger.error("❌ Check with batch_size {} has no queue_count check: {}", batchSize, check);
+    return false;
+  }
+
+  private static boolean migratesQueues(
+      QueueMigrationClient client, String migrationId, int expected, String what) throws Exception {
+    QueueMigrationClient.MigrationDetailResponse details =
+        client.waitForMigrationComplete(migrationId, Duration.ofMinutes(2));
+    if (!details.isCompleted()
+        || details.getTotalQueues() != expected
+        || details.getCompletedQueues() != expected) {
+      logger.error(
+          "❌ {}: expected {} of {} queues migrated, got status {} and {} of {}",
+          what,
+          expected,
+          expected,
+          details.getStatus(),
+          details.getCompletedQueues(),
+          details.getTotalQueues());
+      return false;
+    }
+    logger.info("✅ {}: migrated {} queues", what, expected);
+    return true;
   }
 
   /**
