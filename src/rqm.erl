@@ -310,20 +310,26 @@ pre_migration_validation(
         vhost = VHost, allow_message_ttl = AllowMessageTtl, queue_names = QueueNames
     } = Opts
 ) ->
-    handle_check_queue_suitability(
-        rqm_checks:check_queue_suitability(VHost, #{
-            allow_message_ttl => AllowMessageTtl, queue_names => QueueNames
-        }),
-        Opts
-    );
+    {Suitability, TimedOut} = rqm_checks:queue_suitability(
+        VHost,
+        #{allow_message_ttl => AllowMessageTtl, queue_names => QueueNames},
+        rqm_checks:vhost_queues(VHost)
+    ),
+    handle_check_queue_suitability(Suitability, Opts#migration_opts{timed_out_queues = TimedOut});
 pre_migration_validation(
     disk_space,
     #migration_opts{
-        vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
+        vhost = VHost,
+        queue_names = QueueNames,
+        unsuitable_queues = UnsuitableQueues,
+        timed_out_queues = TimedOut
     } = Opts
 ) ->
     handle_check_disk_space(
-        rqm_checks:check_disk_space(VHost, QueueNames, UnsuitableQueues), Opts
+        rqm_checks:check_disk_space(
+            VHost, QueueNames, UnsuitableQueues, rqm_checks:vhost_queues(VHost), TimedOut
+        ),
+        Opts
     );
 pre_migration_validation(active_alarms, Opts) ->
     handle_check_active_alarms(rqm_checks:check_active_alarms(), Opts);
@@ -783,23 +789,29 @@ run_created_migration(
 %% change. A queue that now holds more than its quorum queue's length limit
 %% would lose messages (#436), so the migration fails here, before any queue
 %% work, as a failed preparation does: its preparation snapshots are deleted
-%% and the listeners resumed. It fails in skip mode too: the migration record
-%% and the skipped records are already written, and a new start skips the
-%% queue.
+%% and the listeners resumed. A queue with a limit that does not answer fails
+%% it too, since its count is unknown and no later check asks it; one that
+%% cannot be asked because it has been deleted is not migrated. It fails in
+%% skip mode too: the migration record and the skipped records are already
+%% written, and a new start skips the queue.
 check_queues_within_quorum_length_limits(#migration_opts{
     vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
 }) ->
     Queues = rqm_checks:exclude_skipped(
         rqm_checks:migration_queues(VHost, QueueNames), UnsuitableQueues
     ),
-    case rqm_checks:over_quorum_length_limit_issues(Queues) of
-        [] ->
-            ok;
-        Issues ->
-            erlang:error(
-                {queues_over_quorum_length_limit, [R || #unsuitable_queue{resource = R} <- Issues]}
-            )
+    {Issues, Unanswered} = rqm_checks:over_quorum_length_limit_issues(Queues),
+    Over = [R || #unsuitable_queue{resource = R} <- Issues],
+    Unknown = [R || {R, Cause} <- Unanswered, not deleted_queue(R, Cause)],
+    case {Over, Unknown} of
+        {[], []} -> ok;
+        _ -> erlang:error({queues_over_quorum_length_limit, Over, Unknown})
     end.
+
+deleted_queue(Resource, unreachable) ->
+    rabbit_amqqueue:lookup(Resource) =:= {error, not_found};
+deleted_queue(_Resource, timeout) ->
+    false.
 
 %% The default queue type is set only for a completed migration, not an
 %% interrupted one (#253).
@@ -3460,8 +3472,8 @@ format_migration_error(_Class, {migration_failed_no_rollback, {errors, Errors}})
     rqm_util:unicode_format("Migration failed: ~p error(s), ~p aborted. No rollback needed.~ts", [
         ErrorCount, AbortedCount, FirstError
     ]);
-format_migration_error(_Class, {queues_over_quorum_length_limit, Resources}) ->
-    rqm_checks:format_over_quorum_length_limit_error(Resources);
+format_migration_error(_Class, {queues_over_quorum_length_limit, Over, Unknown}) ->
+    rqm_checks:format_over_quorum_length_limit_error(Over, Unknown);
 format_migration_error(_Class, {preparation_failed, Reason}) when is_binary(Reason) ->
     <<"Preparation failed: ", Reason/binary>>;
 format_migration_error(_Class, {preparation_failed, Reason}) ->

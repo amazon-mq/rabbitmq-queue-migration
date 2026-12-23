@@ -18,8 +18,10 @@
     unsynchronized_queues/1,
     check_queue_suitability/2,
     check_queue_suitability/3,
+    queue_suitability/3,
     check_eligible_queue_count/1,
     check_disk_space/3,
+    check_disk_space/5,
     check_system_migration_readiness/2,
     check_system_migration_readiness/3,
     check_system_migration_readiness/5,
@@ -44,7 +46,7 @@
     select_migration_queues/3,
     exclude_skipped/2,
     over_quorum_length_limit_issues/1,
-    format_over_quorum_length_limit_error/1,
+    format_over_quorum_length_limit_error/2,
     batch_limit/2,
     unsuitable_queue_count/1,
     leaders_balanced/1
@@ -54,7 +56,7 @@
 -ifdef(TEST).
 -export([
     queue_info/3,
-    estimate_queues_disk_usage/1,
+    estimate_queues_disk_usage/2,
     check_balance/3,
     determine_insufficient_space_reason/4,
     check_queue_count_result/4,
@@ -612,10 +614,22 @@ within_ratio(NonZeroCounts, MaxImbalanceRatio) ->
 -spec check_disk_space(rabbit_types:vhost(), undefined | [binary()], list()) ->
     {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
 check_disk_space(VHost, QueueNames, UnsuitableQueues) ->
-    check_disk_space(VHost, QueueNames, UnsuitableQueues, vhost_queues(VHost)).
+    check_disk_space(VHost, QueueNames, UnsuitableQueues, vhost_queues(VHost), []).
 
-%% As check_disk_space/3, over VHostQueues from vhost_queues/1.
-check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
+%% @doc As check_disk_space/3, over VHostQueues from vhost_queues/1. The
+%% queues in TimedOut did not answer the suitability check in time, which
+%% asked them moments ago (queue_suitability/3): they count as not reporting
+%% their size, without being asked again, so that a queue that hangs costs a
+%% start one timeout, not two.
+-spec check_disk_space(
+    rabbit_types:vhost(),
+    undefined | [binary()],
+    list(),
+    [amqqueue:amqqueue()],
+    [rabbit_types:r(queue)]
+) ->
+    {ok, sufficient} | {error, {insufficient_disk_space, map()}}.
+check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut) ->
     RunningNodes = rabbit_nodes:list_running(),
     %% A start holds the migration lock while it is checked, so every call
     %% here has a finite timeout (#213). Both readings are asked for at
@@ -646,7 +660,11 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
                     message => "Unable to determine current free disk space"
                 }}};
         {CurrentFree, DiskFreeLimit} ->
-            case estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) of
+            case
+                estimate_migration_disk_usage(
+                    VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut
+                )
+            of
                 {ok, EstimatedUsage} ->
                     RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
                     check_disk_space_sufficiency(
@@ -730,10 +748,14 @@ find_most_constrained_node(NodeResults) ->
 %% @doc Estimate the disk space required for migration
 %% Refused if a queue does not report its size in time.
 -spec estimate_migration_disk_usage(
-    rabbit_types:vhost(), undefined | [binary()], list(), [amqqueue:amqqueue()]
+    rabbit_types:vhost(),
+    undefined | [binary()],
+    list(),
+    [amqqueue:amqqueue()],
+    [rabbit_types:r(queue)]
 ) ->
     {ok, non_neg_integer()} | {error, {queue_size_unknown, [unanswered_queue()]}}.
-estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) ->
+estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut) ->
     MigratableQueues = exclude_skipped(
         select_migration_queues(VHostQueues, QueueNames), UnsuitableQueues
     ),
@@ -745,11 +767,11 @@ estimate_migration_disk_usage(VHost, QueueNames, UnsuitableQueues, VHostQueues) 
             ?LOG_DEBUG("rqm: disk: no migratable queues found in vhost ~ts", [VHost]),
             {ok, 0};
         _ ->
-            estimate_queues_disk_usage(MigratableQueues)
+            estimate_queues_disk_usage(MigratableQueues, TimedOut)
     end.
 
-estimate_queues_disk_usage(Queues) ->
-    Usages = queues_disk_usage(Queues),
+estimate_queues_disk_usage(Queues, TimedOut) ->
+    Usages = queues_disk_usage(Queues, TimedOut),
     case [{Name, Cause} || {unanswered, Name, Cause} <- Usages] of
         [] ->
             {ok, estimate_peak_usage(length(Queues), lists:sum(Usages))};
@@ -762,10 +784,27 @@ estimate_queues_disk_usage(Queues) ->
 %% asked from its own process. A queue whose process has not answered by the
 %% deadline counts as timed out, and one whose asker crashed as unreachable.
 %% Answers are taken as they arrive, so a late queue does not make the
-%% others wait behind it (#317); results keep the queues' order.
--spec queues_disk_usage([amqqueue:amqqueue()]) ->
+%% others wait behind it (#317); results keep the queues' order. A queue in
+%% TimedOut is not asked, and counts as timed out.
+-spec queues_disk_usage([amqqueue:amqqueue()], [rabbit_types:r(queue)]) ->
     [non_neg_integer() | {unanswered, rabbit_types:r(queue), unanswered_cause()}].
-queues_disk_usage(Queues) ->
+queues_disk_usage(Queues, TimedOut) ->
+    Indexed = lists:enumerate(Queues),
+    {NotAsked, ToAsk} = lists:partition(
+        fun({_Index, Queue}) -> lists:member(amqqueue:get_name(Queue), TimedOut) end, Indexed
+    ),
+    _ = [
+        ?LOG_WARNING(
+            "rqm: disk: queue ~ts did not report its count to the suitability check in time, "
+            "so it is not asked for its size",
+            [rabbit_misc:rs(amqqueue:get_name(Queue))]
+        )
+     || {_, Queue} <- NotAsked
+    ],
+    Results0 = maps:from_list([
+        {Index, {unanswered, amqqueue:get_name(Queue), timeout}}
+     || {Index, Queue} <- NotAsked
+    ]),
     Ref = make_ref(),
     Self = self(),
     %% A queue asked again after it could not be asked has only what is left
@@ -779,12 +818,12 @@ queues_disk_usage(Queues) ->
             end),
             {Pid, {Index, amqqueue:get_name(Queue), MRef}}
         end
-     || {Index, Queue} <- lists:enumerate(Queues)
+     || {Index, Queue} <- ToAsk
     ]),
     %% Each call has its own timeout, so this deadline only bounds an asker
     %% that is stuck somewhere else.
     Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
-    Results = await_disk_usages(Ref, Askers, Deadline, #{}),
+    Results = await_disk_usages(Ref, Askers, Deadline, Results0),
     [maps:get(Index, Results) || Index <- lists:seq(1, length(Queues))].
 
 await_disk_usages(_Ref, Askers, _Deadline, Results) when map_size(Askers) =:= 0 ->
@@ -1459,6 +1498,15 @@ check_queue_suitability(VHost, Opts) ->
 -spec check_queue_suitability(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
     ok | {error, {unsuitable_queues, map()}}.
 check_queue_suitability(VHost, Opts, VHostQueues) ->
+    {Result, _TimedOut} = queue_suitability(VHost, Opts, VHostQueues),
+    Result.
+
+%% @doc As check_queue_suitability/3, with the queues that did not answer the
+%% check of their count in time (over_quorum_length_limit_issues/1), for the
+%% disk check to take as not reporting their size (check_disk_space/5).
+-spec queue_suitability(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
+    {ok | {error, {unsuitable_queues, map()}}, [rabbit_types:r(queue)]}.
+queue_suitability(VHost, Opts, VHostQueues) ->
     Queues = select_migration_queues(VHostQueues, maps:get(queue_names, Opts, undefined)),
     QueueCount = length(Queues),
 
@@ -1470,18 +1518,21 @@ check_queue_suitability(VHost, Opts, VHostQueues) ->
                     VHost
                 ]
             ),
-            ok;
+            {ok, []};
         _ ->
             % Collect ALL issues instead of stopping at the first one
-            AllIssues = collect_all_suitability_issues(Queues, Opts),
+            {AllIssues, Unanswered} = collect_all_suitability_issues(Queues, Opts),
+            TimedOut = [Name || {Name, timeout} <- Unanswered],
             case AllIssues of
-                [] -> ok;
-                _ -> {error, {unsuitable_queues, #{problematic_queues => AllIssues}}}
+                [] -> {ok, TimedOut};
+                _ -> {{error, {unsuitable_queues, #{problematic_queues => AllIssues}}}, TimedOut}
             end
     end.
 
-%% @doc Collect all suitability issues from all queues
--spec collect_all_suitability_issues([amqqueue:amqqueue()], map()) -> list().
+%% @doc Collect all suitability issues from all queues, and the queues that
+%% did not answer the check of their count
+-spec collect_all_suitability_issues([amqqueue:amqqueue()], map()) ->
+    {list(), [{rabbit_types:r(queue), timeout | unreachable}]}.
 collect_all_suitability_issues(Queues, Opts) ->
     % Check for reject-publish-dlx issues
     RejectPublishDlxIssues = collect_reject_publish_dlx_issues(Queues),
@@ -1501,14 +1552,16 @@ collect_all_suitability_issues(Queues, Opts) ->
     QuorumLengthLimitIssues = collect_quorum_length_limit_issues(Queues),
 
     % Check for more messages than the quorum queue's length limit (#436)
-    OverQuorumLengthLimitIssues = over_quorum_length_limit_issues(Queues),
+    {OverQuorumLengthLimitIssues, Unanswered} = over_quorum_length_limit_issues(Queues),
 
     NameLengthIssues = collect_name_length_issues(Queues),
 
     % Combine all issues. The queue count limit applies to the run, not to
     % each queue: see check_queue_count/3.
-    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ QuorumLengthLimitIssues ++
-        OverQuorumLengthLimitIssues ++ NameLengthIssues.
+    Issues =
+        RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++
+            QuorumLengthLimitIssues ++ OverQuorumLengthLimitIssues ++ NameLengthIssues,
+    {Issues, Unanswered}.
 
 %% @doc Collect reject-publish-dlx issues from queues
 -spec collect_reject_publish_dlx_issues([amqqueue:amqqueue()]) -> list().
@@ -1708,9 +1761,11 @@ would_be_quorum_queue(Queue, Resource) ->
 %% none of the messages that are requeued, or that a lower limit leaves beyond
 %% it. Unacknowledged messages count too: closing their connections returns
 %% them to the queue. The limit is the lower of the final and the temporary
-%% quorum queue's. A queue that does not answer is left out: the disk check
-%% refuses a start for it.
--spec over_quorum_length_limit_issues([amqqueue:amqqueue()]) -> [#unsuitable_queue{}].
+%% quorum queue's. The queues with a limit that did not answer are returned
+%% apart, as {Name, timeout | unreachable}: a start's disk check refuses
+%% them, and after preparation they fail the migration.
+-spec over_quorum_length_limit_issues([amqqueue:amqqueue()]) ->
+    {[#unsuitable_queue{}], [{rabbit_types:r(queue), timeout | unreachable}]}.
 over_quorum_length_limit_issues(Queues) ->
     %% As in collect_quorum_length_limit_issues/1.
     TmpId = {erlang:system_time(millisecond), node()},
@@ -1721,10 +1776,11 @@ over_quorum_length_limit_issues(Queues) ->
         Limits =/= []
     ],
     Infos = queues_info([Queue || {Queue, _} <- Limited], [messages, message_bytes]),
-    lists:filtermap(
-        fun({{Queue, Limits}, Info}) -> over_quorum_length_limit_issue(Queue, Limits, Info) end,
-        lists:zip(Limited, Infos)
-    ).
+    Results = [
+        over_quorum_length_limit_result(Queue, Limits, Info)
+     || {{Queue, Limits}, Info} <- lists:zip(Limited, Infos)
+    ],
+    {[Issue || {over, Issue} <- Results], [U || {unanswered, U} <- Results]}.
 
 %% Each length limit the quorum queues for Queue would get, as {Key, Limit},
 %% the lower one if both the final and the temporary quorum queue get one.
@@ -1739,7 +1795,7 @@ quorum_queue_limits(Queue, TmpId) ->
         Limits =/= []
     ].
 
-over_quorum_length_limit_issue(Queue, Limits, Info) when is_list(Info) ->
+over_quorum_length_limit_result(Queue, Limits, Info) when is_list(Info) ->
     Current = #{
         <<"max-length">> => proplists:get_value(messages, Info, 0),
         <<"max-length-bytes">> => proplists:get_value(message_bytes, Info, 0)
@@ -1751,16 +1807,16 @@ over_quorum_length_limit_issue(Queue, Limits, Info) when is_list(Info) ->
     ],
     case Over of
         [] ->
-            false;
+            within;
         _ ->
-            {true, #unsuitable_queue{
+            {over, #unsuitable_queue{
                 resource = amqqueue:get_name(Queue),
                 reason = over_quorum_length_limit,
                 details = #{limits => Over}
             }}
     end;
-over_quorum_length_limit_issue(_Queue, _Limits, _Unanswered) ->
-    false.
+over_quorum_length_limit_result(Queue, _Limits, Cause) ->
+    {unanswered, {amqqueue:get_name(Queue), Cause}}.
 
 %% Asks each queue for Items, as queue_info/3 does, each from a process of its
 %% own and with one deadline, so that a queue that does not answer holds up
@@ -1797,15 +1853,32 @@ await_queue_info(Ref, Pid, MRef, Deadline) ->
         end
     end.
 
-%% @doc The migration status error for queues that preparation found over
-%% their quorum queue's length limit.
--spec format_over_quorum_length_limit_error([rabbit_types:r(queue)]) -> binary().
-format_over_quorum_length_limit_error(Resources) ->
+%% @doc The migration status error for queues that, once preparation had
+%% closed client connections, were over their quorum queue's length limit, or
+%% did not report their count.
+-spec format_over_quorum_length_limit_error([rabbit_types:r(queue)], [rabbit_types:r(queue)]) ->
+    binary().
+format_over_quorum_length_limit_error(Over, Unknown) ->
+    Parts =
+        [
+            rqm_util:unicode_format(
+                "~b queue(s) hold more messages than their quorum queue's length limit: ~ts",
+                [length(Over), format_capped_queue_list(Over)]
+            )
+         || Over =/= []
+        ] ++
+            [
+                rqm_util:unicode_format(
+                    "~b queue(s) with a quorum queue length limit did not report their "
+                    "message count: ~ts",
+                    [length(Unknown), format_capped_queue_list(Unknown)]
+                )
+             || Unknown =/= []
+            ],
     rqm_util:unicode_format(
-        "~b queue(s) hold more messages than their quorum queue's length limit once "
-        "client connections are closed: ~ts. No queue was migrated. Run the "
+        "Once client connections were closed, ~ts. No queue was migrated. Run the "
         "compatibility check, then start the migration again.",
-        [length(Resources), format_capped_queue_list(Resources)]
+        [lists:join("; ", Parts)]
     ).
 
 %% A queue's limit is the lower of its argument and its policy's, as both
@@ -1891,27 +1964,33 @@ check_system_migration_readiness(VHost, Opts, ClusterResults) ->
 %% @doc The synchronization and suitability checks' results over VHostQueues,
 %% from vhost_queues/1, which /check computes once and passes to
 %% check_system_migration_readiness/5 and its per-queue results.
+%% The third element is the queues the suitability check found not answering,
+%% for the disk check (queue_suitability/3).
 -spec queue_check_results(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
     {
         ok | {error, {unsynchronized_queues, [#unsuitable_queue{}]}},
-        ok | {error, {unsuitable_queues, map()}}
+        ok | {error, {unsuitable_queues, map()}},
+        [rabbit_types:r(queue)]
     }.
 queue_check_results(VHost, Opts, VHostQueues) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
-    {
-        queue_synchronization(QueueNames, VHostQueues),
-        check_queue_suitability(VHost, Opts, VHostQueues)
-    }.
+    Synchronization = queue_synchronization(QueueNames, VHostQueues),
+    {Suitability, TimedOut} = queue_suitability(VHost, Opts, VHostQueues),
+    {Synchronization, Suitability, TimedOut}.
 
 %% As check_system_migration_readiness/3, with the queue checks' results from
 %% queue_check_results/3 over the same VHostQueues. Computed once: the disk
 %% and queue count checks need both to leave out skipped queues, and the
 %% synchronization check logs every unsynchronized queue.
 -spec check_system_migration_readiness(
-    rabbit_types:vhost(), map(), #{atom() => map()}, {term(), term()}, [amqqueue:amqqueue()]
+    rabbit_types:vhost(),
+    map(),
+    #{atom() => map()},
+    {term(), term(), [rabbit_types:r(queue)]},
+    [amqqueue:amqqueue()]
 ) -> [map()].
 check_system_migration_readiness(
-    VHost, Opts, ClusterResults, {Synchronization, Suitability}, VHostQueues
+    VHost, Opts, ClusterResults, {Synchronization, Suitability, TimedOut}, VHostQueues
 ) ->
     QueueNames = maps:get(queue_names, Opts, undefined),
     Skipped = skipped_queues(Opts, Synchronization, Suitability),
@@ -1937,7 +2016,7 @@ check_system_migration_readiness(
         check_leader_balance_result(QueueNames, VHostQueues),
         check_queue_synchronization_result(Synchronization),
         check_queue_suitability_result(Suitability),
-        check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues),
+        check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues, TimedOut),
         ActiveAlarms,
         MemoryUsage,
         PluginReady,
@@ -2356,8 +2435,8 @@ format_too_many_queues_error(#{queue_count := QueueCount, max_queues := MaxQueue
         [QueueCount, MaxQueues]
     ).
 
-check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues) ->
-    case check_disk_space(VHost, QueueNames, Skipped, VHostQueues) of
+check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues, TimedOut) ->
+    case check_disk_space(VHost, QueueNames, Skipped, VHostQueues, TimedOut) of
         {ok, sufficient} ->
             #{
                 check_type => disk_space,

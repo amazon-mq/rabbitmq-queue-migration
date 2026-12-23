@@ -130,6 +130,12 @@
     unanswered_queue_not_over_limit_test/1,
     over_quorum_length_limit_issue_message_test/1,
     over_limit_after_preparation_fails_migration_test/1,
+    unanswered_after_preparation_fails_migration_test/1,
+    deleted_queue_after_preparation_passes_test/1,
+    suitability_returns_timed_out_queues_test/1,
+    disk_check_does_not_ask_timed_out_queues_test/1,
+    start_shares_timed_out_queues_with_disk_check_test/1,
+    check_shares_timed_out_queues_with_disk_check_test/1,
     every_protocol_closed_and_waited_for_test/1,
     mqtt_connections_missed_by_collector_closed_test/1,
     mqtt_connections_missed_by_raising_collector_closed_test/1,
@@ -960,6 +966,10 @@ groups() ->
             no_quorum_limit_queue_not_asked_test,
             unanswered_queue_not_over_limit_test,
             over_quorum_length_limit_issue_message_test,
+            suitability_returns_timed_out_queues_test,
+            disk_check_does_not_ask_timed_out_queues_test,
+            start_shares_timed_out_queues_with_disk_check_test,
+            check_shares_timed_out_queues_with_disk_check_test,
             migration_queues_excludes_unmigratable_queues_test,
             migration_queues_filters_by_queue_names_test,
             migration_eligibility_reasons_test,
@@ -1156,6 +1166,8 @@ groups() ->
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
             over_limit_after_preparation_fails_migration_test,
+            unanswered_after_preparation_fails_migration_test,
+            deleted_queue_after_preparation_passes_test,
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
             migration_record_keeps_existing_migration_test,
@@ -4488,14 +4500,14 @@ chain_failures_keep_details_and_text_test(_Config) ->
     Cases = [
         {check_leader_balance, 2, {error, {imbalanced, Details}},
             {error, {queue_leaders_imbalanced, Details}}},
-        {check_disk_space, 3, {error, {insufficient_disk_space, Disk}},
+        {check_disk_space, 5, {error, {insufficient_disk_space, Disk}},
             {error, {insufficient_disk_space, Disk}}}
     ],
     mock_validation_chain(),
     lists:foreach(
         fun({Check, Arity, CheckResult, Expected}) ->
             ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
-            ok = meck:expect(rqm_checks, check_disk_space, 3, {ok, sufficient}),
+            ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
             ok = meck:expect(rqm_checks, Check, Arity, CheckResult),
             Logs = capture_log_messages(fun() ->
                 ?assertEqual(Expected, rqm:validate_migration(#{vhost => <<"/">>}))
@@ -4563,7 +4575,7 @@ check_reads_queue_checks_once_test(_Config) ->
     },
     ok = meck:new(rqm_checks, [passthrough, no_link]),
     ok = meck:expect(rqm_checks, queue_check_results, fun(<<"/">>, _, _) ->
-        {{error, {unsynchronized_queues, [Unsynchronized]}}, ok}
+        {{error, {unsynchronized_queues, [Unsynchronized]}}, ok, []}
     end),
     ok = meck:expect(rqm_checks, check_system_migration_readiness, fun(<<"/">>, _, _, _, _) ->
         []
@@ -4615,7 +4627,7 @@ system_checks_use_given_queues_test(_Config) ->
     with_sized_queues(fun([_Read, A, B]) ->
         Checks = from_other_process(fun() ->
             rqm_checks:check_system_migration_readiness(
-                <<"/">>, #{}, stub_cluster_results(), {ok, ok}, [A, B]
+                <<"/">>, #{}, stub_cluster_results(), {ok, ok, []}, [A, B]
             )
         end),
         ?assertMatch(
@@ -4641,7 +4653,7 @@ system_checks_leave_out_given_skipped_queues_test(_Config) ->
                 <<"/">>,
                 #{skip_unsuitable_queues => true},
                 stub_cluster_results(),
-                {ok, Suitability},
+                {ok, Suitability, []},
                 [A, B]
             )
         end),
@@ -4713,7 +4725,7 @@ check_lists_checks_in_start_order_test(_Config) ->
         check_relaxed_checks_setting => relaxed_checks_setting,
         check_leader_balance => leader_balance,
         check_queue_synchronization => queue_synchronization,
-        check_queue_suitability => queue_suitability,
+        queue_suitability => queue_suitability,
         check_disk_space => disk_space,
         check_active_alarms => active_alarms,
         check_memory_usage => memory_usage,
@@ -6787,7 +6799,7 @@ unanswered_queue_fails_disk_check_test(_Config) ->
     try
         ?assertEqual(
             {error, {queue_size_unknown, [{Resource, timeout}]}},
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
         ),
         %% The production wording, with the 30 s call timeout (#317).
         ?assertEqual(
@@ -6828,7 +6840,7 @@ gone_queue_fails_disk_check_test(_Config) ->
     ok = meck:expect(rabbit_amqqueue, lookup, fun(_) -> {ok, Q} end),
     ?assertEqual(
         {error, {queue_size_unknown, [{amqqueue:get_name(Q), unreachable}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
     ).
 
 %% A queue that cannot be asked because it was deleted after the queue list
@@ -6845,11 +6857,11 @@ deleted_or_moved_queue_read_again_test(_Config) ->
     try
         ?assertEqual(
             {ok, 0},
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone]) end)
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone], []) end)
         ),
         ?assertMatch(
             {ok, Usage} when Usage > 0,
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone, Moved]) end)
+            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone, Moved], []) end)
         )
     after
         exit(Answering, kill)
@@ -6896,7 +6908,7 @@ disk_check_asks_queues_at_once_test(_Config) ->
     Queues = [queue_with_pid(<<"answers">>, Answering) | HungQueues],
     try
         Started = erlang:monotonic_time(millisecond),
-        Result = from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage(Queues) end),
+        Result = from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage(Queues, []) end),
         Elapsed = erlang:monotonic_time(millisecond) - Started,
         ?assertEqual(
             {error, {queue_size_unknown, [{amqqueue:get_name(Q), timeout} || Q <- HungQueues]}},
@@ -6908,7 +6920,9 @@ disk_check_asks_queues_at_once_test(_Config) ->
         ?assertMatch(
             {ok, Usage} when Usage > 0,
             from_other_process(fun() ->
-                rqm_checks:estimate_queues_disk_usage([queue_with_pid(<<"answers">>, Answering)])
+                rqm_checks:estimate_queues_disk_usage(
+                    [queue_with_pid(<<"answers">>, Answering)], []
+                )
             end)
         )
     after
@@ -6927,13 +6941,13 @@ stuck_queue_size_asker_unanswered_test(_Config) ->
     ),
     ?assertEqual(
         {error, {queue_size_unknown, [{Resource, timeout}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
     ),
     %% An asker that crashes there counts as unreachable.
     ok = meck:expect(rabbit_amqqueue, info, fun(_, _) -> exit(noproc) end),
     ?assertEqual(
         {error, {queue_size_unknown, [{Resource, unreachable}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q]) end)
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
     ).
 
 queue_with_pid(Name, Pid) ->
@@ -7252,8 +7266,9 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
-    ok = meck:expect(rqm_checks, check_queue_suitability, 2, ok),
-    ok = meck:expect(rqm_checks, check_disk_space, 3, {ok, sufficient}),
+    ok = meck:expect(rqm_checks, vhost_queues, 1, []),
+    ok = meck:expect(rqm_checks, queue_suitability, 3, {ok, []}),
+    ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
     ok = meck:expect(rqm_checks, check_active_alarms, 0, ok),
     ok = meck:expect(rqm_checks, check_memory_usage, 0, {ok, sufficient}),
     ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, ok),
@@ -8145,7 +8160,7 @@ over_limit_after_preparation_fails_migration_test(_Config) ->
     Opts0 = eligible_count_opts(undefined, []),
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
     ?assertMatch(
-        {error, {error, {queues_over_quorum_length_limit, [_]}}},
+        {error, {error, {queues_over_quorum_length_limit, [_], []}}},
         rqm:start_with_lock({?MODULE, self()}, [], Opts)
     ),
     ?assertEqual(1, meck:num_calls(rqm_gatherer, start_link, [])),
@@ -8153,11 +8168,68 @@ over_limit_after_preparation_fails_migration_test(_Config) ->
     ?assertEqual(failed, M#queue_migration.status),
     ?assertEqual(
         <<
-            "1 queue(s) hold more messages than their quorum queue's length limit once "
-            "client connections are closed: queue 'q1' in vhost '/'. No queue was migrated. "
+            "Once client connections were closed, 1 queue(s) hold more messages than their "
+            "quorum queue's length limit: queue 'q1' in vhost '/'. No queue was migrated. "
             "Run the compatibility check, then start the migration again."
         >>,
         M#queue_migration.error
+    ).
+
+%% A queue with a limit that does not report its count after preparation fails
+%% the migration too: no later check asks it.
+unanswered_after_preparation_fails_migration_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Hung = spawn_link(fun() -> timer:sleep(infinity) end),
+    Queue = amqqueue:set_pid(limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}]), Hung),
+    mock_classic_queues([Queue]),
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    Id = {erlang:system_time(), node()},
+    Opts0 = eligible_count_opts(undefined, []),
+    Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
+    ?assertMatch(
+        {error, {error, {queues_over_quorum_length_limit, [], [_]}}},
+        rqm:start_with_lock({?MODULE, self()}, [], Opts)
+    ),
+    ?assertEqual(1, meck:num_calls(rqm_gatherer, start_link, [])),
+    {ok, M} = rqm_db:get_migration(Id),
+    ?assertEqual(failed, M#queue_migration.status),
+    ?assertEqual(
+        <<
+            "Once client connections were closed, 1 queue(s) with a quorum queue length limit "
+            "did not report their message count: queue 'q1' in vhost '/'. No queue was "
+            "migrated. Run the compatibility check, then start the migration again."
+        >>,
+        M#queue_migration.error
+    ),
+    unlink(Hung),
+    exit(Hung, kill).
+
+%% A queue deleted since the queues were read is not migrated, so it does not
+%% fail the migration.
+deleted_queue_after_preparation_passes_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Queue = amqqueue:set_pid(
+        limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}]), dead_pid()
+    ),
+    mock_classic_queues([Queue]),
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun(_) -> {error, not_found} end),
+    %% Stop at the queue work's first gatherer.
+    Starts = counters:new(1, []),
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    ok = meck:expect(rqm_gatherer, start_link, fun() ->
+        ok = counters:add(Starts, 1, 1),
+        case counters:get(Starts, 1) of
+            1 -> meck:passthrough([]);
+            _ -> {error, queue_work_reached}
+        end
+    end),
+    Id = {erlang:system_time(), node()},
+    Opts0 = eligible_count_opts(undefined, []),
+    Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
+    ?assertMatch(
+        {error, {error, {badmatch, {error, queue_work_reached}}}},
+        rqm:start_with_lock({?MODULE, self()}, [], Opts)
     ).
 
 %% A queue name need not be valid UTF-8, and its status record outlives the
@@ -12346,3 +12418,77 @@ over_quorum_length_limit_issue_message_test(_Config) ->
     mock_classic_queues([counted_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}], 6, 10)]),
     {<<"/">>, [{_, {unsuitable, Issues}}], _} = rqm_compat_checker:check_vhost(<<"/">>),
     ?assertMatch([{over_quorum_length_limit, _}], Issues).
+
+%% The suitability check returns the queues with a limit that did not answer
+%% in time, for the disk check; one that cannot be asked is not among them.
+suitability_returns_timed_out_queues_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Hung = spawn_link(fun() -> timer:sleep(infinity) end),
+    Args = [{<<"x-max-length">>, long, 5}],
+    HungQueue = amqqueue:set_pid(limited_queue(<<"q1">>, Args), Hung),
+    GoneQueue = amqqueue:set_pid(limited_queue(<<"q2">>, Args), dead_pid()),
+    Queues = [HungQueue, GoneQueue],
+    mock_classic_queues(Queues),
+    ?assertEqual(
+        {ok, [amqqueue:get_name(HungQueue)]},
+        rqm_checks:queue_suitability(<<"/">>, #{}, Queues)
+    ),
+    unlink(Hung),
+    exit(Hung, kill).
+
+%% The disk check counts a queue the suitability check timed out on as not
+%% reporting its size, without asking it again.
+disk_check_does_not_ask_timed_out_queues_test(_Config) ->
+    Self = self(),
+    Q = queue_with_pid(<<"m.a">>, Self),
+    Name = amqqueue:get_name(Q),
+    ?assertEqual(
+        {error, {queue_size_unknown, [{Name, timeout}]}},
+        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], [Name]) end)
+    ),
+    receive
+        {'$gen_call', _, {info, _}} = Call -> ct:fail({queue_asked, Call})
+    after 0 -> ok
+    end.
+
+%% A start hands the queues the suitability check timed out on to the disk
+%% check.
+start_shares_timed_out_queues_with_disk_check_test(_Config) ->
+    mock_validation_chain(),
+    TimedOut = [rabbit_misc:r(<<"/">>, queue, <<"q1">>)],
+    ok = meck:expect(rqm_checks, queue_suitability, 3, {ok, TimedOut}),
+    ok = meck:expect(rqm_checks, check_disk_space, 5, {error, {insufficient_disk_space, #{}}}),
+    _ = rqm:validate_migration(#{vhost => <<"/">>}),
+    ?assert(meck:called(rqm_checks, check_disk_space, ['_', '_', '_', '_', TimedOut])).
+
+%% So does /check.
+check_shares_timed_out_queues_with_disk_check_test(_Config) ->
+    Q = amqqueue:set_pid(
+        scope_queue(<<"m.a">>, #{}), spawn_link(fun() -> answer_queue_size(10) end)
+    ),
+    mock_classic_queues([Q]),
+    ok = mock_disk_space(1 bsl 40, 0),
+    ClusterResults = maps:from_list([
+        {K, #{check_type => K, status => passed}}
+     || K <- [
+            migration_not_running,
+            shovel_plugin,
+            khepri_disabled,
+            no_rollback_pending,
+            relaxed_checks_setting,
+            active_alarms,
+            memory_usage,
+            snapshot_not_in_progress,
+            plugin_ready_on_all_nodes,
+            snapshot_permitted,
+            cluster_partitions
+        ]
+    ]),
+    Checks = from_other_process(fun() ->
+        rqm_checks:check_system_migration_readiness(
+            <<"/">>, #{}, ClusterResults, {ok, ok, [amqqueue:get_name(Q)]}, [Q]
+        )
+    end),
+    ?assertMatch(
+        [#{status := failed}], [C || #{check_type := disk_space} = C <- Checks]
+    ).

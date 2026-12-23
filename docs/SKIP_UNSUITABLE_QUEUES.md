@@ -187,7 +187,9 @@ curl -u guest:guest -X POST \
 
 **Why Unsuitable:** Whatever its overflow, the quorum queue drops or refuses the messages beyond its limit, so they would be lost.
 
-The check runs again once the migration has closed client connections, when the counts no longer change. If a queue is then over its limit, the migration fails before any queue is migrated, in skip mode too, and its snapshots are deleted. Start again: the queue is then unsuitable, or skipped in skip mode.
+A queue with a limit that does not report its count in time is not given this reason; the disk space check refuses the start for it instead, without asking it a second time.
+
+The check runs again once the migration has closed client connections, when the counts no longer change. If a queue is then over its limit, or a queue with a limit does not report its count, the migration fails before any queue is migrated, in skip mode too, and its snapshots are deleted. The check covers every queue the migration could move, so with `batch_size` it can fail for a queue outside the run's batch. Start again: the queue is then unsuitable, or skipped in skip mode.
 
 **Resolution:**
 

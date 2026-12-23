@@ -184,7 +184,7 @@ check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     QueueNames = maps:get(queue_names, OptsMap, undefined),
     Queues = rqm_checks:select_migration_queues(VHostQueues, QueueNames),
     QueueCheckResults = rqm_checks:queue_check_results(VHost, OptsMap, VHostQueues),
-    {Synchronization, Suitability} = QueueCheckResults,
+    {Synchronization, Suitability, _TimedOut} = QueueCheckResults,
 
     % Run all system checks (never stops early)
     AllChecks = rqm_checks:check_system_migration_readiness(
