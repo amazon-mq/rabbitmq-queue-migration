@@ -1592,6 +1592,8 @@ collect_message_ttl_issues(Queues) ->
 %% @doc Collect name length issues from queues
 %% A queue whose temporary name is too long for a shovel cannot be migrated:
 %% its shovel would be refused after the temporary queue was declared (#309).
+%% An empty queue needs no shovel, but it is refused too: messages can reach it
+%% before preparation closes client connections.
 -spec collect_name_length_issues([amqqueue:amqqueue()]) -> list().
 collect_name_length_issues(Queues) ->
     Max = rqm_queue_naming:max_migratable_name_bytes(),
