@@ -2640,21 +2640,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
     ?LOG_DEBUG("rqm: copying ~w bindings for ~ts", [length(Bindings), rabbit_misc:rs(Resource)]),
 
     % Delete the source classic queue first (safe because AMQP is blocked)
-    ?LOG_DEBUG("rqm: deleting empty source ~ts", [rabbit_misc:rs(Resource)]),
-    try
-        case rabbit_amqqueue:delete(ClassicQ, false, false, <<"migration_user">>) of
-            {ok, _} ->
-                ?LOG_DEBUG("rqm: successfully deleted empty source ~ts", [rabbit_misc:rs(Resource)]);
-            Error ->
-                ?LOG_ERROR("rqm: failed to delete empty source ~ts: ~tp", [
-                    rabbit_misc:rs(Resource), Error
-                ]),
-                error({failed_to_delete_source_queue, Resource, Error})
-        end
-    catch
-        exit:{{shutdown, delete}, Stack} ->
-            ?LOG_WARNING("rqm: unexpected exit when deleting empty queue: ~tp", [Stack])
-    end,
+    ok = delete_source_queue(ClassicQ, Resource),
 
     % Create the final quorum queue (no name conflict now)
     NewQ =
@@ -2670,20 +2656,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
         end,
 
     % Add bindings to the new quorum queue
-    QueueName = Resource#resource.name,
-    FilteredBindings = filter_default_bindings(Bindings, QueueName),
-    ?LOG_DEBUG(
-        "rqm: filtered ~w default bindings, ~w remaining for ~ts",
-        [
-            length(Bindings) - length(FilteredBindings),
-            length(FilteredBindings),
-            rabbit_misc:rs(Resource)
-        ]
-    ),
-    _ = [
-        rabbit_binding:add(B#binding{destination = FinalResource}, <<"internaluser">>)
-     || B <- FilteredBindings
-    ],
+    ok = copy_bindings(Bindings, Resource, FinalResource),
 
     ?LOG_DEBUG("rqm: marking empty ~ts as completed", [rabbit_misc:rs(Resource)]),
     ok = complete_queue(Resource, MigrationId),
@@ -2752,40 +2725,44 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
         end,
 
     Bindings = rabbit_binding:list_for_destination(Resource),
+    ok = copy_bindings(Bindings, Resource, NewResource),
 
-    %% Filter out default exchange bindings to avoid duplicates
-    QueueName = Resource#resource.name,
-    FilteredBindings = filter_default_bindings(Bindings, QueueName),
+    ok = migrate_queue_messages(FinalResource, Q, NewQ, Phase, Opts),
+
+    %% Delete the source queue after successful message migration
+    ok = delete_source_queue(Q, Resource),
+
+    {ok, NewQ}.
+
+%% Adds the source's bindings to Destination, except its default exchange
+%% binding, which Destination already has. A binding that fails is logged.
+copy_bindings(Bindings, Source, Destination) ->
+    FilteredBindings = filter_default_bindings(Bindings, Source#resource.name),
     ?LOG_DEBUG(
         "rqm: filtered ~w default bindings, ~w remaining for ~ts",
         [
             length(Bindings) - length(FilteredBindings),
             length(FilteredBindings),
-            rabbit_misc:rs(Resource)
+            rabbit_misc:rs(Source)
         ]
     ),
-
     BindingResults = [
-        rabbit_binding:add(B#binding{destination = NewResource}, <<"internaluser">>)
+        rabbit_binding:add(B#binding{destination = Destination}, <<"internaluser">>)
      || B <- FilteredBindings
     ],
-
-    FailedBindings = [R || R <- BindingResults, R =/= ok],
-
-    case FailedBindings of
+    case [R || R <- BindingResults, R =/= ok] of
         [] ->
             ?LOG_DEBUG("rqm: successfully created ~p bindings for ~ts", [
-                length(FilteredBindings), rabbit_misc:rs(Resource)
+                length(FilteredBindings), rabbit_misc:rs(Source)
             ]);
-        _ ->
+        FailedBindings ->
             ?LOG_ERROR("rqm: ~p binding(s) failed for ~ts: ~tp", [
-                length(FailedBindings), rabbit_misc:rs(Resource), FailedBindings
+                length(FailedBindings), rabbit_misc:rs(Source), FailedBindings
             ])
-    end,
+    end.
 
-    ok = migrate_queue_messages(FinalResource, Q, NewQ, Phase, Opts),
-
-    %% Delete the source queue after successful message migration
+%% Deletes a queue the migration has moved, or an empty one it replaces.
+delete_source_queue(Q, Resource) ->
     try
         case rabbit_amqqueue:delete(Q, false, false, <<"migration_user">>) of
             {ok, _} ->
@@ -2801,9 +2778,7 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
     catch
         exit:{{shutdown, delete}, Stack} ->
             ?LOG_WARNING("rqm: unexpected exit when deleting QQ ~tp", [Stack])
-    end,
-
-    {ok, NewQ}.
+    end.
 
 migrate_queue_messages(FinalResource, OldQ, NewQ, Phase, #migration_opts{} = Opts) ->
     ok = migrate_queue_messages_with_shovel(FinalResource, OldQ, NewQ, Phase, Opts).
