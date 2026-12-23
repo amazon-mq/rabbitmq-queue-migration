@@ -31,6 +31,9 @@
 %% How long, after a node fails preparation, to wait for the others to finish
 %% theirs so that their snapshots can be cleaned up. A tar snapshot is slow.
 -define(PREPARATION_CLEANUP_WAIT_MS, 600000).
+%% How much longer than a late resume's own erpc timeout the cleanup waits for
+%% it, so that the timeout, and the error it logs, come first.
+-define(LATE_RESUME_MARGIN_MS, 5000).
 %% After a run, how long to wait for every node to restore its listeners
 %% (#234). A node that does not restore them in time has them
 %% resumed by its listener guard.
@@ -1131,12 +1134,13 @@ start_late_resume(false, _Result, Resumes) ->
 
 %% The cleanup releases the migration lock only once every resume has ended,
 %% so that none can resume listeners a later migration suspended (#258). The
-%% wait is bounded by a resume's own timeout, from the last one started; one
-%% still running then is stopped.
+%% wait is bounded by a resume's own timeout, and a margin, from the last one
+%% started. A local resume process still running then is killed; a remote call
+%% it already sent is not stopped, and may still run.
 await_late_resumes([]) ->
     ok;
 await_late_resumes([{_Pid, _MRef, LastStarted} | _] = Resumes) ->
-    Deadline = LastStarted + ?PREPARATION_CLEANUP_TIMEOUT_MS,
+    Deadline = LastStarted + ?PREPARATION_CLEANUP_TIMEOUT_MS + ?LATE_RESUME_MARGIN_MS,
     lists:foreach(fun(Resume) -> await_late_resume(Resume, Deadline) end, Resumes).
 
 await_late_resume({Pid, MRef, _Started}, Deadline) ->
