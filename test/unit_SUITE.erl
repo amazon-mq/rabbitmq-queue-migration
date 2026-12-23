@@ -11661,7 +11661,8 @@ pending_verdict_test(_Config) ->
         fun(Alive) ->
             ?assertEqual(forget, rqm_prep_snapshots:pending_verdict(started, Alive)),
             ?assertEqual(forget, rqm_prep_snapshots:pending_verdict(listed, Alive)),
-            ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(not_found, Alive))
+            ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(not_found, Alive)),
+            ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(unknown, Alive))
         end,
         [true, false, unknown]
     ),

@@ -31,6 +31,7 @@
     entry/2,
     is_preparation_entry/1,
     queue_work_may_have_started/1,
+    pending_state/2,
     record_kept/2,
     clear_pending/0,
     save_pending/2,
@@ -200,9 +201,9 @@ snapshot_id({SnapshotId, _VolumeId, _InstanceId}) ->
 %%----------------------------------------------------------------------------
 
 %% Removes the note. Preparation does this before it takes its snapshot, so
-%% that no snapshot holds a note, and fails if it cannot: in tar mode every
-%% migration's archive has the same path, so an earlier migration's note
-%% could otherwise name this one's archive.
+%% that no snapshot holds a note, and fails if it cannot: in tar mode two
+%% migrations' archives taken in the same second have the same path, so an
+%% earlier migration's note could otherwise name this one's archive.
 -spec clear_pending() -> ok | {error, term()}.
 clear_pending() ->
     case pending_file() of
@@ -277,7 +278,7 @@ recover_pending(File, {Coordinator, MigrationId}, Mode, SnapshotState) ->
     %% Checked before the record is read: a coordinator that has ended can
     %% no longer list snapshots to restore from in it.
     CoordinatorAlive = coordinator_alive(Coordinator),
-    State = pending_state(MigrationId, Id),
+    State = pending_state(node(Coordinator), MigrationId, Id),
     case pending_verdict(State, CoordinatorAlive) of
         forget ->
             delete_file(File);
@@ -326,12 +327,16 @@ delete_in_mode(Mode, SnapshotState) ->
 %% when the migration's own record lists the snapshot; keep the snapshot;
 %% delete it, when no queue work of the migration started and its coordinator
 %% has ended; or wait, while its coordinator runs.
--spec pending_verdict(not_found | started | listed | not_started, boolean() | unknown) ->
+-spec pending_verdict(
+    unknown | not_found | started | listed | not_started, boolean() | unknown
+) ->
     forget | wait | delete | {keep, string()}.
 pending_verdict(started, _CoordinatorAlive) ->
     forget;
 pending_verdict(listed, _CoordinatorAlive) ->
     forget;
+pending_verdict(unknown, _CoordinatorAlive) ->
+    {keep, "its migration record could not be read on its coordinator's node"};
 pending_verdict(not_found, _CoordinatorAlive) ->
     {keep, "the migration has no record"};
 pending_verdict(not_started, false) ->
@@ -341,6 +346,19 @@ pending_verdict(not_started, true) ->
 pending_verdict(not_started, unknown) ->
     {keep, "its coordinator could not be reached"}.
 
+%% Read on the coordinator's node, whose copy of the record has the
+%% coordinator's writes; this node's copy may not, if this node was cut off
+%% when they were made. If that node cannot be asked, the snapshot is kept.
+pending_state(Node, MigrationId, Id) when Node =:= node() ->
+    pending_state(MigrationId, Id);
+pending_state(Node, MigrationId, Id) ->
+    try
+        erpc:call(Node, ?MODULE, pending_state, [MigrationId, Id], ?COORDINATOR_CHECK_TIMEOUT_MS)
+    catch
+        _:_ -> unknown
+    end.
+
+-spec pending_state(term(), binary()) -> not_found | started | listed | not_started.
 pending_state(MigrationId, Id) ->
     case rqm_db:get_migration(MigrationId) of
         {ok, #queue_migration{snapshots = Snapshots}} when is_list(Snapshots) ->
