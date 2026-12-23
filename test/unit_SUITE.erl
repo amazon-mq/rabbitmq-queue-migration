@@ -111,6 +111,8 @@
     operator_policy_limit_unsuitable_test/1,
     quorum_length_limit_issue_message_test/1,
     every_protocol_closed_and_waited_for_test/1,
+    mqtt_connections_missed_by_collector_closed_test/1,
+    mqtt_connections_missed_by_raising_collector_closed_test/1,
     stopped_plugins_not_touched_test/1,
     closing_connection_supervisor_skipped_test/1,
     failed_listing_leaves_close_unverified_test/1,
@@ -568,6 +570,8 @@ groups() ->
         %% Not parallel: meck replaces modules node-wide.
         {client_connections, [], [
             every_protocol_closed_and_waited_for_test,
+            mqtt_connections_missed_by_collector_closed_test,
+            mqtt_connections_missed_by_raising_collector_closed_test,
             stopped_plugins_not_touched_test,
             closing_connection_supervisor_skipped_test,
             failed_listing_leaves_close_unverified_test,
@@ -2835,6 +2839,32 @@ every_protocol_closed_and_waited_for_test(_Config) ->
         ?assert(meck:called(ranch, procs, [{acceptor, {127, 0, 0, 2}, 15673}, connections]))
     end).
 
+%% An MQTT connection the Ra client-id collector does not list, as when its
+%% query fails, is still closed and waited for, as an MQTT connection; a stream
+%% connection, registered as non-AMQP too, is closed only as a stream (#330).
+mqtt_connections_missed_by_collector_closed_test(_Config) ->
+    mqtt_connections_missed_by_collector_closed(fun() -> ok end).
+
+%% The same when the collector's query raises, as it does when no Ra server
+%% answers (#330).
+mqtt_connections_missed_by_raising_collector_closed_test(_Config) ->
+    mqtt_connections_missed_by_collector_closed(fun() ->
+        ok = meck:expect(rabbit_mqtt, local_connection_pids, fun() -> error({case_clause, x}) end)
+    end).
+
+mqtt_connections_missed_by_collector_closed(Mock) ->
+    Conns = #{mqtt_unlisted => [connection()], stream => [connection()]},
+    with_plugins(all_plugins(), fun() ->
+        mock_connections(Conns, #{}),
+        ok = Mock(),
+        ?assertEqual({2, true}, rqm_util:close_local_client_connections()),
+        [?assertEqual(false, is_process_alive(P)) || P <- lists:append(maps:values(Conns))],
+        ?assertEqual(
+            lists:sort([{mqtt_unlisted, maintenance}, {stream, ?CLOSE_REASON}]),
+            lists:sort(closed_connections())
+        )
+    end).
+
 %% A plugin that is not running is neither listed nor asked to close.
 stopped_plugins_not_touched_test(_Config) ->
     Conns = #{amqp091 => [connection()]},
@@ -3161,6 +3191,12 @@ mock_connections(Conns, Opts) ->
     Get = fun(Protocol) -> alive(maps:get(Protocol, Conns, [])) end,
     ok = meck:new(rabbit_networking, [passthrough, no_link]),
     ok = meck:expect(rabbit_networking, local_connections, fun() -> Get(amqp091) end),
+    %% MQTT and Web MQTT connections, and stream connections, register as
+    %% non-AMQP connections. mqtt_unlisted are MQTT connections the Ra
+    %% collector does not list (#330).
+    ok = meck:expect(rabbit_networking, local_non_amqp_connections, fun() ->
+        Get(mqtt) ++ Get(mqtt_unlisted) ++ Get(stream)
+    end),
     ok = meck:new(rabbit_reader, [passthrough, no_link]),
     ok = meck:expect(rabbit_reader, shutdown, fun(Pid, Reason) ->
         close_connection(Pid, amqp091, Reason)
@@ -3175,7 +3211,12 @@ mock_connections(Conns, Opts) ->
     ok = meck:expect(rabbit_mqtt, local_connection_pids, fun() -> Get(mqtt) end),
     ok = meck:new(rabbit_mqtt_reader, [non_strict, no_link]),
     ok = meck:expect(rabbit_mqtt_reader, close_connection, fun(Pid, Reason) ->
-        close_connection(Pid, mqtt, Reason)
+        Protocol =
+            case lists:member(Pid, maps:get(mqtt_unlisted, Conns, [])) of
+                true -> mqtt_unlisted;
+                false -> mqtt
+            end,
+        close_connection(Pid, Protocol, Reason)
     end),
     ok = meck:new(rabbit_stomp_reader, [non_strict, no_link]),
     ok = meck:expect(rabbit_stomp_reader, close_connection, fun(Pid, Reason) ->

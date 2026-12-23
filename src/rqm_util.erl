@@ -517,14 +517,34 @@ list_protocol_connections(amqp091) ->
 list_protocol_connections(amqp10) ->
     rabbit_amqp1_0:list();
 list_protocol_connections(mqtt) ->
-    %% The list rabbit_mqtt:close_local_client_connections/1 closes.
-    rabbit_mqtt:local_connection_pids();
+    %% The list rabbit_mqtt:close_local_client_connections/1 closes, and the
+    %% MQTT and Web MQTT connections registered as non-AMQP connections. On a
+    %% cluster that tracks client ids in Ra, the first comes from the Ra
+    %% collector, which returns none when its query times out and raises when
+    %% no server answers (#330). Stream connections, the only others
+    %% registered, join their own group first.
+    NonAmqp = rabbit_networking:local_non_amqp_connections(),
+    Stream = pg_local:get_members(rabbit_stream_connections),
+    lists:usort(collector_mqtt_connections() ++ (NonAmqp -- Stream));
 list_protocol_connections(stomp) ->
     ranch_connections([stomp, 'stomp/ssl'], [rabbit_stomp_reader]);
 list_protocol_connections(web_stomp) ->
     ranch_connections(['http/web-stomp', 'https/web-stomp'], [cowboy_clear, cowboy_tls]);
 list_protocol_connections(stream) ->
     pg_local:get_members(rabbit_stream_connections).
+
+collector_mqtt_connections() ->
+    try
+        rabbit_mqtt:local_connection_pids()
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "rqm: MQTT connections not listed by rabbit_mqtt, using the registered ones: "
+                "~tp:~tp",
+                [Class, Reason]
+            ),
+            []
+    end.
 
 %% The connection processes under this node's listeners of these protocols.
 %% Each ranch connection is a supervisor whose child with one of ChildIds is
