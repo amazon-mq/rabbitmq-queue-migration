@@ -517,8 +517,14 @@ list_protocol_connections(amqp091) ->
 list_protocol_connections(amqp10) ->
     rabbit_amqp1_0:list();
 list_protocol_connections(mqtt) ->
-    %% The list rabbit_mqtt:close_local_client_connections/1 closes.
-    rabbit_mqtt:local_connection_pids();
+    %% The list rabbit_mqtt:close_local_client_connections/1 closes, and the
+    %% MQTT and Web MQTT connections registered as non-AMQP connections. On a
+    %% cluster that tracks client ids in Ra, the first comes from the Ra
+    %% collector, which returns none when its query fails (#330). Stream
+    %% connections, the only others registered, join their own group first.
+    NonAmqp = rabbit_networking:local_non_amqp_connections(),
+    Stream = pg_local:get_members(rabbit_stream_connections),
+    lists:usort(rabbit_mqtt:local_connection_pids() ++ (NonAmqp -- Stream));
 list_protocol_connections(stomp) ->
     ranch_connections([stomp, 'stomp/ssl'], [rabbit_stomp_reader]);
 list_protocol_connections(web_stomp) ->
