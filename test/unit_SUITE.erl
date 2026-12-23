@@ -446,6 +446,10 @@
     killed_child_queue_failed_before_shovels_cleared_test/1,
     shovel_without_parameter_cleared_test/1,
     stopped_shovel_without_parameter_test/1,
+    shovel_stopped_from_other_node_test/1,
+    shovel_stop_without_any_supervisor_test/1,
+    shovel_stop_after_supervisor_shutdown_test/1,
+    shovel_stop_timeout_not_retried_test/1,
     failed_clear_stops_shovel_without_parameter_test/1,
     unanswered_shovel_supervisor_skipped_test/1,
     failed_tar_removes_partial_archive_test/1,
@@ -980,6 +984,10 @@ groups() ->
             killed_child_queue_failed_before_shovels_cleared_test,
             shovel_without_parameter_cleared_test,
             stopped_shovel_without_parameter_test,
+            shovel_stopped_from_other_node_test,
+            shovel_stop_without_any_supervisor_test,
+            shovel_stop_after_supervisor_shutdown_test,
+            shovel_stop_timeout_not_retried_test,
             failed_clear_stops_shovel_without_parameter_test,
             unanswered_shovel_supervisor_skipped_test,
             failed_tar_removes_partial_archive_test,
@@ -5306,6 +5314,106 @@ stopped_shovel_without_parameter_test(_Config) ->
         ],
         ?assertEqual([{{<<"/">>, <<"running">>}, true}, {{<<"/">>, <<"temp">>}, true}], Stopped),
         ?assertEqual(2, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1))
+    after
+        exit(Running, kill)
+    end.
+
+%% With this node's shovel supervisor down, as after it crashed here and
+%% another node restarted this node's shovels, a shovel without a parameter
+%% is stopped through another node's supervisor (#249). The test reaches
+%% this node through erpc, standing in for the other node.
+shovel_stopped_from_other_node_test(_Config) ->
+    Self = self(),
+    Running = spawn(fun() -> timer:sleep(infinity) end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, 0, [node(), node()]),
+    ok = meck:new(mirrored_supervisor, [no_link]),
+    ok = meck:expect(
+        mirrored_supervisor,
+        which_children,
+        1,
+        meck:seq([
+            meck:raise(exit, {noproc, {gen_server, call, []}}),
+            [{{<<"/">>, <<"s">>}, Running, worker, [rabbit_shovel_dyn_worker_sup]}]
+        ])
+    ),
+    ok = meck:new(rabbit_shovel_dyn_worker_sup_sup, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, fun(Name) ->
+        Self ! {stopped, Name},
+        ok
+    end),
+    try
+        ?assertEqual(ok, rqm_shovel:stop_if_running(<<"/">>, <<"s">>)),
+        receive
+            {stopped, {<<"/">>, <<"s">>}} -> ok
+        after 5000 -> ct:fail(shovel_not_stopped)
+        end
+    after
+        exit(Running, kill)
+    end.
+
+%% With no node running the supervisor, nothing is stopped and nothing raises.
+shovel_stop_without_any_supervisor_test(_Config) ->
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, 0, [node()]),
+    ok = meck:new(mirrored_supervisor, [no_link]),
+    ok = meck:expect(mirrored_supervisor, which_children, fun(_) ->
+        exit({noproc, {gen_server, call, []}})
+    end),
+    ok = meck:new(rabbit_shovel_dyn_worker_sup_sup, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1, ok),
+    ?assertEqual(ok, rqm_shovel:stop_if_running(<<"/">>, <<"s">>)),
+    ?assertEqual(0, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1)).
+
+%% A supervisor that is shutting down counts as gone, so the stop is tried
+%% from another node.
+shovel_stop_after_supervisor_shutdown_test(_Config) ->
+    Running = spawn(fun() -> timer:sleep(infinity) end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, 0, [node(), node()]),
+    ok = meck:new(mirrored_supervisor, [no_link]),
+    ok = meck:expect(
+        mirrored_supervisor,
+        which_children,
+        1,
+        meck:seq([
+            meck:raise(exit, {{shutdown, stopping}, {gen_server, call, []}}),
+            [{{<<"/">>, <<"s">>}, Running, worker, [rabbit_shovel_dyn_worker_sup]}]
+        ])
+    ),
+    ok = meck:new(rabbit_shovel_dyn_worker_sup_sup, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1, ok),
+    try
+        ?assertEqual(ok, rqm_shovel:stop_if_running(<<"/">>, <<"s">>)),
+        ?assertEqual(1, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1))
+    after
+        exit(Running, kill)
+    end.
+
+%% A stop that times out on another node may still be running there, so it
+%% is not tried again from a further node.
+shovel_stop_timeout_not_retried_test(_Config) ->
+    Running = spawn(fun() -> timer:sleep(infinity) end),
+    ok = meck:new(rabbit_nodes, [passthrough, no_link]),
+    ok = meck:expect(rabbit_nodes, list_running, 0, [node(), node(), node()]),
+    ok = meck:new(mirrored_supervisor, [no_link]),
+    ok = meck:expect(
+        mirrored_supervisor,
+        which_children,
+        1,
+        meck:seq([
+            meck:raise(exit, {noproc, {gen_server, call, []}}),
+            meck:loop([[{{<<"/">>, <<"s">>}, Running, worker, [rabbit_shovel_dyn_worker_sup]}]])
+        ])
+    ),
+    ok = meck:new(rabbit_shovel_dyn_worker_sup_sup, [non_strict, no_link]),
+    ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, fun(_) ->
+        timer:sleep(5000),
+        ok
+    end),
+    try
+        ?assertEqual(ok, rqm_shovel:stop_if_running(<<"/">>, <<"s">>)),
+        ?assertEqual(2, meck:num_calls(mirrored_supervisor, which_children, 1))
     after
         exit(Running, kill)
     end.

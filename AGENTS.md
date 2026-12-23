@@ -343,6 +343,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `setup_shovel/4` - Create shovel for message transfer
 - `create_with_retry/4` - Retry shovel creation (10 attempts, 1-second delays). A raise from `set/5` leaves the parameter stored, and setting it again to the same value starts nothing, so the parameter is cleared before each retry (#223)
 - `delete_shovel/2` - Delete shovel after migration
+- `stop_if_running/2` - Stop a migration shovel that runs on with no parameter (#214), through the dynamic shovel supervisor, which is mirrored: if it is not running on this node, as after it crashed here and another node restarted this node's shovels, the stop runs on another node where it does (`stop_if_running_here/2`, #249)
 - Shovel starts and stops (`rabbit_runtime_parameters:set/5` and `clear/4`) run in a short-lived linked process (`in_own_process/1`): on 3.13 the shovel plugin can raise while holding the lock shared by every dynamic shovel and never release it, so the lock must die with a process that does not carry on (#211)
 
 ### `rqm_queue_naming.erl` (Queue Naming)

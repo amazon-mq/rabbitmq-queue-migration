@@ -23,7 +23,8 @@
     verify_started/2,
     build_definition/4,
     cleanup/2,
-    stop_if_running/2
+    stop_if_running/2,
+    stop_if_running_here/2
 ]).
 
 %% @doc Create shovel and verify it starts, with retry logic
@@ -258,11 +259,57 @@ stop_if_cleared_but_running(VHost, ShovelName) ->
 %% A shovel whose parameter was deleted first can still be running, and
 %% clearing a missing parameter stops nothing (#214). Whether it runs is
 %% decided by the dynamic shovel supervisor's children, which its status
-%% table, holding stale entries and emptied by a restart, cannot tell. A
-%% shovel restarted elsewhere after a supervisor failover is #249. Never
+%% table, holding stale entries and emptied by a restart, cannot tell. Never
 %% raises; takes the shovel lock and logs only when a child exists.
+%%
+%% The supervisor is mirrored: its children are listed, and stopped, from
+%% any node it runs on. If it is not running on this node, as after it
+%% crashed here and another node restarted this node's shovels, the stop
+%% runs on another node where it does (#249).
 -spec stop_if_running(binary(), binary()) -> ok.
 stop_if_running(VHost, ShovelName) ->
+    case stop_if_running_here(VHost, ShovelName) of
+        ok ->
+            ok;
+        no_supervisor ->
+            stop_from_other_node(VHost, ShovelName, rabbit_nodes:list_running() -- [node()])
+    end.
+
+stop_from_other_node(_VHost, ShovelName, []) ->
+    ?LOG_WARNING(
+        "rqm: could not tell whether shovel ~ts, which has no parameter, is running: "
+        "no node runs the dynamic shovel supervisor",
+        [ShovelName]
+    );
+stop_from_other_node(VHost, ShovelName, [Node | Rest]) ->
+    try
+        erpc:call(
+            Node, ?MODULE, stop_if_running_here, [VHost, ShovelName], 2 * ?CHILDREN_TIMEOUT_MS
+        )
+    of
+        ok -> ok;
+        no_supervisor -> stop_from_other_node(VHost, ShovelName, Rest)
+    catch
+        error:{erpc, timeout} ->
+            %% The stop may still be running there, for example waiting for
+            %% the shovel lock; a second one elsewhere would race it.
+            ?LOG_WARNING(
+                "rqm: stopping shovel ~ts from node ~tp did not finish in time; "
+                "it may still be stopping",
+                [ShovelName, Node]
+            );
+        Class:Reason ->
+            ?LOG_WARNING(
+                "rqm: could not stop shovel ~ts from node ~tp: ~tp:~tp",
+                [ShovelName, Node, Class, Reason]
+            ),
+            stop_from_other_node(VHost, ShovelName, Rest)
+    end.
+
+%% stop_if_running/2 through this node's shovel supervisor. Returns
+%% no_supervisor if it is not running here.
+-spec stop_if_running_here(binary(), binary()) -> ok | no_supervisor.
+stop_if_running_here(VHost, ShovelName) ->
     Name = {VHost, ShovelName},
     case
         with_timeout(
@@ -277,6 +324,18 @@ stop_if_running(VHost, ShovelName) ->
                 [_ | _] ->
                     stop_running_child(Name)
             end;
+        {'EXIT', {Reason, _}} when
+            Reason =:= noproc;
+            Reason =:= normal;
+            Reason =:= shutdown;
+            Reason =:= killed;
+            Reason =:= nodedown;
+            element(1, Reason) =:= shutdown;
+            element(1, Reason) =:= nodedown
+        ->
+            %% As mirrored_supervisor takes a supervisor that is gone, or
+            %% going.
+            no_supervisor;
         Failed ->
             ?LOG_WARNING(
                 "rqm: could not tell whether shovel ~ts, which has no parameter, is running: ~tp",
