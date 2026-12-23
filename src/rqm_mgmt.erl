@@ -187,7 +187,10 @@ to_json(ReqData, {status_list, Context}) ->
     Migrations = rqm_db:get_all_migrations(),
     Detectable = orphans_detectable(Status, lists:any(fun rqm_db:is_unfinished/1, Migrations)),
     MigrationData = [
-        (migration_to_json(M))#{orphaned => orphaned(M, Detectable)}
+        begin
+            MigrationJson = migration_to_json(M),
+            MigrationJson#{orphaned => orphaned(M, Detectable)}
+        end
      || M <- Migrations
     ],
     Json = rabbit_json:encode(#{
@@ -203,10 +206,13 @@ to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} =
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
     Detectable = orphans_detectable(Status, rqm_db:is_unfinished(Migration)),
     Json = rabbit_json:encode(#{
-        migration => (migration_to_json_detail(Migration))#{
-            orphaned => orphaned(Migration, Detectable),
-            failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
-        },
+        migration => begin
+            Detail = migration_to_json_detail(Migration),
+            Detail#{
+                orphaned => orphaned(Migration, Detectable),
+                failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
+            }
+        end,
         queues => [queue_status_to_json(Q) || Q <- QueueStatuses]
     }),
     {Json, ReqData, {status_detail, Context}}.
