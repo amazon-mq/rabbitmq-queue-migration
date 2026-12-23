@@ -6,15 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 <h1>Queue Migration</h1>
 <p class="description">
   <a rel="noopener noreferrer" href="https://github.com/amazon-mq/rabbitmq-queue-migration?tab=readme-ov-file#rabbitmq-queue-migration-plugin" target="_blank">Documentation ↗</a>
-  <% var rqm_version = (queue_migration_status && queue_migration_status.version) ? queue_migration_status.version : null; %>
-  <% if (rqm_version) { %>
-    &nbsp;|&nbsp;
-    <% if (/^\d+\.\d+\.\d+$/.test(rqm_version)) { %>
-      <a rel="noopener noreferrer" href="https://github.com/amazon-mq/rabbitmq-queue-migration/releases/tag/<%= fmt_string(rqm_version) %>" target="_blank">Version <%= fmt_string(rqm_version) %> ↗</a>
-    <% } else { %>
-      <span title="This build was not produced from a release tag">Version <%= fmt_string(rqm_version) %> (dev build)</span>
-    <% } %>
-  <% } %>
+  <%= fmt_rqm_version(queue_migration_status ? queue_migration_status.version : null) %>
 </p>
 
 <!-- Message shown when migration is started -->
@@ -155,10 +147,7 @@ SPDX-License-Identifier: Apache-2.0
                 <% } %>
               </td>
               <td>
-                <%= fmt_progress_bar(
-                  queue_migration_status.migrations[i].completed_queues,
-                  queue_migration_status.migrations[i].total_queues
-                ) %>
+                <%= fmt_progress_bar(queue_migration_status.migrations[i].progress_percentage) %>
               </td>
               <td>
                 <button type="button" onclick="window.location.hash='#/queue-migration/status/<%= queue_migration_status.migrations[i].id %>'" style="display: inline-block; margin-right: 5px;">View Details</button>

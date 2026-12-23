@@ -130,9 +130,6 @@ SPDX-License-Identifier: Apache-2.0
         <tbody>
           <% for (var i = 0; i < queue_migration_detail_status.queues.length; i++) {
                var queue = queue_migration_detail_status.queues[i];
-               var progress = queue.total_messages > 0 ?
-                 Math.round((queue.migrated_messages / queue.total_messages) * 100) :
-                 (queue.status === 'completed' ? 100 : 0);
           %>
             <tr<%= alt_rows(i) %>>
               <td><%= fmt_queue_resource(queue.resource) %></td>
@@ -143,7 +140,7 @@ SPDX-License-Identifier: Apache-2.0
                 <%= queue.migrated_messages %> / <%= queue.total_messages %>
               </td>
               <td>
-                <%= fmt_progress_bar(queue.migrated_messages, queue.total_messages) %>
+                <%= fmt_progress_bar(queue.progress_percentage) %>
               </td>
               <td><%= queue.skip_reasons ? fmt_string(queue.skip_reasons.map(fmt_issue_type).join(', ')) : (queue.error ? fmt_string(queue.error) : '') %></td>
             </tr>
