@@ -60,9 +60,7 @@ public class InterruptionTest {
       // Phase 2: Collect pre-migration stats. Publishing has finished, so once the stats stop
       // changing they hold each queue's count.
       logger.info("=== Phase 2: Pre-migration statistics ===");
-      RabbitMQStatsUtils.waitForTestQueueStatsToStabilize(
-          config.createHttpClient(), "/", "test.queue.", "pre-migration");
-      Map<String, Long> preMigrationCounts = collectMessageCounts(config);
+      Map<String, Long> preMigrationCounts = collectStableMessageCounts(config);
       logger.info("Pre-migration: {} queues", preMigrationCounts.size());
 
       // Phase 3: Start migration and interrupt
@@ -224,13 +222,37 @@ public class InterruptionTest {
     return true;
   }
 
+  /**
+   * Each test queue's message count, once two readings six seconds apart agree. The stats are
+   * emitted every five seconds, so agreeing readings are current.
+   *
+   * @throws IllegalStateException if the counts are still changing after a minute
+   */
+  private static Map<String, Long> collectStableMessageCounts(TestConfiguration config)
+      throws Exception {
+    Map<String, Long> previous = collectMessageCounts(config);
+    for (int attempt = 1; attempt <= 10; attempt++) {
+      Thread.sleep(6000);
+      Map<String, Long> counts = collectMessageCounts(config);
+      if (!counts.isEmpty() && counts.equals(previous)) {
+        logger.info(
+            "Message counts settled after {} seconds: {} messages",
+            attempt * 6,
+            counts.values().stream().mapToLong(Long::longValue).sum());
+        return counts;
+      }
+      previous = counts;
+    }
+    throw new IllegalStateException("Test queue message counts did not settle within 60 seconds");
+  }
+
   private static Map<String, Long> collectMessageCounts(TestConfiguration config) throws Exception {
     Client httpClient = config.createHttpClient();
-    List<QueueInfo> queues = httpClient.getQueues("/");
+    List<QueueInfo> queues = httpClient.getQueues(config.getVirtualHost());
 
     Map<String, Long> counts = new HashMap<>();
     for (QueueInfo queue : queues) {
-      if (queue.getName().startsWith("test.queue.")) {
+      if (queue.getName().startsWith(config.getQueuePrefix())) {
         counts.put(queue.getName(), queue.getMessagesReady());
       }
     }
@@ -466,7 +488,9 @@ public class InterruptionTest {
       logger.info("✅ Completed + skipped equals total queues");
     }
 
-    valid &= validateCompletedQueueCounts(httpClient, details, preMigrationCounts);
+    valid &=
+        validateCompletedQueueCounts(
+            httpClient, config.getVirtualHost(), details, preMigrationCounts);
 
     return valid;
   }
@@ -478,6 +502,7 @@ public class InterruptionTest {
    */
   private static boolean validateCompletedQueueCounts(
       Client httpClient,
+      String vhost,
       QueueMigrationClient.MigrationDetailResponse details,
       Map<String, Long> preMigrationCounts)
       throws Exception {
@@ -504,7 +529,7 @@ public class InterruptionTest {
             qs.getMigratedMessages());
         valid = false;
       }
-      long actual = waitForMessageCount(httpClient, name, expected);
+      long actual = waitForMessageCount(httpClient, vhost, name, expected);
       if (actual != expected) {
         logger.error(
             "❌ {}: expected {} messages after migration, found {}", name, expected, actual);
@@ -517,11 +542,11 @@ public class InterruptionTest {
     return valid;
   }
 
-  private static long waitForMessageCount(Client httpClient, String queueName, long expected)
-      throws Exception {
+  private static long waitForMessageCount(
+      Client httpClient, String vhost, String queueName, long expected) throws Exception {
     long deadline = System.currentTimeMillis() + 30_000;
     while (true) {
-      QueueInfo queue = httpClient.getQueue("/", queueName);
+      QueueInfo queue = httpClient.getQueue(vhost, queueName);
       long count = queue == null ? -1 : queue.getMessagesReady();
       if (count == expected || System.currentTimeMillis() > deadline) {
         return count;

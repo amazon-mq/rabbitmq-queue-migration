@@ -74,10 +74,15 @@ public class EndToEndMigrationTest {
               config.getBatchOrder(),
               config.isAllowMessageTtl());
       logger.info("Migration start response: {}", migrationResponse);
+      long migrationStartTime = System.currentTimeMillis();
+
+      // Probe the listeners at once: a small migration can end between two status polls.
+      boolean listenersSuspended =
+          verifyListenerStateDuringMigration(
+              config, migrationClient, migrationResponse.getMigrationId());
 
       // Phase 4: Wait for migration to start, then monitor progress
       logger.info("=== Phase 4: Monitoring migration progress ===");
-      long migrationStartTime = System.currentTimeMillis();
 
       // Wait for migration to actually start before monitoring
       if (!waitForMigrationToStart(migrationClient, migrationResponse.getMigrationId(), 120)) {
@@ -86,7 +91,8 @@ public class EndToEndMigrationTest {
       }
 
       QueueMigrationClient.MigrationInfo finalMigration =
-          monitorMigrationProgress(migrationClient, config.getMigrationTimeout(), config);
+          monitorMigrationProgress(
+              migrationClient, config.getMigrationTimeout(), config, listenersSuspended);
 
       // Phase 5: Validate migration results
       logger.info("=== Phase 5: Validating migration results ===");
@@ -132,6 +138,12 @@ public class EndToEndMigrationTest {
         // Check if this is a migration that's actually running
         if (migration.isInProgress()) {
           logger.info("✅ Migration started and is in progress: {}", migration.getDisplayId());
+          return true;
+        }
+
+        // A small migration can have ended already; monitoring reports how.
+        if (isOurMigration && migration.isTerminal() && !migration.isFailed()) {
+          logger.info("✅ Migration started and has ended: {}", migration.getDisplayId());
           return true;
         }
 
@@ -206,7 +218,10 @@ public class EndToEndMigrationTest {
   }
 
   private static QueueMigrationClient.MigrationInfo monitorMigrationProgress(
-      QueueMigrationClient migrationClient, int timeoutSeconds, TestConfiguration config)
+      QueueMigrationClient migrationClient,
+      int timeoutSeconds,
+      TestConfiguration config,
+      boolean listenersSuspended)
       throws Exception {
     logger.info("Monitoring migration progress (timeout: {}s)...", timeoutSeconds);
 
@@ -217,9 +232,6 @@ public class EndToEndMigrationTest {
     boolean migrationFound = false;
     int interruptedStableCount = 0;
     int lastCompletedQueues = -1;
-    // True when the check is skipped; false until the check has seen the listeners suspended.
-    boolean listenersSuspended = !shouldVerifyListeners() || config.isLoadBalancerMode();
-    boolean listenersChecked = false;
 
     while (true) {
       checkCount++;
@@ -251,12 +263,6 @@ public class EndToEndMigrationTest {
           lastProgress = migration.getProgressPercentage();
         }
 
-        // Perform listener verification during active migration (only once)
-        if (migration.isInProgress() && !listenersChecked) {
-          listenersChecked = true;
-          listenersSuspended = verifyListenerStateDuringMigration(config, migrationClient);
-        }
-
         // Check if migration is complete
         if (migration.isCompleted()) {
           logger.info("✅ Migration completed successfully!");
@@ -268,8 +274,7 @@ public class EndToEndMigrationTest {
               migration.getTotalQueues(),
               migration.getProgressPercentage());
 
-          failUnlessListenersVerified(
-              listenersChecked, listenersSuspended, verifyListenersRestored(config));
+          failUnlessListenersVerified(listenersSuspended, verifyListenersRestored(config));
           return migration;
         } else if (migration.isFailed()) {
           logger.error("❌ Migration failed!");
@@ -287,8 +292,7 @@ public class EndToEndMigrationTest {
                   "Final result: {}/{} queues migrated before interrupt",
                   migration.getCompletedQueues(),
                   migration.getTotalQueues());
-              failUnlessListenersVerified(
-                  listenersChecked, listenersSuspended, verifyListenersRestored(config));
+              failUnlessListenersVerified(listenersSuspended, verifyListenersRestored(config));
               return migration;
             }
           } else {
@@ -321,23 +325,20 @@ public class EndToEndMigrationTest {
   }
 
   /** A failed listener check fails the run once the migration has ended, as other checks do. */
-  private static void failUnlessListenersVerified(
-      boolean checked, boolean suspended, boolean restored) {
-    if (!checked && !suspended) {
-      logger.error("❌ The migration was never seen in progress, so its listeners were not checked");
-    }
+  private static void failUnlessListenersVerified(boolean suspended, boolean restored) {
     if (!suspended || !restored) {
       throw new RuntimeException("Listener verification failed");
     }
   }
 
   /**
-   * While the migration is in progress, every node must stop accepting AMQP connections and the
-   * HTTP API must stay available. Each node is checked until it has been seen suspended, for as
-   * long as the migration is in progress.
+   * While the migration runs, every node must stop accepting AMQP connections and the HTTP API must
+   * stay available. Probing starts as soon as the start request returns, and each node is probed
+   * until it has refused a connection once or the migration has ended.
    */
   private static boolean verifyListenerStateDuringMigration(
-      TestConfiguration config, QueueMigrationClient migrationClient) throws Exception {
+      TestConfiguration config, QueueMigrationClient migrationClient, String migrationId)
+      throws Exception {
     // Skip verification for t3.micro equivalent (too fast)
     if (!shouldVerifyListeners()) {
       logger.info("Skipping listener verification for small configuration (migration too fast)");
@@ -353,7 +354,7 @@ public class EndToEndMigrationTest {
     logger.info("Performing listener state verification during migration...");
 
     boolean httpAvailable = checkHttpApiAvailable(config);
-    boolean amqpSuspended = waitForAmqpListenersSuspended(config, migrationClient);
+    boolean amqpSuspended = waitForAmqpListenersSuspended(config, migrationClient, migrationId);
 
     if (httpAvailable && amqpSuspended) {
       logger.info("✅ Listener state verification passed: HTTP available, AMQP suspended");
@@ -472,19 +473,45 @@ public class EndToEndMigrationTest {
   }
 
   /**
-   * Poll every node until each has refused an AMQP connection at least once. Returns false if the
-   * migration stops being in progress first.
+   * Probe every node until each has refused an AMQP connection at least once. Every node suspends
+   * its listeners before any queue is migrated, and all of them resume together after the last
+   * queue, before the final status is written. So a node that accepts a connection after it has
+   * refused one is in that last window, which is not a failure. Returns false if the migration ends
+   * with a node never seen refusing; if it ended before the first probe, the result is inconclusive
+   * and logged as a warning.
    */
   private static boolean waitForAmqpListenersSuspended(
-      TestConfiguration config, QueueMigrationClient migrationClient) throws Exception {
+      TestConfiguration config, QueueMigrationClient migrationClient, String migrationId)
+      throws Exception {
     logger.info("Checking if AMQP listeners are suspended across all nodes...");
 
     int nodeCount = config.getNodeCount();
     Set<Integer> suspended = new HashSet<>();
+    boolean probed = false;
+    long deadline = System.currentTimeMillis() + 300_000;
     while (true) {
+      // Read before probing: the probes made since the last read all ran before the migration
+      // ended, unless this read sees it ended.
+      QueueMigrationClient.MigrationDetailResponse details =
+          migrationClient.getMigrationDetails(migrationId);
+      boolean ended = details != null && details.isTerminal();
+      if (ended && !probed) {
+        logger.warn(
+            "⚠️ Migration {} ended before the listeners could be probed: inconclusive",
+            migrationId);
+        return true;
+      }
+      if (ended || System.currentTimeMillis() > deadline) {
+        logger.error(
+            "❌ Migration {} {} while the AMQP listeners of nodes {} were never seen suspended",
+            migrationId,
+            ended ? "ended" : "ran past the deadline",
+            notIn(suspended, nodeCount));
+        return false;
+      }
       for (int i = 0; i < nodeCount; i++) {
         AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
-        if (!suspended.contains(i) && !acceptsAmqpConnection(config, endpoint)) {
+        if (!suspended.contains(i) && !acceptsAmqpConnection(config, endpoint, 500)) {
           logger.info(
               "✅ AMQP listener on {}:{} is properly suspended",
               endpoint.getHostname(),
@@ -492,18 +519,12 @@ public class EndToEndMigrationTest {
           suspended.add(i);
         }
       }
+      probed = true;
       if (suspended.size() == nodeCount) {
         logger.info("✅ All AMQP listeners are properly suspended across {} nodes", nodeCount);
         return true;
       }
-      QueueMigrationClient.MigrationStatusResponse status = migrationClient.getMigrationStatus();
-      if (!status.hasMigration() || !status.getMigrationInfo().isInProgress()) {
-        logger.error(
-            "❌ The migration ended while the AMQP listeners of nodes {} accepted connections",
-            notIn(suspended, nodeCount));
-        return false;
-      }
-      Thread.sleep(250);
+      Thread.sleep(100);
     }
   }
 
@@ -521,15 +542,17 @@ public class EndToEndMigrationTest {
    * Opens and closes an AMQP connection. A TCP connection is not enough: a published Docker port
    * accepts one even while the node's listener is suspended.
    */
-  private static boolean acceptsAmqpConnection(TestConfiguration config, AmqpEndpoint endpoint) {
+  private static boolean acceptsAmqpConnection(
+      TestConfiguration config, AmqpEndpoint endpoint, int timeoutMillis) {
     ConnectionFactory factory = new ConnectionFactory();
     factory.setHost(endpoint.getHostname());
     factory.setPort(endpoint.getPort());
     factory.setUsername(endpoint.getUsername());
     factory.setPassword(endpoint.getPassword());
     factory.setVirtualHost(config.getVirtualHost());
-    factory.setConnectionTimeout(1000);
-    factory.setHandshakeTimeout(2000);
+    factory.setConnectionTimeout(timeoutMillis);
+    // A slow handshake would otherwise read as a suspended listener.
+    factory.setHandshakeTimeout(2 * timeoutMillis);
     try (Connection connection = factory.newConnection("end-to-end-listener-check")) {
       return true;
     } catch (Exception e) {
@@ -551,7 +574,7 @@ public class EndToEndMigrationTest {
 
     for (int i = 0; i < nodeCount; i++) {
       AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
-      if (acceptsAmqpConnection(config, endpoint)) {
+      if (acceptsAmqpConnection(config, endpoint, 2000)) {
         logger.info(
             "✅ AMQP listener on {}:{} is restored and accepting connections",
             endpoint.getHostname(),

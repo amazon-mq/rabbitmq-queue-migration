@@ -73,29 +73,53 @@ integration-unsynchronized-queue: package
 		--port=15672
 
 # The test's too_many_queues phase needs max_queues_for_migration set on the
-# cluster. It is set on every node first, and unset afterwards whether or not
-# the test passes.
+# cluster. Setting it, the test and unsetting it run in one shell, so the
+# unset is tried on every node whatever happened before, including a set
+# that failed partway. The target exits with the test's status, or with 1
+# if a node could not be restored.
 SCOPE_MAX_QUEUES := 3
 SET_SCOPE_MAX_QUEUES := application:set_env(rabbitmq_queue_migration, max_queues_for_migration, $(SCOPE_MAX_QUEUES)).
 UNSET_SCOPE_MAX_QUEUES := application:unset_env(rabbitmq_queue_migration, max_queues_for_migration).
-
-# Evaluates the Erlang expression on every node of the Docker cluster.
-define eval-on-every-node
-for node in rmq0 rmq1 rmq2; do \
-	docker compose --file '$(CURDIR)/docker/docker-compose.yml' exec -T "$$node" \
-		rabbitmqctl eval '$(1)' || exit 1; \
-done
-endef
+SCOPE_NODES := rmq0 rmq1 rmq2
+SCOPE_COMPOSE_EXEC := docker compose --file '$(CURDIR)/docker/docker-compose.yml' exec -T
 
 integration-migration-scope: package
-	$(call eval-on-every-node,$(SET_SCOPE_MAX_QUEUES))
-	java -jar $(JAR) migration-scope-test \
-		--max-queues-for-migration=$(SCOPE_MAX_QUEUES) \
-		--hostname=localhost \
-		--port=15672; \
-	status=$$?; \
-	$(call eval-on-every-node,$(UNSET_SCOPE_MAX_QUEUES)); \
-	exit $$status
+	@set -o nounset; \
+	test_status=1; \
+	set_ok=true; \
+	for node in $(SCOPE_NODES); do \
+		if ! $(SCOPE_COMPOSE_EXEC) "$$node" rabbitmqctl eval '$(SET_SCOPE_MAX_QUEUES)'; then \
+			echo "[ERROR] could not set max_queues_for_migration on $$node" >&2; \
+			set_ok=false; \
+			break; \
+		fi; \
+	done; \
+	if [ "$$set_ok" = true ]; then \
+		java -jar $(JAR) migration-scope-test \
+			--max-queues-for-migration=$(SCOPE_MAX_QUEUES) \
+			--hostname=localhost \
+			--port=15672; \
+		test_status=$$?; \
+	else \
+		echo '[ERROR] not running migration-scope-test: max_queues_for_migration is not set on every node' >&2; \
+	fi; \
+	restore_ok=true; \
+	for node in $(SCOPE_NODES); do \
+		if ! $(SCOPE_COMPOSE_EXEC) "$$node" rabbitmqctl eval '$(UNSET_SCOPE_MAX_QUEUES)'; then \
+			echo "[ERROR] could not unset max_queues_for_migration on $$node" >&2; \
+			restore_ok=false; \
+		fi; \
+	done; \
+	if [ "$$set_ok" = true ] && [ "$$test_status" -eq 0 ]; then \
+		echo '[INFO] migration-scope-test passed'; \
+	elif [ "$$set_ok" = true ]; then \
+		echo "[ERROR] migration-scope-test failed with status $$test_status" >&2; \
+	fi; \
+	if [ "$$restore_ok" = false ]; then \
+		echo '[ERROR] max_queues_for_migration could not be unset on every node' >&2; \
+		exit 1; \
+	fi; \
+	exit "$$test_status"
 
 integration-batch: package
 	java -jar $(JAR) batch-test \
