@@ -159,6 +159,9 @@ handle_info(?ATTEMPT_MSG, State = #state{status = initializing, attempts = N}) w
                 "rqm: tables ready (attempt ~tp/~tp)",
                 [N + 1, ?INIT_RETRY_ATTEMPTS]
             ),
+            %% Before reporting ready, so that no migration starts meanwhile
+            %% (#434).
+            ok = rqm_prep_snapshots:recover_pending(),
             {noreply, State#state{status = ready}};
         {error, Reason} ->
             ?LOG_WARNING(

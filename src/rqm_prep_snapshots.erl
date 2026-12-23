@@ -14,6 +14,11 @@
 %% keeps, is added to the record tagged `preparation', so that the status
 %% lists it and an operator can delete it by hand. Such an entry is not one a
 %% rollback restores from.
+%%
+%% A node that restarts loses its listener guard, and with it the snapshot
+%% the guard held. So preparation also notes the snapshot in a file in the
+%% node's data directory, which the plugin reads when it next starts, before
+%% it reports ready (#434).
 
 -module(rqm_prep_snapshots).
 
@@ -26,8 +31,19 @@
     entry/2,
     is_preparation_entry/1,
     queue_work_may_have_started/1,
-    record_kept/2
+    record_kept/2,
+    clear_pending/0,
+    save_pending/2,
+    recover_pending/0
 ]).
+
+-ifdef(TEST).
+-export([pending_verdict/2, recover_pending/1, save_pending/3]).
+-endif.
+
+-define(PENDING_FILE, "rqm_preparation_snapshot").
+-define(PENDING_FORMAT, 1).
+-define(COORDINATOR_CHECK_TIMEOUT_MS, 5000).
 
 -ifdef(TEST).
 -define(START_CHECK_TIMEOUT_MS, 1000).
@@ -59,7 +75,7 @@ delete(SnapshotState) ->
                     case rqm_snapshot:cleanup_snapshot(Id) of
                         ok ->
                             ?LOG_INFO("rqm: deleted the preparation snapshot ~ts", [Id]),
-                            ok;
+                            ok = clear_pending(pending_file(), Id);
                         {error, Reason} ->
                             ?LOG_WARNING("rqm: failed to clean up snapshot ~ts: ~tp", [Id, Reason]),
                             kept
@@ -178,3 +194,195 @@ snapshot_id(SnapshotState) when is_binary(SnapshotState) ->
     SnapshotState;
 snapshot_id({SnapshotId, _VolumeId, _InstanceId}) ->
     SnapshotId.
+
+%%----------------------------------------------------------------------------
+%% The snapshot noted for a restart (#434)
+%%----------------------------------------------------------------------------
+
+%% Removes the note. Preparation does this before it takes its snapshot, so
+%% that no snapshot holds a note.
+-spec clear_pending() -> ok.
+clear_pending() ->
+    delete_file(pending_file()).
+
+%% Notes the snapshot this node took for migration Owner during its
+%% preparation. A failure to write the note is logged, and does not fail the
+%% preparation.
+-spec save_pending({pid(), term()}, binary() | snapshot_state()) -> ok.
+save_pending(Owner, SnapshotState) ->
+    save_pending(pending_file(), Owner, SnapshotState).
+
+save_pending(undefined, _Owner, _SnapshotState) ->
+    ok;
+save_pending(_File, _Owner, <<"none">>) ->
+    ok;
+save_pending(File, {Coordinator, _MigrationId} = Owner, SnapshotState) when is_pid(Coordinator) ->
+    Tmp = File ++ ".tmp",
+    Bin = term_to_binary({?PENDING_FORMAT, Owner, SnapshotState}),
+    case file:write_file(Tmp, Bin) of
+        ok ->
+            case file:rename(Tmp, File) of
+                ok -> ok;
+                {error, Reason} -> log_not_saved(File, SnapshotState, Reason)
+            end;
+        {error, Reason} ->
+            log_not_saved(File, SnapshotState, Reason)
+    end.
+
+log_not_saved(File, SnapshotState, Reason) ->
+    ?LOG_WARNING(
+        "rqm: could not note the preparation snapshot ~ts in ~ts: ~tp",
+        [snapshot_id(SnapshotState), File, Reason]
+    ).
+
+%% Run once when the plugin starts, after its tables are ready and before it
+%% reports ready, so that no migration can start meanwhile. Handles the
+%% snapshot noted by a preparation this node took part in, if any.
+-spec recover_pending() -> ok.
+recover_pending() ->
+    recover_pending(pending_file()).
+
+recover_pending(undefined) ->
+    ok;
+recover_pending(File) ->
+    try
+        case read_pending(File) of
+            none -> ok;
+            {ok, Owner, SnapshotState} -> recover_pending(File, Owner, SnapshotState)
+        end
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "rqm: could not handle the preparation snapshot noted in ~ts: ~tp:~tp",
+                [File, Class, Reason]
+            )
+    end.
+
+recover_pending(File, {Coordinator, MigrationId}, SnapshotState) ->
+    Id = snapshot_id(SnapshotState),
+    FormattedId = rqm_util:format_migration_id(MigrationId),
+    State = pending_state(MigrationId, Id),
+    case pending_verdict(State, fun() -> coordinator_alive(Coordinator) end) of
+        forget ->
+            delete_file(File);
+        wait ->
+            %% Still in preparation: its coordinator cleans up after it.
+            ?LOG_INFO(
+                "rqm: the preparation snapshot ~ts of migration ~ts is left to its coordinator",
+                [Id, FormattedId]
+            );
+        {keep, Why} ->
+            ?LOG_WARNING(
+                "rqm: keeping the snapshot ~ts taken for migration ~ts: ~ts",
+                [Id, FormattedId, Why]
+            ),
+            delete_file(File);
+        delete ->
+            ?LOG_INFO(
+                "rqm: migration ~ts ended before its queue work started, during a restart of this node",
+                [FormattedId]
+            ),
+            case delete(SnapshotState) of
+                ok -> ok;
+                kept -> record_kept(MigrationId, [entry(node(), SnapshotState)])
+            end,
+            delete_file(File)
+    end.
+
+%% What a restarted node does with the snapshot it noted: forget the note,
+%% when the migration's own record lists the snapshot; keep the snapshot;
+%% delete it, when no queue work of the migration started and its coordinator
+%% has ended; or wait, while its coordinator runs.
+-spec pending_verdict(
+    not_found | started | listed | not_started, fun(() -> boolean() | unknown)
+) -> forget | wait | delete | {keep, string()}.
+pending_verdict(started, _CoordinatorAlive) ->
+    forget;
+pending_verdict(listed, _CoordinatorAlive) ->
+    forget;
+pending_verdict(not_found, _CoordinatorAlive) ->
+    {keep, "the migration has no record"};
+pending_verdict(not_started, CoordinatorAlive) ->
+    case CoordinatorAlive() of
+        false -> delete;
+        true -> wait;
+        unknown -> {keep, "its coordinator could not be reached"}
+    end.
+
+pending_state(MigrationId, Id) ->
+    case rqm_db:get_migration(MigrationId) of
+        {ok, #queue_migration{snapshots = Snapshots}} when is_list(Snapshots) ->
+            case lists:any(fun(S) -> not is_preparation_entry(S) end, Snapshots) of
+                true ->
+                    started;
+                false ->
+                    case [I || {_, I, _, _, preparation} <- Snapshots, I =:= Id] of
+                        [] -> not_started;
+                        _ -> listed
+                    end
+            end;
+        {ok, #queue_migration{}} ->
+            not_started;
+        {error, not_found} ->
+            not_found
+    end.
+
+coordinator_alive(Coordinator) when node(Coordinator) =:= node() ->
+    is_process_alive(Coordinator);
+coordinator_alive(Coordinator) ->
+    try
+        erpc:call(
+            node(Coordinator),
+            erlang,
+            is_process_alive,
+            [Coordinator],
+            ?COORDINATOR_CHECK_TIMEOUT_MS
+        )
+    catch
+        _:_ -> unknown
+    end.
+
+read_pending(File) ->
+    case file:read_file(File) of
+        {ok, Bin} ->
+            {?PENDING_FORMAT, Owner, SnapshotState} = binary_to_term(Bin),
+            {ok, Owner, SnapshotState};
+        {error, enoent} ->
+            none
+    end.
+
+%% Removes the note if it is of snapshot Id. Another migration's preparation
+%% may have written a note of its own since.
+clear_pending(undefined, _Id) ->
+    ok;
+clear_pending(File, Id) ->
+    try read_pending(File) of
+        {ok, _Owner, SnapshotState} ->
+            case snapshot_id(SnapshotState) of
+                Id -> delete_file(File);
+                _ -> ok
+            end;
+        none ->
+            ok
+    catch
+        _:_ -> ok
+    end.
+
+delete_file(undefined) ->
+    ok;
+delete_file(File) ->
+    case file:delete(File) of
+        ok ->
+            ok;
+        {error, enoent} ->
+            ok;
+        {error, Reason} ->
+            ?LOG_WARNING("rqm: could not remove ~ts: ~tp", [File, Reason])
+    end.
+
+%% undefined if RabbitMQ has no data directory set, as in some tests.
+pending_file() ->
+    case application:get_env(rabbit, data_dir) of
+        {ok, Dir} -> filename:join(Dir, ?PENDING_FILE);
+        undefined -> undefined
+    end.

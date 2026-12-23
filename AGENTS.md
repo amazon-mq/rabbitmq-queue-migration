@@ -28,7 +28,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_db_queue.erl` | Queue database queries | Query queues by vhost/type, supports both Mnesia and Khepri |
 | `rqm_gatherer.erl` | Distributed result collection | Coordinates asynchronous task results across cluster nodes |
 | `rqm_listener_guard.erl` | Listener guard | Watches the coordinator of the migration that suspended this node's listeners, and resumes them if that coordinator is lost (after this node's own migration work ends); holds the snapshot this node took during preparation until the migration restores the listeners or is lost |
-| `rqm_prep_snapshots.erl` | Preparation snapshots | Deletes, or keeps and lists, the snapshot a node took for a migration that failed or lost its coordinator before its queue work started (#298, #335) |
+| `rqm_prep_snapshots.erl` | Preparation snapshots | Deletes, or keeps and lists, the snapshot a node took for a migration that failed or lost its coordinator before its queue work started (#298, #335). Preparation also notes the snapshot in `rqm_preparation_snapshot` in the node's data directory, removed before the next preparation's snapshot and when the snapshot is deleted. `recover_pending/0`, run when the plugin starts and before it reports ready, handles a note left across a restart: it deletes the snapshot if the record lists no snapshot for a rollback and its coordinator has ended, waits while the coordinator runs, and otherwise keeps it (#434) |
 | `rqm_shovel.erl` | Shovel management | Creates and manages shovels for message transfer with retry logic |
 | `rqm_queue_naming.erl` | Queue naming | Generates unique temporary queue names using migration ID timestamp |
 
