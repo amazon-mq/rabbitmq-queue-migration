@@ -38,11 +38,11 @@
 ]).
 
 -ifdef(TEST).
--export([pending_verdict/2, recover_pending/1, save_pending/3]).
+-export([pending_verdict/2, recover_pending/1, save_pending/4]).
 -endif.
 
 -define(PENDING_FILE, "rqm_preparation_snapshot").
--define(PENDING_FORMAT, 1).
+-define(PENDING_FORMAT, 2).
 -define(COORDINATOR_CHECK_TIMEOUT_MS, 5000).
 
 -ifdef(TEST).
@@ -200,25 +200,38 @@ snapshot_id({SnapshotId, _VolumeId, _InstanceId}) ->
 %%----------------------------------------------------------------------------
 
 %% Removes the note. Preparation does this before it takes its snapshot, so
-%% that no snapshot holds a note.
--spec clear_pending() -> ok.
+%% that no snapshot holds a note, and fails if it cannot: in tar mode every
+%% migration's archive has the same path, so an earlier migration's note
+%% could otherwise name this one's archive.
+-spec clear_pending() -> ok | {error, term()}.
 clear_pending() ->
-    delete_file(pending_file()).
+    case pending_file() of
+        undefined ->
+            ok;
+        File ->
+            case file:delete(File) of
+                ok -> ok;
+                {error, enoent} -> ok;
+                {error, Reason} -> {error, {preparation_note_not_removed, File, Reason}}
+            end
+    end.
 
 %% Notes the snapshot this node took for migration Owner during its
-%% preparation. A failure to write the note is logged, and does not fail the
-%% preparation.
+%% preparation, and the snapshot mode it was taken in. A failure to write the
+%% note is logged, and does not fail the preparation.
 -spec save_pending({pid(), term()}, binary() | snapshot_state()) -> ok.
 save_pending(Owner, SnapshotState) ->
-    save_pending(pending_file(), Owner, SnapshotState).
+    save_pending(pending_file(), Owner, rqm_config:snapshot_mode(), SnapshotState).
 
-save_pending(undefined, _Owner, _SnapshotState) ->
+save_pending(undefined, _Owner, _Mode, _SnapshotState) ->
     ok;
-save_pending(_File, _Owner, <<"none">>) ->
+save_pending(_File, _Owner, _Mode, <<"none">>) ->
     ok;
-save_pending(File, {Coordinator, _MigrationId} = Owner, SnapshotState) when is_pid(Coordinator) ->
+save_pending(File, {Coordinator, _MigrationId} = Owner, Mode, SnapshotState) when
+    is_pid(Coordinator)
+->
     Tmp = File ++ ".tmp",
-    Bin = term_to_binary({?PENDING_FORMAT, Owner, SnapshotState}),
+    Bin = term_to_binary({?PENDING_FORMAT, Owner, Mode, SnapshotState}),
     case file:write_file(Tmp, Bin) of
         ok ->
             case file:rename(Tmp, File) of
@@ -248,7 +261,7 @@ recover_pending(File) ->
     try
         case read_pending(File) of
             none -> ok;
-            {ok, Owner, SnapshotState} -> recover_pending(File, Owner, SnapshotState)
+            {ok, Owner, Mode, SnapshotState} -> recover_pending(File, Owner, Mode, SnapshotState)
         end
     catch
         Class:Reason ->
@@ -258,17 +271,22 @@ recover_pending(File) ->
             )
     end.
 
-recover_pending(File, {Coordinator, MigrationId}, SnapshotState) ->
+recover_pending(File, {Coordinator, MigrationId}, Mode, SnapshotState) ->
     Id = snapshot_id(SnapshotState),
     FormattedId = rqm_util:format_migration_id(MigrationId),
+    %% Checked before the record is read: a coordinator that has ended can
+    %% no longer list snapshots to restore from in it.
+    CoordinatorAlive = coordinator_alive(Coordinator),
     State = pending_state(MigrationId, Id),
-    case pending_verdict(State, fun() -> coordinator_alive(Coordinator) end) of
+    case pending_verdict(State, CoordinatorAlive) of
         forget ->
             delete_file(File);
         wait ->
-            %% Still in preparation: its coordinator cleans up after it.
-            ?LOG_INFO(
-                "rqm: the preparation snapshot ~ts of migration ~ts is left to its coordinator",
+            %% Its coordinator deletes it, if it learned of it before this
+            %% node restarted. The note stays, for the next start.
+            ?LOG_WARNING(
+                "rqm: keeping the snapshot ~ts taken for migration ~ts, whose coordinator "
+                "still runs; delete it by hand if the migration does not list it",
                 [Id, FormattedId]
             );
         {keep, Why} ->
@@ -282,32 +300,46 @@ recover_pending(File, {Coordinator, MigrationId}, SnapshotState) ->
                 "rqm: migration ~ts ended before its queue work started, during a restart of this node",
                 [FormattedId]
             ),
-            case delete(SnapshotState) of
+            case delete_in_mode(Mode, SnapshotState) of
                 ok -> ok;
                 kept -> record_kept(MigrationId, [entry(node(), SnapshotState)])
             end,
             delete_file(File)
     end.
 
+%% A snapshot taken in another mode than the one configured now is kept:
+%% deleting it in this mode would delete nothing.
+delete_in_mode(Mode, SnapshotState) ->
+    case rqm_config:snapshot_mode() of
+        Mode ->
+            delete(SnapshotState);
+        Current ->
+            ?LOG_WARNING(
+                "rqm: keeping the snapshot ~ts: it was taken in snapshot mode ~ts, and the mode "
+                "is now ~ts",
+                [snapshot_id(SnapshotState), Mode, Current]
+            ),
+            kept
+    end.
+
 %% What a restarted node does with the snapshot it noted: forget the note,
 %% when the migration's own record lists the snapshot; keep the snapshot;
 %% delete it, when no queue work of the migration started and its coordinator
 %% has ended; or wait, while its coordinator runs.
--spec pending_verdict(
-    not_found | started | listed | not_started, fun(() -> boolean() | unknown)
-) -> forget | wait | delete | {keep, string()}.
+-spec pending_verdict(not_found | started | listed | not_started, boolean() | unknown) ->
+    forget | wait | delete | {keep, string()}.
 pending_verdict(started, _CoordinatorAlive) ->
     forget;
 pending_verdict(listed, _CoordinatorAlive) ->
     forget;
 pending_verdict(not_found, _CoordinatorAlive) ->
     {keep, "the migration has no record"};
-pending_verdict(not_started, CoordinatorAlive) ->
-    case CoordinatorAlive() of
-        false -> delete;
-        true -> wait;
-        unknown -> {keep, "its coordinator could not be reached"}
-    end.
+pending_verdict(not_started, false) ->
+    delete;
+pending_verdict(not_started, true) ->
+    wait;
+pending_verdict(not_started, unknown) ->
+    {keep, "its coordinator could not be reached"}.
 
 pending_state(MigrationId, Id) ->
     case rqm_db:get_migration(MigrationId) of
@@ -345,8 +377,8 @@ coordinator_alive(Coordinator) ->
 read_pending(File) ->
     case file:read_file(File) of
         {ok, Bin} ->
-            {?PENDING_FORMAT, Owner, SnapshotState} = binary_to_term(Bin),
-            {ok, Owner, SnapshotState};
+            {?PENDING_FORMAT, Owner, Mode, SnapshotState} = binary_to_term(Bin),
+            {ok, Owner, Mode, SnapshotState};
         {error, enoent} ->
             none
     end.
@@ -357,7 +389,7 @@ clear_pending(undefined, _Id) ->
     ok;
 clear_pending(File, Id) ->
     try read_pending(File) of
-        {ok, _Owner, SnapshotState} ->
+        {ok, _Owner, _Mode, SnapshotState} ->
             case snapshot_id(SnapshotState) of
                 Id -> delete_file(File);
                 _ -> ok
