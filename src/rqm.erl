@@ -1049,15 +1049,18 @@ collect_preparation_results(Gatherer, Count, Lock, Acc) ->
             throw({error, {migration_preparation, Error}})
     end.
 
-%% Returns once the cleanup holds the migration lock, which this process
-%% releases when the failure reaches it.
+%% Returns once the cleanup has taken the migration lock, or failed to, or,
+%% when no node can still report, has decided not to: this process releases
+%% its own hold when the failure reaches it.
 start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
     %% The gatherer is linked to this process, which may not exit normally.
     true = unlink(Gatherer),
     Self = self(),
     Ref = make_ref(),
     _ = spawn(fun() ->
-        Held = take_cleanup_lock(Lock),
+        %% The lock is held only so that a late node's listeners can be
+        %% resumed; with no node left to report, there is none.
+        Held = (Count > 0 orelse Down =/= []) andalso take_cleanup_lock(Lock),
         Self ! {Ref, cleanup_started},
         %% The migration's own node watch stops when the failure reaches it.
         %% A node that goes down while the cleanup waits for it must still be
@@ -1126,7 +1129,10 @@ resume_late_preparation_listeners(PreparedLater) ->
                 ?MODULE,
                 resume_preparation_listeners,
                 [PreparedLater],
-                ?PREPARATION_CLEANUP_TIMEOUT_MS
+                %% Not bounded: a resume that outlived the call would go on
+                %% after the lock is released, and could reopen listeners a
+                %% later migration suspended. A node that goes down ends it.
+                infinity
             ),
             lists:foreach(
                 fun
@@ -1145,12 +1151,22 @@ resume_late_preparation_listeners(PreparedLater) ->
 %% failed migration told it so, it is left to the guard: a second resume here
 %% would reopen the node a second time (#234). Otherwise, as when the guard
 %% does not know the suspension, the listeners are resumed here.
+%% A node an operator drained meanwhile is left suspended.
 resume_preparation_listeners(PreparationState) ->
     #{connection_preparation_state := ConnectionPreparationState} =
         maps:get(node(), PreparationState),
-    case rqm_listener_guard:owns(maps:get(guard_token, ConnectionPreparationState, undefined)) of
-        false -> restore_connection_listeners(ConnectionPreparationState);
-        true -> {ok, #{resumed_by => rqm_listener_guard}}
+    Token = maps:get(guard_token, ConnectionPreparationState, undefined),
+    case {rqm_listener_guard:owns(Token), rqm_listener_guard:is_being_drained()} of
+        {true, _} ->
+            {ok, #{resumed_by => rqm_listener_guard}};
+        {false, true} ->
+            ?LOG_WARNING(
+                "rqm: not resuming listeners after a failed preparation: "
+                "this node is being drained"
+            ),
+            {ok, #{resumed => false, reason => draining}};
+        {false, false} ->
+            restore_connection_listeners(ConnectionPreparationState)
     end.
 
 collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
@@ -1162,7 +1178,8 @@ collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) -
         Lost ->
             ?LOG_WARNING(
                 "rqm: node(s) ~tp went down during migration preparation, any snapshot "
-                "they take is left to their own listener guards",
+                "they take, and their suspended listeners, are left to their own "
+                "listener guards",
                 [Lost]
             )
     end,
@@ -1199,7 +1216,8 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
         exit:Reason ->
             ?LOG_WARNING(
                 "rqm: ~b node(s) did not finish migration preparation, any snapshot "
-                "they take is left to their own listener guards: ~tp",
+                "they take, and their suspended listeners, are left to their own "
+                "listener guards: ~tp",
                 [Count, Reason]
             ),
             Acc

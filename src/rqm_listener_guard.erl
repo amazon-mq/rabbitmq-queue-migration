@@ -85,7 +85,8 @@
     work_begin/1,
     work_done/1,
     has_work/0,
-    owns/1
+    owns/1,
+    is_being_drained/0
 ]).
 
 -ifdef(TEST).
@@ -875,6 +876,9 @@ resume_listener(Listener) ->
             ])
     end.
 
+%% Whether an operator is draining this node; its listeners are then left
+%% suspended.
+-spec is_being_drained() -> boolean().
 is_being_drained() ->
     try
         rabbit_maintenance:is_being_drained_local_read(node())
