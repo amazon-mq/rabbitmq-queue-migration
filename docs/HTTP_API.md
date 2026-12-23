@@ -384,7 +384,8 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
       "status": "in_progress",
       "skip_unsuitable_queues": false,
       "tolerance": 10.0,
-      "error": null
+      "error": null,
+      "orphaned": false
     },
     {
       "id": "...",
@@ -399,7 +400,8 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
       "status": "completed",
       "skip_unsuitable_queues": false,
       "tolerance": null,
-      "error": null
+      "error": null,
+      "orphaned": false
     }
   ]
 }
@@ -436,6 +438,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
 - `skip_unsuitable_queues` - Whether skip mode was enabled
 - `tolerance` - Message count tolerance percentage (null if not set). A migration started with `allow_message_ttl: true` reports `tolerance` as `100.0`, since that option forces the tolerance. The `allow_message_ttl` option itself is not persisted and is not reported in status.
 - `error` - Error details (null if no error)
+- `orphaned` - As in [Get Detailed Migration Status](#get-detailed-migration-status): `true` when the migration's coordinator stopped, so it will not finish. The management UI shows such a migration as **Coordinator Stopped**
 
 ---
 
@@ -899,6 +902,8 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/rollback-pending
 ```
 
 **Use Case:** This endpoint is used by automated rollback systems to retrieve snapshot information for restoring the cluster after a failed migration.
+
+It returns only `rollback_pending` migrations. A migration whose coordinator stopped (`orphaned` in the status) is not returned, although it also refuses starts until it is marked.
 
 ---
 

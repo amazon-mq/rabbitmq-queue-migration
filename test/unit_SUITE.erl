@@ -498,6 +498,8 @@
     rollback_pending_blocks_start_test/1,
     orphaned_in_progress_blocks_start_test/1,
     earlier_migration_work_blocks_start_test/1,
+    orphans_refuse_start_through_chain_test/1,
+    orphaned_detail_reads_status_first_test/1,
     orphaned_migration_detail_test/1,
     rollback_pending_error_names_migration_test/1,
     start_refused_while_rollback_pending_test/1,
@@ -1073,6 +1075,8 @@ groups() ->
             rollback_pending_blocks_start_test,
             orphaned_in_progress_blocks_start_test,
             earlier_migration_work_blocks_start_test,
+            orphans_refuse_start_through_chain_test,
+            orphaned_detail_reads_status_first_test,
             orphaned_migration_detail_test,
             status_endpoint_marks_rollback_test,
             mark_rollback_completed_test,
@@ -7487,6 +7491,59 @@ earlier_migration_work_blocks_start_test(_Config) ->
     ?assert(Has(<<"migration_q1_p1 in vhost orders">>)),
     ?assert(Has(<<"Coordinator Stopped">>)).
 
+%% A start goes through the real check: orphans refuse it, newest first, the
+%% lock is released, and the 400 lists their ids in that order (#294).
+orphans_refuse_start_through_chain_test(_Config) ->
+    mock_validation_chain(),
+    ok = meck:expect(rqm_checks, local_plugin_status, 0, ready),
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, fun(LockHeld) ->
+        meck:passthrough([LockHeld])
+    end),
+    {atomic, ok} = mnesia:clear_table(queue_migration),
+    Older = real_id_migration('older@host'),
+    timer:sleep(1100),
+    Newer = real_id_migration('newer@host'),
+    ?assertEqual(
+        {error, {orphaned_in_progress, [{Newer, <<"/">>, false}, {Older, <<"/">>, false}]}},
+        rqm:validate_and_start(#{vhost => <<"/">>})
+    ),
+    ?assertNot(rqm:migration_running()),
+    ok = meck:new(cowboy_req, [passthrough, no_link]),
+    ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, Req) -> Req#{test_code => Code} end),
+    {stop, Req, {start, context}} =
+        rqm_mgmt:start_validated_migration(#{}, #{}, {start, context}),
+    ?assertEqual(400, maps:get(test_code, Req)),
+    #{<<"orphaned_migration_ids">> := Ids} =
+        rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
+    ?assertEqual([rqm_util:format_migration_id(Id) || Id <- [Newer, Older]], Ids).
+
+%% The details read whether orphans can be detected before the record, so a
+%% migration that ends in between is not shown orphaned, and the list shows
+%% which are (#294).
+orphaned_detail_reads_status_first_test(_Config) ->
+    ok = meck:new(rqm, [passthrough, no_link]),
+    Id = real_id_migration('ends@host'),
+    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    cluster_healthy(true),
+    ok = meck:new(rqm_db, [passthrough, no_link]),
+    ok = meck:expect(rqm_db, get_queue_migration_status, fun(MigrationId) ->
+        %% The migration ends just after the status is read.
+        ok = meck:expect(rqm, status, 0, {ok, not_running}),
+        meck:passthrough([MigrationId])
+    end),
+    Context = #context{impl = {migration_id, Id}},
+    {Json, _, _} = rqm_mgmt:to_json(req, {status_detail, Context}),
+    ?assertMatch(
+        #{<<"migration">> := #{<<"orphaned">> := false}}, rabbit_json:decode(Json)
+    ),
+    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    {ListJson, _, _} = rqm_mgmt:to_json(req, {status_list, #context{}}),
+    #{<<"migrations">> := Listed} = rabbit_json:decode(ListJson),
+    ?assertMatch(
+        [#{<<"orphaned">> := true}],
+        [M || #{<<"id">> := MId} = M <- Listed, MId =:= rqm_util:format_migration_id(Id)]
+    ).
+
 %% A migration's details say whether it is left in_progress with no
 %% migration running, so the page offers Skip rather than waiting (#246).
 orphaned_migration_detail_test(_Config) ->
@@ -7572,6 +7629,15 @@ status_endpoint_marks_rollback_test(_Config) ->
     {ok, _} = rqm_db:create_migration(Interrupted, <<"/">>, os:timestamp(), false, 0, undefined),
     {ok, _} = rqm_db:update_migration_status(Interrupted, interrupted),
     ?assertMatch({200, #{<<"updated">> := true}}, Post(Interrupted, <<"rollback_skipped">>)),
+    %% One whose coordinator finished its interrupt keeps its outcome (#294).
+    Finished = {erlang:system_time(millisecond), 'finished@host'},
+    {ok, _} = rqm_db:create_migration(Finished, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:update_migration_completed(Finished, interrupted),
+    {409, #{<<"status">> := <<"interrupted">>, <<"reason">> := FinishedReason}} =
+        Post(Finished, <<"rollback_skipped">>),
+    ?assertNotEqual(nomatch, binary:match(FinishedReason, <<"finished the interrupt">>)),
+    ?assertEqual(interrupted, migration_status(Finished)),
+    ?assertMatch({200, #{<<"updated">> := true}}, Post(Finished, <<"rollback_completed">>)),
     Completed = {erlang:system_time(millisecond), 'completed@host'},
     {ok, _} = rqm_db:create_migration(Completed, <<"/">>, os:timestamp(), false, 0, undefined),
     {ok, _} = rqm_db:update_migration_status(Completed, completed),

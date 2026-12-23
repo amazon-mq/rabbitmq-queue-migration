@@ -2036,12 +2036,14 @@ format_orphaned_in_progress_error(Migrations) ->
         "~b earlier migration(s) did not finish, because their coordinator stopped: ~ts. "
         "Other nodes may still be migrating the queues they were given. Before starting "
         "another migration, mark each one rollback_skipped to keep the cluster as it is~ts. "
+        "A cluster just restored from a migration's snapshots comes back with that "
+        "migration's record unfinished: mark it rollback_completed. "
         "See Coordinator Stopped in the plugin's troubleshooting guide for what to check "
         "after marking it.",
         [
             length(Migrations),
             migration_names(Migrations),
-            rollback_pending_restore_advice(AnySnapshots)
+            orphaned_restore_advice(AnySnapshots)
         ]
     ).
 
@@ -2095,6 +2097,15 @@ rollback_pending_restore_advice(false) ->
     "";
 rollback_pending_restore_advice(true) ->
     ", or, for one with snapshots and only if no migration has completed since it failed, "
+    "restore the cluster from its snapshots and mark it rollback_completed. Restoring from a "
+    "migration's snapshots undoes every later migration".
+
+%% As rollback_pending_restore_advice/1, for a migration that stopped rather
+%% than failed (#294).
+orphaned_restore_advice(false) ->
+    "";
+orphaned_restore_advice(true) ->
+    ", or, for one with snapshots and only if no migration has completed since it stopped, "
     "restore the cluster from its snapshots and mark it rollback_completed. Restoring from a "
     "migration's snapshots undoes every later migration".
 
