@@ -7,8 +7,13 @@
 
 -export([
     add_temp_prefix/2,
-    remove_temp_prefix/2
+    remove_temp_prefix/2,
+    max_migratable_name_bytes/0
 ]).
+
+%% A shovel's queue names are limited to 255 bytes, as AMQP 0-9-1 queue names
+%% are.
+-define(MAX_SHOVEL_QUEUE_NAME_BYTES, 255).
 
 %% @doc Add temporary prefix to queue name using migration ID timestamp
 %% Creates name in format: tmp_<timestamp>_<original_name>
@@ -19,6 +24,14 @@ add_temp_prefix(OriginalName, {Timestamp, _Node}) when
 ->
     TimestampBin = integer_to_binary(Timestamp),
     <<"tmp_", TimestampBin/binary, "_", OriginalName/binary>>.
+
+%% @doc The longest queue name, in bytes, that can be migrated: a migration's
+%% shovels use the queue's temporary name, which add_temp_prefix/2 makes longer
+%% (#309).
+-spec max_migratable_name_bytes() -> non_neg_integer().
+max_migratable_name_bytes() ->
+    Prefix = add_temp_prefix(<<>>, {erlang:system_time(millisecond), node()}),
+    ?MAX_SHOVEL_QUEUE_NAME_BYTES - byte_size(Prefix).
 
 %% @doc Remove temporary prefix from queue name using migration ID timestamp
 %% Extracts original name by matching the exact timestamp prefix

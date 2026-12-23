@@ -35,7 +35,7 @@ curl -u guest:guest -X POST \
   http://localhost:15672/api/queue-migration/check/%2F
 ```
 
-Skip reasons in the response (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `quorum_length_limit`) are documented in [Skip Unsuitable Queues](SKIP_UNSUITABLE_QUEUES.md). A migration's status can also show `interrupted`, for the queues an interrupt left unmigrated; `/check` never reports it.
+Skip reasons in the response (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `quorum_length_limit`, `name_too_long`) are documented in [Skip Unsuitable Queues](SKIP_UNSUITABLE_QUEUES.md). A migration's status can also show `interrupted`, for the queues an interrupt left unmigrated; `/check` never reports it.
 
 ---
 

@@ -368,6 +368,7 @@
     failed_clear_after_failed_start_releases_shovel_lock_test/1,
     killed_caller_stops_shovel_call_test/1,
     shovel_uri_keeps_vhost_name_test/1,
+    prefetch_within_configured_maximum_test/1,
 
     % Eligible queue count tests
     eligible_count_dedupes_unsuitable_queues_test/1,
@@ -399,6 +400,7 @@
     compat_results_use_migration_set_test/1,
     compat_results_honour_queue_names_test/1,
     compat_issues_come_from_suitability_test/1,
+    compat_issues_include_long_name_test/1,
     compat_issues_honour_allow_message_ttl_test/1,
     compat_issues_include_unsynchronized_test/1,
     compat_results_convert_latin1_queue_name_test/1,
@@ -433,6 +435,8 @@
     suitability_ignores_queue_outside_queue_names_test/1,
     suitability_ignores_exclusive_queue_test/1,
     suitability_reports_named_unsuitable_queue_test/1,
+    suitability_reports_long_name_test/1,
+    longest_migratable_name_fits_shovel_test/1,
     synchronization_ignores_queue_outside_queue_names_test/1,
     synchronization_reports_named_unsynchronized_queue_test/1,
     leader_balance_reports_imbalanced_queues_test/1,
@@ -868,7 +872,8 @@ groups() ->
             failed_shovel_start_is_retried_test,
             failed_clear_after_failed_start_releases_shovel_lock_test,
             killed_caller_stops_shovel_call_test,
-            shovel_uri_keeps_vhost_name_test
+            shovel_uri_keeps_vhost_name_test,
+            prefetch_within_configured_maximum_test
         ]},
         {eligible_queue_count, [], [
             eligible_count_dedupes_unsuitable_queues_test,
@@ -894,6 +899,8 @@ groups() ->
             suitability_ignores_queue_outside_queue_names_test,
             suitability_ignores_exclusive_queue_test,
             suitability_reports_named_unsuitable_queue_test,
+            suitability_reports_long_name_test,
+            longest_migratable_name_fits_shovel_test,
             synchronization_ignores_queue_outside_queue_names_test,
             synchronization_reports_named_unsynchronized_queue_test,
             leader_balance_reports_imbalanced_queues_test,
@@ -917,6 +924,7 @@ groups() ->
             compat_results_use_migration_set_test,
             compat_results_honour_queue_names_test,
             compat_issues_come_from_suitability_test,
+            compat_issues_include_long_name_test,
             compat_issues_honour_allow_message_ttl_test,
             compat_issues_include_unsynchronized_test,
             compat_results_convert_latin1_queue_name_test,
@@ -3379,6 +3387,29 @@ killed_caller_stops_shovel_call_test(_Config) ->
 
 %% The shovel's URIs must name exactly the migration's vhost once the shovel
 %% plugin parses them, whatever characters the name holds.
+%% A shovel's prefetch is at least 1, since 0 means no limit, and never more
+%% than shovel_prefetch_count, however small that is set (#310).
+prefetch_within_configured_maximum_test(_Config) ->
+    App = rabbitmq_queue_migration,
+    Saved = application:get_env(App, shovel_prefetch_count),
+    Prefetch = fun(Count) ->
+        Def = rqm_shovel:build_definition(<<"q">>, <<"tmp_q">>, Count, <<"/">>),
+        proplists:get_value(<<"prefetch-count">>, Def)
+    end,
+    try
+        ok = application:set_env(App, shovel_prefetch_count, 1),
+        ?assertEqual([1, 1, 1, 1], [Prefetch(C) || C <- [0, 128, 129, 501]]),
+        ok = application:set_env(App, shovel_prefetch_count, 10),
+        ?assertEqual([1, 10, 5, 10], [Prefetch(C) || C <- [3, 128, 500, 501]]),
+        ok = application:set_env(App, shovel_prefetch_count, 128),
+        ?assertEqual([1, 32, 64, 128], [Prefetch(C) || C <- [3, 128, 500, 501]])
+    after
+        case Saved of
+            {ok, V} -> application:set_env(App, shovel_prefetch_count, V);
+            undefined -> application:unset_env(App, shovel_prefetch_count)
+        end
+    end.
+
 shovel_uri_keeps_vhost_name_test(_Config) ->
     VHosts = [
         <<"/">>,
@@ -3725,6 +3756,37 @@ suitability_reports_named_unsuitable_queue_test(_Config) ->
     ?assertEqual(
         [{<<"m.b">>, queue_expires}],
         [{R#resource.name, Reason} || #unsuitable_queue{resource = R, reason = Reason} <- Issues]
+    ).
+
+%% A queue whose temporary name would be too long for its shovel is unsuitable,
+%% rather than failing at shovel creation (#309). The longest name that fits is
+%% suitable.
+suitability_reports_long_name_test(_Config) ->
+    Max = rqm_queue_naming:max_migratable_name_bytes(),
+    Fits = <<"m.", (binary:copy(<<"a">>, Max - 2))/binary>>,
+    TooLong = <<"m.", (binary:copy(<<"b">>, Max - 1))/binary>>,
+    mock_classic_queues([scope_queue(Fits, #{}), scope_queue(TooLong, #{})]),
+    {error, {unsuitable_queues, #{problematic_queues := Issues}}} =
+        rqm_checks:check_queue_suitability(<<"/">>, #{}),
+    ?assertEqual(
+        [{TooLong, name_too_long, #{name_bytes => Max + 1, max_name_bytes => Max}}],
+        [
+            {R#resource.name, Reason, Details}
+         || #unsuitable_queue{resource = R, reason = Reason, details = Details} <- Issues
+        ]
+    ).
+
+%% The temporary name of the longest migratable name is as long as a shovel's
+%% queue name can be, and the shovel's validation accepts it (#309).
+longest_migratable_name_fits_shovel_test(_Config) ->
+    Max = rqm_queue_naming:max_migratable_name_bytes(),
+    Name = binary:copy(<<"a">>, Max),
+    TempName = rqm_queue_naming:add_temp_prefix(Name, {erlang:system_time(millisecond), node()}),
+    ?assertEqual(255, byte_size(TempName)),
+    ?assertEqual(ok, rabbit_parameter_validation:amqp091_queue_name(<<"dest-queue">>, TempName)),
+    ?assertMatch(
+        {error, _, _},
+        rabbit_parameter_validation:amqp091_queue_name(<<"dest-queue">>, <<TempName/binary, "a">>)
     ).
 
 synchronization_ignores_queue_outside_queue_names_test(_Config) ->
@@ -4146,6 +4208,13 @@ compat_issues_come_from_suitability_test(_Config) ->
         [{<<"m.dlx">>, [unsuitable_overflow]}, {<<"m.two">>, [message_ttl, queue_expires]}],
         compat_issue_types(Results)
     ).
+
+%% A queue whose name is too long to migrate is listed with that reason (#309).
+compat_issues_include_long_name_test(_Config) ->
+    TooLong = <<"m.", (binary:copy(<<"a">>, rqm_queue_naming:max_migratable_name_bytes()))/binary>>,
+    mock_classic_queues([scope_queue(<<"m.ok">>, #{}), scope_queue(TooLong, #{})]),
+    {<<"/">>, Results, _} = rqm_compat_checker:check_vhost(<<"/">>, unsuitable_only, #{}),
+    ?assertEqual([{TooLong, [name_too_long]}], compat_issue_types(Results)).
 
 compat_issues_honour_allow_message_ttl_test(_Config) ->
     mock_classic_queues([

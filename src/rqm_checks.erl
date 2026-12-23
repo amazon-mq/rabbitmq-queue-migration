@@ -1498,9 +1498,12 @@ collect_all_suitability_issues(Queues, Opts) ->
     % Check for a length limit that only the quorum queue would get (#427)
     QuorumLengthLimitIssues = collect_quorum_length_limit_issues(Queues),
 
+    NameLengthIssues = collect_name_length_issues(Queues),
+
     % Combine all issues. The queue count limit applies to the run, not to
     % each queue: see check_queue_count/3.
-    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ QuorumLengthLimitIssues.
+    RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ QuorumLengthLimitIssues ++
+        NameLengthIssues.
 
 %% @doc Collect reject-publish-dlx issues from queues
 -spec collect_reject_publish_dlx_issues([amqqueue:amqqueue()]) -> list().
@@ -1578,6 +1581,29 @@ collect_message_ttl_issues(Queues) ->
                             has_ttl_arg => HasTtlArg,
                             has_ttl_policy => HasTtlPolicy
                         }
+                    }};
+                false ->
+                    false
+            end
+        end,
+        Queues
+    ).
+
+%% @doc Collect name length issues from queues
+%% A queue whose temporary name is too long for a shovel cannot be migrated:
+%% its shovel would be refused after the temporary queue was declared (#309).
+-spec collect_name_length_issues([amqqueue:amqqueue()]) -> list().
+collect_name_length_issues(Queues) ->
+    Max = rqm_queue_naming:max_migratable_name_bytes(),
+    lists:filtermap(
+        fun(Queue) ->
+            #resource{name = Name} = Resource = amqqueue:get_name(Queue),
+            case byte_size(Name) > Max of
+                true ->
+                    {true, #unsuitable_queue{
+                        resource = Resource,
+                        reason = name_too_long,
+                        details = #{name_bytes => byte_size(Name), max_name_bytes => Max}
                     }};
                 false ->
                     false
