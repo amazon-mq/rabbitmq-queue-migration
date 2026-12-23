@@ -279,7 +279,7 @@ message_ttl_opts(OptsMap) ->
     message_ttl_opts(maps:get(allow_message_ttl, OptsMap, false), OptsMap).
 
 message_ttl_opts(true, _OptsMap) ->
-    {true, 100.0};
+    {true, ?MAX_TOLERANCE_PERCENT};
 message_ttl_opts(false, OptsMap) ->
     {false, maps:get(tolerance, OptsMap, undefined)}.
 

@@ -19,19 +19,19 @@
 
 %% Maximum worker pool size (1-32)
 {mapping, "queue_migration.worker_pool_max", "rabbitmq_queue_migration.worker_pool_max",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
 
 %% Maximum queues per migration
 {mapping, "queue_migration.max_queues_for_migration", "rabbitmq_queue_migration.max_queues_for_migration",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
 
 %% Maximum migration duration in milliseconds
 {mapping, "queue_migration.max_migration_duration_ms", "rabbitmq_queue_migration.max_migration_duration_ms",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
 
 %% Minimum free disk space buffer in bytes
 {mapping, "queue_migration.min_disk_space_buffer", "rabbitmq_queue_migration.min_disk_space_buffer",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
 
 %% Peak disk usage multiplier for migration estimation (default 2.0)
 {mapping, "queue_migration.disk_usage_peak_multiplier", "rabbitmq_queue_migration.disk_usage_peak_multiplier",
@@ -39,7 +39,7 @@
 
 %% Maximum memory usage percentage (1-100)
 {mapping, "queue_migration.max_memory_usage_percent", "rabbitmq_queue_migration.max_memory_usage_percent",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.
 
 %% Message count over-delivery tolerance percentage (0.0-100.0)
 {mapping, "queue_migration.message_count_over_tolerance_percent", "rabbitmq_queue_migration.message_count_over_tolerance_percent",
@@ -51,4 +51,4 @@
 
 %% Shovel prefetch count
 {mapping, "queue_migration.shovel_prefetch_count", "rabbitmq_queue_migration.shovel_prefetch_count",
-    [{datatype, integer}, {validators, ["non_negative_integer"]}]}.
+    [{datatype, integer}, {validators, ["non_zero_positive_integer"]}]}.

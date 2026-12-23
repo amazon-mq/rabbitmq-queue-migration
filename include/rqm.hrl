@@ -10,6 +10,9 @@
 %% Message count verification configuration
 -define(DEFAULT_MESSAGE_COUNT_OVER_TOLERANCE_PERCENT, 5.0).
 -define(DEFAULT_MESSAGE_COUNT_UNDER_TOLERANCE_PERCENT, 0.0).
+%% The range every tolerance percentage must be in.
+-define(MIN_TOLERANCE_PERCENT, 0.0).
+-define(MAX_TOLERANCE_PERCENT, 100.0).
 
 %% Shovel configuration
 -define(DEFAULT_SHOVEL_PREFETCH_COUNT, 128).
@@ -24,11 +27,11 @@
 %% Progress update configuration
 -define(DEFAULT_PROGRESS_UPDATE_FREQUENCY, 10).
 
-%% Rollback configuration
--define(DEFAULT_ROLLBACK_ON_ERROR, true).
-
 %% Snapshot cleanup configuration
 -define(DEFAULT_CLEANUP_SNAPSHOTS_ON_SUCCESS, true).
+
+%% Snapshot mode configuration
+-define(DEFAULT_SNAPSHOT_MODE, ebs).
 
 %% Queue leader balance configuration
 -define(MAX_IMBALANCE_RATIO, 1.6).

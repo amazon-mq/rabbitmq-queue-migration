@@ -14,6 +14,8 @@ queue_migration.worker_pool_max = 24
 queue_migration.shovel_prefetch_count = 256
 ```
 
+The integer settings `worker_pool_max`, `max_queues_for_migration`, `max_migration_duration_ms`, `min_disk_space_buffer`, `max_memory_usage_percent` and `shovel_prefetch_count` must be 1 or more. RabbitMQ refuses to start with a value of 0.
+
 ---
 
 ## Worker Pool Configuration

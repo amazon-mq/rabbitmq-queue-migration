@@ -131,11 +131,17 @@ worker_pool_name() ->
 -spec worker_pool_max() -> pos_integer().
 worker_pool_max() ->
     case application:get_env(rabbitmq_queue_migration, worker_pool_max) of
-        {ok, Value} when is_integer(Value), Value >= 1, Value =< ?DEFAULT_WORKER_POOL_MAX ->
-            Value;
-        _ ->
+        {ok, Value} ->
+            case valid_worker_pool_max(Value) of
+                true -> Value;
+                false -> ?DEFAULT_WORKER_POOL_MAX
+            end;
+        undefined ->
             ?DEFAULT_WORKER_POOL_MAX
     end.
+
+valid_worker_pool_max(Value) ->
+    is_integer(Value) andalso Value >= 1 andalso Value =< ?DEFAULT_WORKER_POOL_MAX.
 
 %% @doc Calculate the worker pool size based on available schedulers
 -spec calculate_worker_pool_size() -> pos_integer().
@@ -165,11 +171,17 @@ queue_migration_timeout_ms() ->
 -spec progress_update_frequency() -> pos_integer().
 progress_update_frequency() ->
     case application:get_env(rabbitmq_queue_migration, progress_update_frequency) of
-        {ok, Value} when is_integer(Value), Value >= 1, Value =< 4096 ->
-            Value;
-        _ ->
+        {ok, Value} ->
+            case valid_progress_update_frequency(Value) of
+                true -> Value;
+                false -> ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
+            end;
+        undefined ->
             ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
     end.
+
+valid_progress_update_frequency(Value) ->
+    is_integer(Value) andalso Value >= 1 andalso Value =< 4096.
 
 %%----------------------------------------------------------------------------
 %% Message count verification configuration
@@ -178,22 +190,33 @@ progress_update_frequency() ->
 %% @doc Get the message count over-delivery tolerance percentage
 -spec message_count_over_tolerance_percent() -> float().
 message_count_over_tolerance_percent() ->
-    case application:get_env(rabbitmq_queue_migration, message_count_over_tolerance_percent) of
-        {ok, Value} when is_number(Value), Value >= 0.0, Value =< 100.0 ->
-            float(Value);
-        _ ->
-            ?DEFAULT_MESSAGE_COUNT_OVER_TOLERANCE_PERCENT
-    end.
+    tolerance_percent(
+        message_count_over_tolerance_percent, ?DEFAULT_MESSAGE_COUNT_OVER_TOLERANCE_PERCENT
+    ).
 
 %% @doc Get the message count under-delivery tolerance percentage
 -spec message_count_under_tolerance_percent() -> float().
 message_count_under_tolerance_percent() ->
-    case application:get_env(rabbitmq_queue_migration, message_count_under_tolerance_percent) of
-        {ok, Value} when is_number(Value), Value >= 0.0, Value =< 100.0 ->
-            float(Value);
-        _ ->
-            ?DEFAULT_MESSAGE_COUNT_UNDER_TOLERANCE_PERCENT
+    tolerance_percent(
+        message_count_under_tolerance_percent, ?DEFAULT_MESSAGE_COUNT_UNDER_TOLERANCE_PERCENT
+    ).
+
+tolerance_percent(Key, Default) ->
+    case application:get_env(rabbitmq_queue_migration, Key) of
+        {ok, Value} ->
+            case valid_tolerance_percent(Value) of
+                true -> float(Value);
+                false -> Default
+            end;
+        undefined ->
+            Default
     end.
+
+%% Whether a value is a valid tolerance percentage.
+-spec valid_tolerance_percent(term()) -> boolean().
+valid_tolerance_percent(Value) ->
+    is_number(Value) andalso Value >= ?MIN_TOLERANCE_PERCENT andalso
+        Value =< ?MAX_TOLERANCE_PERCENT.
 
 %%----------------------------------------------------------------------------
 %% Shovel configuration
@@ -255,19 +278,20 @@ setup_progress_update_frequency() ->
                 progress_update_frequency,
                 ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
             );
-        {ok, Value} when is_integer(Value), Value >= 1, Value =< 4096 ->
-            ok;
-        {ok, _} ->
-            ?LOG_WARNING(
-                "rqm: invalid progress_update_frequency value, using default ~p",
-                [?DEFAULT_PROGRESS_UPDATE_FREQUENCY]
-            ),
-            ok = application:set_env(
-                rabbitmq_queue_migration,
+        {ok, Value} ->
+            setup_checked(
                 progress_update_frequency,
+                valid_progress_update_frequency(Value),
                 ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
             )
     end.
+
+%% Keep a valid configured value, or warn and set the default.
+setup_checked(_Key, true, _Default) ->
+    ok;
+setup_checked(Key, false, Default) ->
+    ?LOG_WARNING("rqm: invalid ~p value, using default ~p", [Key, Default]),
+    ok = application:set_env(rabbitmq_queue_migration, Key, Default).
 
 %% @doc Setup and validate worker_pool_max configuration
 -spec setup_worker_pool_max() -> ok.
@@ -279,29 +303,20 @@ setup_worker_pool_max() ->
                 worker_pool_max,
                 ?DEFAULT_WORKER_POOL_MAX
             );
-        {ok, Value} when is_integer(Value), Value >= 1, Value =< ?DEFAULT_WORKER_POOL_MAX ->
-            ok;
-        {ok, _} ->
-            ?LOG_WARNING(
-                "rqm: invalid worker_pool_max value, using default ~p",
-                [?DEFAULT_WORKER_POOL_MAX]
-            ),
-            ok = application:set_env(
-                rabbitmq_queue_migration,
-                worker_pool_max,
-                ?DEFAULT_WORKER_POOL_MAX
+        {ok, Value} ->
+            setup_checked(
+                worker_pool_max, valid_worker_pool_max(Value), ?DEFAULT_WORKER_POOL_MAX
             )
     end.
 
 %% @doc Get snapshot mode configuration (tar, ebs, or none)
 -spec snapshot_mode() -> tar | ebs | none.
 snapshot_mode() ->
-    case application:get_env(rabbitmq_queue_migration, snapshot_mode, ebs) of
+    case application:get_env(rabbitmq_queue_migration, snapshot_mode, ?DEFAULT_SNAPSHOT_MODE) of
         tar -> tar;
         ebs -> ebs;
         none -> none;
-        % Default to ebs for invalid values
-        _ -> ebs
+        _ -> ?DEFAULT_SNAPSHOT_MODE
     end.
 
 %% @doc Get RabbitMQ EBS data volume device
