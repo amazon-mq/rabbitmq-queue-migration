@@ -80,6 +80,7 @@
     maybe_set_default_queue_type/3,
     get_queue_migrate_lock/1,
     start_node_watch/2,
+    pre_migration_preparation/4,
     spawn_dispatch/3,
     stop_node_watch/1,
     collect_remaining_preparation/5,
