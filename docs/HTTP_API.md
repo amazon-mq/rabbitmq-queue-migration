@@ -337,7 +337,9 @@ Insufficient disk space:
 ```json
 {
   "error": "bad_request",
-  "reason": "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB"
+  "reason": "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB. Free up disk space before migration.",
+  "required_free_mb": 5000,
+  "available_for_migration_mb": 2000
 }
 ```
 
@@ -345,7 +347,7 @@ Queue leaders imbalanced:
 ```json
 {
   "error": "bad_request",
-  "reason": "Queue leaders are imbalanced. Re-balance queue leaders before migration."
+  "reason": "Queue leaders are not balanced across 3 cluster nodes (min: 10 queues, max: 40 queues per node, ratio: 4.00, threshold: 1.60). Rebalance queue leaders before migration to ensure optimal performance."
 }
 ```
 
@@ -1140,7 +1142,7 @@ When some named queues are unsuitable and the others are not mirrored classic qu
 ```json
 {
   "error": "bad_request",
-  "reason": "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB",
+  "reason": "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB. Free up disk space before migration.",
   "required_free_mb": 5000,
   "available_for_migration_mb": 2000
 }

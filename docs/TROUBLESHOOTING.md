@@ -582,7 +582,7 @@ Two things to expect from the new start:
   curl -sS --fail -u guest:guest http://localhost:15672/api/queue-migration/status/<migration_id> |
     jq -c '[.queues[] | select(any((.skip_reasons // [])[]; . == "interrupted")) | .resource.name]'
   ```
-- **It must pass the leader balance check.** When 10 or more queues remain, the start checks that their leaders are balanced across the nodes, and the queues an interrupt leaves behind often are not. A start refused with `400` and `Queue leaders are imbalanced` needs the leaders re-balanced:
+- **It must pass the leader balance check.** When 10 or more queues remain, the start checks that their leaders are balanced across the nodes, and the queues an interrupt leaves behind often are not. A start refused with `400` and `Queue leaders are not balanced` needs the leaders re-balanced:
   1. Confirm every mirror is synchronized first (`rabbitmqctl list_queues -p <vhost> name slave_pids synchronised_slave_pids`). A leader moved onto an unsynchronized mirror loses the messages that mirror lacks.
   2. Re-balance with an anchored pattern that matches the decoded vhost name, for example `rabbitmq-queues rebalance classic --vhost-pattern '^/$'`. An unanchored `'/'` matches every vhost whose name contains a slash.
   3. The moved queues come back with unsynchronized mirrors, which the start refuses (or skips, with `skip_unsuitable_queues`). Run `rabbitmqctl sync_queue -p <vhost> <queue>` on each moved queue that holds messages (see [Unsynchronized Mirrored Queues](#4-unsynchronized-mirrored-queues)), then run the script again.

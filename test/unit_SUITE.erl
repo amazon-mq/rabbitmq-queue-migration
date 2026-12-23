@@ -417,6 +417,7 @@
     check_all_converts_latin1_vhost_name_test/1,
     start_unsynchronized_converts_latin1_queue_name_test/1,
     start_formatted_errors_give_readable_reason_test/1,
+    chain_failures_keep_details_and_text_test/1,
     status_converts_latin1_vhost_name_test/1,
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
@@ -958,6 +959,7 @@ groups() ->
             check_all_converts_latin1_vhost_name_test,
             start_unsynchronized_converts_latin1_queue_name_test,
             start_formatted_errors_give_readable_reason_test,
+            chain_failures_keep_details_and_text_test,
             status_converts_latin1_vhost_name_test,
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
@@ -4411,7 +4413,10 @@ start_formatted_errors_give_readable_reason_test(_Config) ->
         {snapshot_in_progress, #{
             snapshot_id => "snap-1", volume_id => "vol-1", state => "pending", node => 'a@host'
         }},
-        {plugin_not_ready_on_nodes, [{'a@host', starting}]}
+        {plugin_not_ready_on_nodes, [{'a@host', starting}]},
+        {queue_leaders_imbalanced, imbalance_details()},
+        {insufficient_disk_space, #{required_free_mb => 5000, available_for_migration_mb => 2000}},
+        {unsynchronized_queues, [<<"q1">>]}
     ],
     ok = meck:new(rqm, [passthrough, no_link]),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
@@ -4430,6 +4435,66 @@ start_formatted_errors_give_readable_reason_test(_Config) ->
         end,
         Errors
     ).
+
+%% A start refused for imbalanced leaders or too little disk space keeps the
+%% check's details, and the start's 400, /check and the log give the same text
+%% (#176).
+chain_failures_keep_details_and_text_test(_Config) ->
+    Details = imbalance_details(),
+    Disk = #{required_free_mb => 5000, available_for_migration_mb => 2000},
+    Cases = [
+        {check_leader_balance, 2, {error, {imbalanced, Details}},
+            {error, {queue_leaders_imbalanced, Details}}},
+        {check_disk_space, 3, {error, {insufficient_disk_space, Disk}},
+            {error, {insufficient_disk_space, Disk}}}
+    ],
+    mock_validation_chain(),
+    lists:foreach(
+        fun({Check, Arity, CheckResult, Expected}) ->
+            ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
+            ok = meck:expect(rqm_checks, check_disk_space, 3, {ok, sufficient}),
+            ok = meck:expect(rqm_checks, Check, Arity, CheckResult),
+            Logs = capture_log_messages(fun() ->
+                ?assertEqual(Expected, rqm:validate_migration(#{vhost => <<"/">>}))
+            end),
+            Text = rqm_checks:format_validation_error(Expected),
+            ?assert(
+                lists:member(
+                    unicode:characters_to_binary(["rqm: stopping migration: ", Text]),
+                    [unicode:characters_to_binary(L) || L <- Logs]
+                ),
+                {Check, Logs}
+            )
+        end,
+        Cases
+    ),
+    ?assertMatch(
+        <<
+            "Queue leaders are not balanced across 2 cluster nodes (min: 1 queues, "
+            "max: 11 queues per node, ratio: 11.00, threshold: 1.60).",
+            _/binary
+        >>,
+        rqm_checks:format_validation_error({error, {queue_leaders_imbalanced, Details}})
+    ),
+    ?assertEqual(
+        <<
+            "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB. "
+            "Free up disk space before migration."
+        >>,
+        rqm_checks:format_validation_error({error, {insufficient_disk_space, Disk}})
+    ).
+
+%% The check_leader_balance/2 details for eleven leaders on one node and one
+%% on another.
+imbalance_details() ->
+    #{
+        total_queues => 12,
+        node_count => 2,
+        min_queues_per_node => 1,
+        max_queues_per_node => 11,
+        imbalance_ratio => 11.0,
+        max_allowed_ratio => 1.6
+    }.
 
 %% /check/all checks every vhost only when no vhost is named all; otherwise
 %% it checks that vhost, so its results match what a start on it would do

@@ -307,12 +307,10 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 )
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, queue_leaders_imbalanced} ->
-            Message =
-                <<"Queue leaders are imbalanced. Re-balance queue leaders before migration.">>,
+        {error, {queue_leaders_imbalanced, _}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => Message
+                reason => rqm_checks:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {insufficient_disk_space, #{reason := Reason}}} = Error when
@@ -323,19 +321,12 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 reason => rqm_checks:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {insufficient_disk_space, Details}} ->
-            RequiredMB = maps:get(required_free_mb, Details, 0),
-            AvailableMB = maps:get(available_for_migration_mb, Details, 0),
-            Message = rqm_util:unicode_format(
-                "Insufficient disk space for migration. Required: ~pMB, Available: ~pMB", [
-                    RequiredMB, AvailableMB
-                ]
-            ),
+        {error, {insufficient_disk_space, Details}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => Message,
-                required_free_mb => RequiredMB,
-                available_for_migration_mb => AvailableMB
+                reason => rqm_checks:format_validation_error(Error),
+                required_free_mb => maps:get(required_free_mb, Details, 0),
+                available_for_migration_mb => maps:get(available_for_migration_mb, Details, 0)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {no_eligible_queues, Details}} = Error ->
@@ -369,16 +360,10 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 not_found => NotFound
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {unsynchronized_queues, QueueNames}} ->
-            Message = rqm_util:unicode_format(
-                "~p queue(s) have mirrors that are not synchronized. Wait for them to "
-                "synchronize, synchronize them with 'rabbitmqctl sync_queue', "
-                "or start with skip_unsuitable_queues to skip them.",
-                [length(QueueNames)]
-            ),
+        {error, {unsynchronized_queues, QueueNames}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => Message,
+                reason => rqm_checks:format_validation_error(Error),
                 unsynchronized_queues => [json_text(Name) || Name <- QueueNames]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});

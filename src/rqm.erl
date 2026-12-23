@@ -375,12 +375,10 @@ handle_check_relaxed_checks_setting({error, disabled}, _Opts) ->
 
 handle_check_leader_balance({ok, balanced}, Opts) ->
     pre_migration_validation(queue_synchronization, Opts);
-handle_check_leader_balance({error, {imbalanced, _}}, _Opts) ->
-    ?LOG_ERROR(
-        "rqm: stopping migration due to imbalanced queue leaders. "
-        "Re-balance queue leaders before migration."
-    ),
-    {error, queue_leaders_imbalanced}.
+handle_check_leader_balance({error, {imbalanced, Details}}, _Opts) ->
+    Error = {error, {queue_leaders_imbalanced, Details}},
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_queue_synchronization(ok, Opts) ->
     pre_migration_validation(queue_suitability, Opts);
@@ -433,15 +431,9 @@ handle_check_disk_space(
 ) when Reason =:= disk_space_unknown; Reason =:= queue_size_unknown ->
     ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
     Error;
-handle_check_disk_space({error, {insufficient_disk_space, Details}}, _Opts) ->
-    RequiredMB = maps:get(required_free_mb, Details, 0),
-    AvailableMB = maps:get(available_for_migration_mb, Details, 0),
-    ?LOG_ERROR(
-        "rqm: stopping migration due to insufficient disk space. "
-        "Required: ~pMB, Available: ~pMB. Free up disk space before migration.",
-        [RequiredMB, AvailableMB]
-    ),
-    {error, {insufficient_disk_space, Details}}.
+handle_check_disk_space({error, {insufficient_disk_space, _}} = Error, _Opts) ->
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    Error.
 
 handle_check_active_alarms(ok, Opts) ->
     pre_migration_validation(memory_usage, Opts);
