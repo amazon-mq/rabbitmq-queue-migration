@@ -70,17 +70,8 @@ public class PublishingThread implements Runnable {
 
   private void initializeConnection() throws IOException, java.util.concurrent.TimeoutException {
     AmqpEndpoint amqp = config.getAmqpEndpoint(connectionIndex);
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(amqp.getHostname());
-    factory.setPort(amqp.getPort());
-    factory.setUsername(amqp.getUsername());
-    factory.setPassword(amqp.getPassword());
-    factory.setVirtualHost(amqp.getVirtualHost());
+    ConnectionFactory factory = config.amqpConnectionFactory(amqp, amqp.getVirtualHost());
     factory.setConnectionTimeout(10000);
-
-    if (config.isLoadBalancerMode()) {
-      factory.useSslProtocol(config.getSslContext());
-    }
 
     connection = factory.newConnection("publishing-thread-" + connectionIndex);
     channel = connection.createChannel();

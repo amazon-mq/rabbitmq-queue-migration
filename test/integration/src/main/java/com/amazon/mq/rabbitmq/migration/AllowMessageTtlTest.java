@@ -159,15 +159,7 @@ public class AllowMessageTtlTest {
   private static void publishExpiringMessages(TestConfiguration config, String queue)
       throws Exception {
     AmqpEndpoint endpoint = config.getAmqpEndpoint(0);
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(endpoint.getHostname());
-    factory.setPort(endpoint.getPort());
-    factory.setUsername(endpoint.getUsername());
-    factory.setPassword(endpoint.getPassword());
-    factory.setVirtualHost(endpoint.getVirtualHost());
-    if (config.isLoadBalancerMode()) {
-      factory.useSslProtocol(config.getSslContext());
-    }
+    ConnectionFactory factory = config.amqpConnectionFactory(endpoint, endpoint.getVirtualHost());
     AMQP.BasicProperties properties =
         new AMQP.BasicProperties.Builder().deliveryMode(2).expiration(EXPIRING_MESSAGE_TTL).build();
     byte[] body = "expiring".getBytes(StandardCharsets.UTF_8);
