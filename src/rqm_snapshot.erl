@@ -127,7 +127,9 @@ check_snapshot_permitted() ->
 
 check_snapshot_permitted(ebs) ->
     dry_run_result(dry_run_snapshot());
-check_snapshot_permitted(_SnapshotMode) ->
+check_snapshot_permitted(tar) ->
+    ok;
+check_snapshot_permitted(none) ->
     ok.
 
 dry_run_snapshot() ->
@@ -253,7 +255,7 @@ describe_snapshots(VolumeId) ->
     Path =
         "/?Action=DescribeSnapshots"
         "&Filter.1.Name=volume-id&Filter.1.Value.1=" ++ VolumeId ++
-            "&Version=2016-11-15",
+            ?EC2_VERSION_PARAM,
     case rabbitmq_aws:api_get_request("ec2", Path) of
         {ok, Response} -> parse_snapshots_response(Response);
         {error, Reason} -> {error, Reason}

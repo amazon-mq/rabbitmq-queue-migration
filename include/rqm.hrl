@@ -27,6 +27,9 @@
 %% Progress update configuration
 -define(DEFAULT_PROGRESS_UPDATE_FREQUENCY, 10).
 
+%% The EC2 API version of every EC2 request
+-define(EC2_VERSION_PARAM, "&Version=2016-11-15").
+
 %% Snapshot cleanup configuration
 -define(DEFAULT_CLEANUP_SNAPSHOTS_ON_SUCCESS, true).
 
