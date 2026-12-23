@@ -119,7 +119,7 @@
     pending_snapshot_of_other_mode_kept_test/1,
     kept_prep_snapshot_handed_to_cleanup_test/1,
     node_snapshot_shapes_test/1,
-    no_snapshot_entries_in_none_mode_test/1,
+    none_mode_snapshot_entries_test/1,
     interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
     classic_limit_covers_quorum_limit_test/1,
@@ -726,7 +726,7 @@ groups() ->
             pending_snapshot_of_other_mode_kept_test,
             pending_note_not_removed_fails_test,
             node_snapshot_shapes_test,
-            no_snapshot_entries_in_none_mode_test,
+            none_mode_snapshot_entries_test,
             interrupted_skip_reason_is_a_list_test
         ]},
         {failure_reporting, [], [
@@ -12500,26 +12500,32 @@ check_shares_timed_out_queues_with_disk_check_test(_Config) ->
     ).
 
 %% One decoder reads a node's snapshot state for both cleanup and the
-%% migration record: an EBS snapshot and a tar archive are three-tuples, and
-%% snapshot mode none, no snapshot and an unknown shape hold none (#166).
+%% migration record: an EBS snapshot and a tar archive are three-tuples,
+%% snapshot mode none is its placeholder entry, and no snapshot or an
+%% unknown shape is none (#166).
 node_snapshot_shapes_test(_Config) ->
     Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
     Tar = {<<"/tmp/a/n.tar.gz">>, <<"/tmp/a/">>, <<"host">>},
     ?assertEqual(Ebs, rqm:node_snapshot(#{ebs_snapshot_state => Ebs})),
     ?assertEqual(Tar, rqm:node_snapshot(#{ebs_snapshot_state => Tar})),
-    ?assertEqual(none, rqm:node_snapshot(#{ebs_snapshot_state => <<"none">>})),
+    ?assertEqual(
+        {<<"none">>, <<"none">>, <<>>}, rqm:node_snapshot(#{ebs_snapshot_state => <<"none">>})
+    ),
     ?assertEqual(none, rqm:node_snapshot(#{})),
-    ?assertEqual(none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, <<"vol-1">>}})).
+    ?assertEqual(none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, <<"vol-1">>}})),
+    ?assertEqual(
+        none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, undefined, <<"i-1">>}})
+    ).
 
-%% In snapshot mode none, the migration record lists no snapshots, rather
-%% than a "none" entry for each node (#166).
-no_snapshot_entries_in_none_mode_test(_Config) ->
+%% In snapshot mode none, the migration record lists the placeholder entry
+%% for each node, as before, so that it shows that queue work may have
+%% started (#166).
+none_mode_snapshot_entries_test(_Config) ->
     Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
     ?assertEqual(
-        [],
+        [{'a@host', <<"none">>, <<"none">>, <<>>}],
         rqm:extract_snapshots_from_preparation_state(#{
-            'a@host' => #{ebs_snapshot_state => <<"none">>},
-            'b@host' => #{ebs_snapshot_state => <<"none">>}
+            'a@host' => #{ebs_snapshot_state => <<"none">>}
         })
     ),
     ?assertEqual(

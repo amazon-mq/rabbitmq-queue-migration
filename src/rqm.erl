@@ -1392,7 +1392,8 @@ preparation_snapshot_ids(PreparationState) ->
         Id
      || {_Node, Id, _Volume, _Instance} <- extract_snapshots_from_preparation_state(
             PreparationState
-        )
+        ),
+        Id =/= <<"none">>
     ].
 
 %% Called on each node that prepared, by clean_up_preparation_snapshots/1.
@@ -1679,16 +1680,22 @@ cleanup_node_snapshots(NodePreparationState) ->
 
 %% The snapshot a node's preparation state holds, as rqm_snapshot:create_snapshot/1
 %% returned it: an EBS snapshot's id, volume and instance, or a tar archive's
-%% path, directory and host. none if the node took none, as in snapshot mode
-%% none, which returns the placeholder <<"none">>.
--spec node_snapshot(map()) -> none | {binary(), term(), term()}.
+%% path, directory and host; none if the node took none. Snapshot mode none
+%% returns the placeholder <<"none">>, which is kept as the entry
+%% {<<"none">>, <<"none">>, <<>>}: the migration record lists it like a
+%% snapshot, so that the record shows that queue work may have started
+%% (rqm_prep_snapshots:queue_work_may_have_started/1), and the readers of
+%% the record skip it as a snapshot to restore from.
+-spec node_snapshot(map()) -> none | {binary(), binary(), binary()}.
 node_snapshot(NodeState) ->
     case maps:get(ebs_snapshot_state, NodeState, undefined) of
         undefined ->
             none;
         <<"none">> ->
-            none;
-        {SnapshotId, _VolumeId, _InstanceId} = Snapshot when is_binary(SnapshotId) ->
+            {<<"none">>, <<"none">>, <<>>};
+        {SnapshotId, VolumeId, _InstanceId} = Snapshot when
+            is_binary(SnapshotId) andalso is_binary(VolumeId)
+        ->
             Snapshot;
         Other ->
             ?LOG_WARNING("rqm: unexpected snapshot state format: ~p", [Other]),
@@ -4021,7 +4028,7 @@ create_skipped_queue_records(MigrationId, UnsuitableQueues) ->
     ).
 
 %% @doc Extract snapshot information from preparation state
--spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), string(), string()}].
+-spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), binary(), binary()}].
 extract_snapshots_from_preparation_state(PreparationState) ->
     maps:fold(fun extract_node_snapshots/3, [], PreparationState).
 
