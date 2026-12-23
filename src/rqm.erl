@@ -1050,7 +1050,7 @@ collect_preparation_results(Gatherer, Count, Lock, Acc) ->
     end.
 
 %% Returns once the cleanup has taken the migration lock, or failed to, or,
-%% when no node can still report, has decided not to: this process releases
+%% when it waits for no node, has decided not to: this process releases
 %% its own hold when the failure reaches it.
 start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
     %% The gatherer is linked to this process, which may not exit normally.
@@ -1059,8 +1059,8 @@ start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
     Ref = make_ref(),
     _ = spawn(fun() ->
         %% The lock is held only so that a late node's listeners can be
-        %% resumed; with no node left to report, there is none.
-        Held = (Count > 0 orelse Down =/= []) andalso take_cleanup_lock(Lock),
+        %% resumed; with no node left to wait for, there is none.
+        Held = Count > 0 andalso take_cleanup_lock(Lock),
         Self ! {Ref, cleanup_started},
         %% The migration's own node watch stops when the failure reaches it.
         %% A node that goes down while the cleanup waits for it must still be
@@ -1129,10 +1129,7 @@ resume_late_preparation_listeners(PreparedLater) ->
                 ?MODULE,
                 resume_preparation_listeners,
                 [PreparedLater],
-                %% Not bounded: a resume that outlived the call would go on
-                %% after the lock is released, and could reopen listeners a
-                %% later migration suspended. A node that goes down ends it.
-                infinity
+                ?PREPARATION_CLEANUP_TIMEOUT_MS
             ),
             lists:foreach(
                 fun

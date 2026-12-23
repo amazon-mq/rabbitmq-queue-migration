@@ -8410,7 +8410,17 @@ cleanup_takes_no_lock_when_nothing_pending_test(_Config) ->
                 collect_preparation([{error, ?PREPARATION_ERROR}])
             )
         end),
-        ?assertEqual([], [M || M <- Logged, string:find(M, "could not take") =/= nomatch])
+        ?assertEqual([], [M || M <- Logged, string:find(M, "could not take") =/= nomatch]),
+        %% Nor when the last node still to report went down: it is not
+        %% waited for.
+        Lost = 'rqm_lost_node@nowhere',
+        LoggedLost = capture_log_messages(fun() ->
+            ?assertEqual(
+                {error, {migration_preparation, {node_down, Lost}}},
+                collect_preparation([{error, {node_down, Lost}}])
+            )
+        end),
+        ?assertEqual([], [M || M <- LoggedLost, string:find(M, "could not take") =/= nomatch])
     after
         exit(Holder, kill)
     end.
