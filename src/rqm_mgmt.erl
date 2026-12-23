@@ -785,9 +785,12 @@ parse_queue_names(Json, Opts) ->
 
 parse_tolerance(Json, Opts) ->
     case maps:get(<<"tolerance">>, Json, undefined) of
-        undefined -> {ok, Opts};
-        V when is_number(V), V >= 0.0, V =< 100.0 -> {ok, Opts#{tolerance => float(V)}};
-        _ -> invalid_option(<<"tolerance">>, <<"must be a number between 0.0 and 100.0">>)
+        undefined ->
+            {ok, Opts};
+        V when is_number(V), V >= ?MIN_TOLERANCE_PERCENT, V =< ?MAX_TOLERANCE_PERCENT ->
+            {ok, Opts#{tolerance => float(V)}};
+        _ ->
+            invalid_option(<<"tolerance">>, <<"must be a number between 0.0 and 100.0">>)
     end.
 
 parse_allow_message_ttl(Json, Opts) ->
