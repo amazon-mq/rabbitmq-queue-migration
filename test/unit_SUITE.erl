@@ -451,6 +451,8 @@
     shovel_stop_after_supervisor_shutdown_test/1,
     shovel_stop_timeout_not_retried_test/1,
     failed_clear_stops_shovel_without_parameter_test/1,
+    cleanup_survives_failed_lookup_test/1,
+    completed_after_budget_survives_mnesia_fault_test/1,
     unanswered_shovel_supervisor_skipped_test/1,
     failed_tar_removes_partial_archive_test/1,
     crashed_child_reports_once_test/1,
@@ -989,6 +991,8 @@ groups() ->
             shovel_stop_after_supervisor_shutdown_test,
             shovel_stop_timeout_not_retried_test,
             failed_clear_stops_shovel_without_parameter_test,
+            cleanup_survives_failed_lookup_test,
+            completed_after_budget_survives_mnesia_fault_test,
             unanswered_shovel_supervisor_skipped_test,
             failed_tar_removes_partial_archive_test,
             crashed_child_reports_once_test,
@@ -5156,7 +5160,9 @@ shovel_wait_takes_what_is_left_of_budget_test(_Config) ->
     Elapsed = erlang:monotonic_time(millisecond) - Started,
     ?assertMatch({error, {shovel_timeout, 10, #{src_count := 5}}}, Result),
     ?assert(Elapsed >= 1500),
-    ?assert(Elapsed < 5000).
+    ?assert(Elapsed < 5000),
+    %% Each reading writes the destination's count as progress (#269).
+    ?assert(meck:called(rqm_db, update_queue_status_progress, ['_', {1, node()}, 5])).
 
 %% A transfer that is complete when its wait starts completes, even with
 %% none of the budget left (#181).
@@ -5166,11 +5172,11 @@ completed_shovel_wait_ok_after_budget_test(_Config) ->
 
 mock_shovel_wait(SrcCount, DestCount) ->
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, get_message_count, fun(Q) ->
-        case amqqueue:get_name(Q) of
-            #resource{name = <<"q">>} -> {ok, SrcCount};
-            #resource{name = <<"tmp_q">>} -> {ok, DestCount}
-        end
+    %% Given a queue, or, for the progress write, a queue's name.
+    ok = meck:expect(rqm_db, get_message_count, fun
+        (#resource{name = <<"q">>}) -> {ok, SrcCount};
+        (#resource{name = <<"tmp_q">>}) -> {ok, DestCount};
+        (Q) -> rqm_db:get_message_count(amqqueue:get_name(Q))
     end),
     ok = meck:expect(rqm_db, update_queue_status_progress, 3, {ok, in_progress}),
     ok = meck:new(rqm_config, [passthrough, no_link]),
@@ -5426,6 +5432,40 @@ unanswered_shovel_supervisor_skipped_test(_Config) ->
     ok = meck:expect(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1, ok),
     ?assertEqual(ok, from_other_process(fun() -> rqm_shovel:stop_if_running(<<"/">>, <<"s">>) end)),
     ?assertEqual(0, meck:num_calls(rabbit_shovel_dyn_worker_sup_sup, stop_child, 1)).
+
+%% cleanup/2 runs in after clauses, so a lookup that raises is logged, not
+%% raised, and the clear is still tried (#269).
+cleanup_survives_failed_lookup_test(_Config) ->
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, fun(_, _, _) ->
+        exit({aborted, mnesia_fault})
+    end),
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, ok),
+    ?assertEqual(ok, rqm_shovel:cleanup(<<"s">>, <<"/">>)),
+    ?assert(
+        meck:called(rabbit_runtime_parameters, clear, [<<"/">>, <<"shovel">>, <<"s">>, '_'])
+    ).
+
+%% A Mnesia fault while checking for a late completion does not crash the
+%% worker (#269). If the status cannot be read, the timeout is reported, whose
+%% handling clears the queue's shovels; once it reads completed, the queue is
+%% reported completed even if writing it again fails.
+completed_after_budget_survives_mnesia_fault_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Timeout = {error, Resource, timeout},
+    ok = meck:new(rqm_db, [no_link]),
+    ok = meck:expect(rqm_db, get_queue_status, fun(_, _) -> exit({aborted, mnesia_fault}) end),
+    ?assertEqual(Timeout, rqm:completed_after_budget(Timeout, Resource, {1, node()})),
+    ok = meck:expect(
+        rqm_db, get_queue_status, 2, {ok, #queue_migration_status{status = completed}}
+    ),
+    ok = meck:expect(rqm_db, update_queue_status_completed, fun(_, _) ->
+        exit({aborted, mnesia_fault})
+    end),
+    ?assertEqual(
+        {ok, Resource, rabbit_misc:rs(Resource)},
+        rqm:completed_after_budget(Timeout, Resource, {1, node()})
+    ).
 
 %% A clear that deletes the parameter and then fails to stop the shovel
 %% leaves it running with no parameter; cleanup then stops it (#214).

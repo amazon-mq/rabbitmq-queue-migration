@@ -811,7 +811,7 @@ vm_memory_high_watermark.relative = 0.6
 **What Happens:**
 - Migration status set to `rollback_pending`. It stays there until you mark it `rollback_completed` (after a restore) or `rollback_skipped` (after recovering in place), and until then no other migration can start and `GET /api/queue-migration/rollback-pending` keeps returning it with its snapshot list
 - Failed queue marked with error details
-- A failed queue's migration shovels are normally deleted, but one can be left behind (see [Recovering a Failed Queue](#recovering-a-failed-queue)). The cleanup can finish shortly after the status changes, and the migration keeps its lock until it has (wait for `not_running`)
+- A failed queue's migration shovels are normally deleted, but one can be left behind (see [Recovering a Failed Queue](#recovering-a-failed-queue)). The cleanup can finish shortly after the status changes, and the migration keeps its lock until it has (wait for `not_running`). A clear that takes longer than 10 minutes for a phase is left to finish on its own, so the lock can be released while one still runs; check `GET /api/shovels` before recovering the queue
 - Listeners are resumed when the migration ends, so clients reconnect and carry on. The snapshots are kept
 - Queues that completed are quorum queues. A failed queue is left part-way
 
