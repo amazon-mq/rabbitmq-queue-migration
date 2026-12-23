@@ -1,13 +1,18 @@
 package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
+import com.rabbitmq.client.Connection;
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.BindingInfo;
 import com.rabbitmq.http.client.domain.Definitions;
 import com.rabbitmq.http.client.domain.ExchangeInfo;
 import com.rabbitmq.http.client.domain.QueueInfo;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -212,6 +217,9 @@ public class EndToEndMigrationTest {
     boolean migrationFound = false;
     int interruptedStableCount = 0;
     int lastCompletedQueues = -1;
+    // True when the check is skipped; false until the check has seen the listeners suspended.
+    boolean listenersSuspended = !shouldVerifyListeners() || config.isLoadBalancerMode();
+    boolean listenersChecked = false;
 
     while (true) {
       checkCount++;
@@ -244,8 +252,9 @@ public class EndToEndMigrationTest {
         }
 
         // Perform listener verification during active migration (only once)
-        if (migration.isInProgress() && checkCount == 1) {
-          verifyListenerStateDuringMigration(config);
+        if (migration.isInProgress() && !listenersChecked) {
+          listenersChecked = true;
+          listenersSuspended = verifyListenerStateDuringMigration(config, migrationClient);
         }
 
         // Check if migration is complete
@@ -259,7 +268,8 @@ public class EndToEndMigrationTest {
               migration.getTotalQueues(),
               migration.getProgressPercentage());
 
-          verifyListenersRestored(config);
+          failUnlessListenersVerified(
+              listenersChecked, listenersSuspended, verifyListenersRestored(config));
           return migration;
         } else if (migration.isFailed()) {
           logger.error("❌ Migration failed!");
@@ -277,7 +287,8 @@ public class EndToEndMigrationTest {
                   "Final result: {}/{} queues migrated before interrupt",
                   migration.getCompletedQueues(),
                   migration.getTotalQueues());
-              verifyListenersRestored(config);
+              failUnlessListenersVerified(
+                  listenersChecked, listenersSuspended, verifyListenersRestored(config));
               return migration;
             }
           } else {
@@ -309,45 +320,61 @@ public class EndToEndMigrationTest {
     }
   }
 
-  private static void verifyListenerStateDuringMigration(TestConfiguration config) {
+  /** A failed listener check fails the run once the migration has ended, as other checks do. */
+  private static void failUnlessListenersVerified(
+      boolean checked, boolean suspended, boolean restored) {
+    if (!checked && !suspended) {
+      logger.error("❌ The migration was never seen in progress, so its listeners were not checked");
+    }
+    if (!suspended || !restored) {
+      throw new RuntimeException("Listener verification failed");
+    }
+  }
+
+  /**
+   * While the migration is in progress, every node must stop accepting AMQP connections and the
+   * HTTP API must stay available. Each node is checked until it has been seen suspended, for as
+   * long as the migration is in progress.
+   */
+  private static boolean verifyListenerStateDuringMigration(
+      TestConfiguration config, QueueMigrationClient migrationClient) throws Exception {
     // Skip verification for t3.micro equivalent (too fast)
     if (!shouldVerifyListeners()) {
       logger.info("Skipping listener verification for small configuration (migration too fast)");
-      return;
+      return true;
     }
 
     // Skip AMQP listener verification in load balancer mode - cannot verify individual node states
     if (config.isLoadBalancerMode()) {
       logger.info("Skipping AMQP listener verification in load balancer mode");
-      return;
+      return true;
     }
 
     logger.info("Performing listener state verification during migration...");
 
     boolean httpAvailable = checkHttpApiAvailable(config);
-    boolean amqpSuspended = checkAmqpListenersSuspended(config);
+    boolean amqpSuspended = waitForAmqpListenersSuspended(config, migrationClient);
 
-    // Report results
     if (httpAvailable && amqpSuspended) {
       logger.info("✅ Listener state verification passed: HTTP available, AMQP suspended");
-    } else if (httpAvailable && !amqpSuspended) {
-      logger.warn(
-          "⚠️ Partial verification: HTTP available, but AMQP not suspended (migration may be too"
-              + " fast)");
-    } else {
-      logger.error("❌ Listener state verification failed");
+      return true;
     }
+    logger.error(
+        "❌ Listener state verification failed: HTTP available {}, AMQP suspended {}",
+        httpAvailable,
+        amqpSuspended);
+    return false;
   }
 
-  private static void verifyListenersRestored(TestConfiguration config) {
+  private static boolean verifyListenersRestored(TestConfiguration config) {
     if (!shouldVerifyListeners()) {
-      return;
+      return true;
     }
 
     // Skip AMQP listener verification in load balancer mode - cannot verify individual node states
     if (config.isLoadBalancerMode()) {
       logger.info("Skipping AMQP listener restoration verification in load balancer mode");
-      return;
+      return true;
     }
 
     logger.info("Verifying that listeners are restored after migration...");
@@ -356,17 +383,18 @@ public class EndToEndMigrationTest {
       // Wait for HTTP API to be restored (with timeout)
       if (!waitForHttpApiRestoration(config, 30)) {
         logger.error("❌ HTTP API did not restore within 30 seconds after migration");
-        return;
+        return false;
       }
 
       // Wait for AMQP listeners to be restored (with timeout)
       if (!waitForAmqpListenersRestoration(config, 30)) {
         logger.error("❌ AMQP listeners did not restore within 30 seconds after migration");
-        return;
+        return false;
       }
-
+      return true;
     } catch (Exception e) {
-      logger.warn("Listener restoration verification failed: {}", e.getMessage());
+      logger.error("❌ Listener restoration verification failed: {}", e.getMessage());
+      return false;
     }
   }
 
@@ -443,73 +471,75 @@ public class EndToEndMigrationTest {
     }
   }
 
-  /** Check if AMQP listeners are suspended (not accepting connections) */
-  private static boolean checkAmqpListenersSuspended(TestConfiguration config) {
+  /**
+   * Poll every node until each has refused an AMQP connection at least once. Returns false if the
+   * migration stops being in progress first.
+   */
+  private static boolean waitForAmqpListenersSuspended(
+      TestConfiguration config, QueueMigrationClient migrationClient) throws Exception {
     logger.info("Checking if AMQP listeners are suspended across all nodes...");
 
     int nodeCount = config.getNodeCount();
-    boolean allSuspended = true;
-
-    for (int i = 0; i < nodeCount; i++) {
-      AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
-      logger.debug(
-          "Checking AMQP listener suspension on {}:{}", endpoint.getHostname(), endpoint.getPort());
-
-      boolean nodeSuspended = false;
-
-      // Retry up to 3 times to detect non-listening port
-      for (int attempt = 1; attempt <= 3; attempt++) {
-        try {
-          // Try to connect to AMQP port - this should fail if listeners are suspended
-          java.net.Socket socket = new java.net.Socket();
-          socket.connect(
-              new java.net.InetSocketAddress(endpoint.getHostname(), endpoint.getPort()), 1000);
-          socket.close();
-
-          logger.debug(
-              "Attempt {}/3: AMQP listener on {}:{} is accepting connections",
-              attempt,
+    Set<Integer> suspended = new HashSet<>();
+    while (true) {
+      for (int i = 0; i < nodeCount; i++) {
+        AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
+        if (!suspended.contains(i) && !acceptsAmqpConnection(config, endpoint)) {
+          logger.info(
+              "✅ AMQP listener on {}:{} is properly suspended",
               endpoint.getHostname(),
               endpoint.getPort());
-
-          if (attempt < 3) {
-            // Sleep before retry
-            Thread.sleep(1000);
-          }
-
-        } catch (Exception e) {
-          logger.debug(
-              "Attempt {}/3: AMQP listener on {}:{} is not accepting connections: {}",
-              attempt,
-              endpoint.getHostname(),
-              endpoint.getPort(),
-              e.getMessage());
-          nodeSuspended = true;
-          break; // Connection failed, listener is suspended
+          suspended.add(i);
         }
       }
+      if (suspended.size() == nodeCount) {
+        logger.info("✅ All AMQP listeners are properly suspended across {} nodes", nodeCount);
+        return true;
+      }
+      QueueMigrationClient.MigrationStatusResponse status = migrationClient.getMigrationStatus();
+      if (!status.hasMigration() || !status.getMigrationInfo().isInProgress()) {
+        logger.error(
+            "❌ The migration ended while the AMQP listeners of nodes {} accepted connections",
+            notIn(suspended, nodeCount));
+        return false;
+      }
+      Thread.sleep(250);
+    }
+  }
 
-      if (nodeSuspended) {
-        logger.info(
-            "✅ AMQP listener on {}:{} is properly suspended",
-            endpoint.getHostname(),
-            endpoint.getPort());
-      } else {
-        logger.warn(
-            "⚠️ AMQP listener on {}:{} is still accepting connections after 3 attempts",
-            endpoint.getHostname(),
-            endpoint.getPort());
-        allSuspended = false;
+  private static List<Integer> notIn(Set<Integer> nodes, int nodeCount) {
+    List<Integer> others = new ArrayList<>();
+    for (int i = 0; i < nodeCount; i++) {
+      if (!nodes.contains(i)) {
+        others.add(i);
       }
     }
+    return others;
+  }
 
-    if (allSuspended) {
-      logger.info("✅ All AMQP listeners are properly suspended across {} nodes", nodeCount);
-    } else {
-      logger.warn("⚠️ Not all AMQP listeners are suspended");
+  /**
+   * Opens and closes an AMQP connection. A TCP connection is not enough: a published Docker port
+   * accepts one even while the node's listener is suspended.
+   */
+  private static boolean acceptsAmqpConnection(TestConfiguration config, AmqpEndpoint endpoint) {
+    ConnectionFactory factory = new ConnectionFactory();
+    factory.setHost(endpoint.getHostname());
+    factory.setPort(endpoint.getPort());
+    factory.setUsername(endpoint.getUsername());
+    factory.setPassword(endpoint.getPassword());
+    factory.setVirtualHost(config.getVirtualHost());
+    factory.setConnectionTimeout(1000);
+    factory.setHandshakeTimeout(2000);
+    try (Connection connection = factory.newConnection("end-to-end-listener-check")) {
+      return true;
+    } catch (Exception e) {
+      logger.debug(
+          "AMQP listener on {}:{} is not accepting connections: {}",
+          endpoint.getHostname(),
+          endpoint.getPort(),
+          e.getMessage());
+      return false;
     }
-
-    return allSuspended;
   }
 
   /** Check if AMQP listeners are restored (accepting connections) */
@@ -521,24 +551,16 @@ public class EndToEndMigrationTest {
 
     for (int i = 0; i < nodeCount; i++) {
       AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
-      try {
-        // Try to connect to AMQP port - this should succeed if listeners are restored
-        java.net.Socket socket = new java.net.Socket();
-        socket.connect(
-            new java.net.InetSocketAddress(endpoint.getHostname(), endpoint.getPort()), 1000);
-        socket.close();
-
+      if (acceptsAmqpConnection(config, endpoint)) {
         logger.info(
             "✅ AMQP listener on {}:{} is restored and accepting connections",
             endpoint.getHostname(),
             endpoint.getPort());
-
-      } catch (Exception e) {
+      } else {
         logger.warn(
-            "❌ AMQP listener on {}:{} connection failed: {}",
+            "❌ AMQP listener on {}:{} is not accepting connections",
             endpoint.getHostname(),
-            endpoint.getPort(),
-            e.getMessage());
+            endpoint.getPort());
         allRestored = false;
       }
     }

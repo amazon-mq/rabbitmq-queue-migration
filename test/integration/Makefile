@@ -72,10 +72,30 @@ integration-unsynchronized-queue: package
 		--hostname=localhost \
 		--port=15672
 
+# The test's too_many_queues phase needs max_queues_for_migration set on the
+# cluster. It is set on every node first, and unset afterwards whether or not
+# the test passes.
+SCOPE_MAX_QUEUES := 3
+SET_SCOPE_MAX_QUEUES := application:set_env(rabbitmq_queue_migration, max_queues_for_migration, $(SCOPE_MAX_QUEUES)).
+UNSET_SCOPE_MAX_QUEUES := application:unset_env(rabbitmq_queue_migration, max_queues_for_migration).
+
+# Evaluates the Erlang expression on every node of the Docker cluster.
+define eval-on-every-node
+for node in rmq0 rmq1 rmq2; do \
+	docker compose --file '$(CURDIR)/docker/docker-compose.yml' exec -T "$$node" \
+		rabbitmqctl eval '$(1)' || exit 1; \
+done
+endef
+
 integration-migration-scope: package
+	$(call eval-on-every-node,$(SET_SCOPE_MAX_QUEUES))
 	java -jar $(JAR) migration-scope-test \
+		--max-queues-for-migration=$(SCOPE_MAX_QUEUES) \
 		--hostname=localhost \
-		--port=15672
+		--port=15672; \
+	status=$$?; \
+	$(call eval-on-every-node,$(UNSET_SCOPE_MAX_QUEUES)); \
+	exit $$status
 
 integration-batch: package
 	java -jar $(JAR) batch-test \

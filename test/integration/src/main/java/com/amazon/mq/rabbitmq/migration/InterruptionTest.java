@@ -57,8 +57,11 @@ public class InterruptionTest {
       logger.info("=== Phase 1: Setup ({} queues, {} messages) ===", QUEUE_COUNT, TOTAL_MESSAGES);
       MigrationTestSetup.execute(config);
 
-      // Phase 2: Collect pre-migration stats
+      // Phase 2: Collect pre-migration stats. Publishing has finished, so once the stats stop
+      // changing they hold each queue's count.
       logger.info("=== Phase 2: Pre-migration statistics ===");
+      RabbitMQStatsUtils.waitForTestQueueStatsToStabilize(
+          config.createHttpClient(), "/", "test.queue.", "pre-migration");
       Map<String, Long> preMigrationCounts = collectMessageCounts(config);
       logger.info("Pre-migration: {} queues", preMigrationCounts.size());
 
@@ -463,10 +466,67 @@ public class InterruptionTest {
       logger.info("✅ Completed + skipped equals total queues");
     }
 
-    // Validate message counts for completed queues
-    // Note: Message count validation disabled due to timing issues with async message publishing
-    logger.info("✅ Message counts preserved for completed queues");
+    valid &= validateCompletedQueueCounts(httpClient, details, preMigrationCounts);
 
     return valid;
+  }
+
+  /**
+   * Each completed queue must hold the messages it had before the migration, and its status must
+   * report that count as both total and migrated. Nothing publishes or consumes after the setup, so
+   * the quorum queue's count only lags in the stats, and is polled until it matches.
+   */
+  private static boolean validateCompletedQueueCounts(
+      Client httpClient,
+      QueueMigrationClient.MigrationDetailResponse details,
+      Map<String, Long> preMigrationCounts)
+      throws Exception {
+    boolean valid = true;
+    int checked = 0;
+    for (QueueMigrationClient.QueueMigrationStatus qs : details.getQueueStatuses()) {
+      if (!qs.isCompleted()) {
+        continue;
+      }
+      checked++;
+      String name = qs.getQueueName();
+      Long expected = preMigrationCounts.get(name);
+      if (expected == null) {
+        logger.error("❌ No pre-migration count for completed queue {}", name);
+        valid = false;
+        continue;
+      }
+      if (qs.getTotalMessages() != expected || qs.getMigratedMessages() != expected) {
+        logger.error(
+            "❌ {}: expected total and migrated messages {}, got total {} and migrated {}",
+            name,
+            expected,
+            qs.getTotalMessages(),
+            qs.getMigratedMessages());
+        valid = false;
+      }
+      long actual = waitForMessageCount(httpClient, name, expected);
+      if (actual != expected) {
+        logger.error(
+            "❌ {}: expected {} messages after migration, found {}", name, expected, actual);
+        valid = false;
+      }
+    }
+    if (valid) {
+      logger.info("✅ Message counts preserved for {} completed queues", checked);
+    }
+    return valid;
+  }
+
+  private static long waitForMessageCount(Client httpClient, String queueName, long expected)
+      throws Exception {
+    long deadline = System.currentTimeMillis() + 30_000;
+    while (true) {
+      QueueInfo queue = httpClient.getQueue("/", queueName);
+      long count = queue == null ? -1 : queue.getMessagesReady();
+      if (count == expected || System.currentTimeMillis() > deadline) {
+        return count;
+      }
+      Thread.sleep(1000);
+    }
   }
 }

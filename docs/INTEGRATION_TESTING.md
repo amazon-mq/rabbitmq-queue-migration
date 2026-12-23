@@ -266,9 +266,9 @@ Error: no configuration file provided
 
 ## Reproducing message expiry during migration (manual)
 
-The `allow_message_ttl` automated tests deliberately cover only the deterministic behaviors (a `message_ttl` queue is blocked without the flag and migrates with it, the migrated queue retains `x-message-ttl`, the option forces `tolerance` to 100%, and invalid option values are rejected). They do **not** assert the case where messages actually expire mid-migration and the forced tolerance forgives the resulting count difference, because making messages expire inside the short migration window is timing-dependent and would produce a flaky test.
+The `allow_message_ttl` automated tests cover the deterministic behaviors (a `message_ttl` queue is blocked without the flag and migrates with it, the migrated queue retains `x-message-ttl`, the option forces `tolerance` to 100%, and invalid option values are rejected). `allow-message-ttl-test` also checks one queue whose messages expire: it publishes messages with a short per-message TTL behind that queue's messages and lets them expire before the migration starts. A classic queue drops expired messages only once they reach its head, so the queue's `total_messages` still counts them, and its `migrated_messages` is lower. The test does **not** make messages expire inside the migration window itself, because that is timing-dependent and would produce a flaky test.
 
-That lossy path has been verified manually using the integration harness. To reproduce it, publish many messages with a per-message TTL short enough that a portion expires during the publish-plus-migration window:
+That path has been verified manually using the integration harness. To reproduce it, publish many messages with a per-message TTL short enough that a portion expires during the publish-plus-migration window:
 
 ```bash
 java -jar target/migration-test-setup-1.0.0.jar end-to-end \
