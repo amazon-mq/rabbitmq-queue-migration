@@ -40,28 +40,6 @@ dispatcher_add(function(sammy) {
         return false;
     });
 
-    sammy.put('#/queue-migration/start', function() {
-        var self = this;
-
-        // Build request body with options
-        var requestBody = {};
-        if (self.params.skip_unsuitable_queues === 'on') {
-            requestBody.skip_unsuitable_queues = true;
-        }
-
-        // Use rqm_with_req for async requests with init-state-aware error handling
-        rqm_with_req('POST', '/queue-migration/start/' + encodeURIComponent(self.params.vhost), JSON.stringify(requestBody), function(resp) {
-            // Success callback - migration started successfully
-            $('#start-migration-section').hide();
-            $('#migration-started-message').show();
-            // Give the backend time to create migration record before refreshing
-            setTimeout(function() {
-                update();
-            }, 3000); // 3 second delay
-        });
-
-        return false;
-    });
 });
 
 NAVIGATION['Admin'][0]['Queue Migration'] = ['#/queue-migration/status', "monitoring"];
@@ -483,11 +461,20 @@ function fmt_queue_status(status) {
     }
 }
 
-function fmt_progress_bar(completed, total) {
-    if (total === 0) return '<div class="progress-bar"><div class="progress" style="width: 0%"></div></div> 0%';
-
-    var percent = Math.round((completed / total) * 100);
+// The progress_percentage the API returns.
+function fmt_progress_bar(percent) {
     return '<div class="progress-bar"><div class="progress" style="width: ' + percent + '%"></div></div> ' + percent + '%';
+}
+
+// The plugin version, linked to its release when it is a release tag.
+function fmt_rqm_version(version) {
+    if (!version) return '';
+    if (/^\d+\.\d+\.\d+$/.test(version)) {
+        return '&nbsp;|&nbsp; <a rel="noopener noreferrer" href="https://github.com/amazon-mq/rabbitmq-queue-migration/releases/tag/' +
+            fmt_string(version) + '" target="_blank">Version ' + fmt_string(version) + ' ↗</a>';
+    }
+    return '&nbsp;|&nbsp; <span title="This build was not produced from a release tag">Version ' +
+        fmt_string(version) + ' (dev build)</span>';
 }
 
 function fmt_queue_resource(resource) {
@@ -550,27 +537,15 @@ function fmt_compatibility_status(compatible) {
 
 function fmt_issue_type(type) {
     var typeMap = {
-        'exclusive': 'Exclusive Queue',
-        'unsupported_argument': 'Unsupported Argument',
-        'max_priority': 'Priority Queue',
-        'lazy_mode': 'Lazy Mode',
-        'overflow_behavior': 'Overflow Behavior',
         'unsuitable_overflow': 'Unsuitable Overflow',
         'unsynchronized': 'Unsynchronized Mirrors',
         'queue_expires': 'Queue Expiry',
         'message_ttl': 'Message TTL',
         'quorum_length_limit': 'Quorum Queue Length Limit',
         'name_too_long': 'Name Too Long',
-        'too_many_queues': 'Too Many Queues',
         'interrupted': 'Interrupted'
     };
     return typeMap[type] || type;
-}
-
-function fmt_system_check_status(status) {
-    return status === 'passed' ?
-        '<span class="status-green">✓ Passed</span>' :
-        '<span class="status-red">✗ Failed</span>';
 }
 
 function toggle_issue_details(queueName) {
