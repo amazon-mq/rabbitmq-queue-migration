@@ -123,6 +123,13 @@
     temporary_queue_limit_unsuitable_test/1,
     operator_policy_limit_unsuitable_test/1,
     quorum_length_limit_issue_message_test/1,
+    over_quorum_max_length_unsuitable_test/1,
+    over_quorum_max_length_bytes_unsuitable_test/1,
+    over_temporary_queue_limit_unsuitable_test/1,
+    no_quorum_limit_queue_not_asked_test/1,
+    unanswered_queue_not_over_limit_test/1,
+    over_quorum_length_limit_issue_message_test/1,
+    over_limit_after_preparation_fails_migration_test/1,
     every_protocol_closed_and_waited_for_test/1,
     mqtt_connections_missed_by_collector_closed_test/1,
     mqtt_connections_missed_by_raising_collector_closed_test/1,
@@ -947,6 +954,12 @@ groups() ->
             temporary_queue_limit_unsuitable_test,
             operator_policy_limit_unsuitable_test,
             quorum_length_limit_issue_message_test,
+            over_quorum_max_length_unsuitable_test,
+            over_quorum_max_length_bytes_unsuitable_test,
+            over_temporary_queue_limit_unsuitable_test,
+            no_quorum_limit_queue_not_asked_test,
+            unanswered_queue_not_over_limit_test,
+            over_quorum_length_limit_issue_message_test,
             migration_queues_excludes_unmigratable_queues_test,
             migration_queues_filters_by_queue_names_test,
             migration_eligibility_reasons_test,
@@ -1142,6 +1155,7 @@ groups() ->
             count_update_waits_for_other_writer_test,
             snapshots_update_keeps_status_test,
             rollback_pending_failure_returns_error_test,
+            over_limit_after_preparation_fails_migration_test,
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
             migration_record_keeps_existing_migration_test,
@@ -8119,6 +8133,33 @@ rollback_pending_failure_returns_error_test(_Config) ->
         M#queue_migration.error
     ).
 
+%% A queue over its quorum queue's length limit once preparation has closed
+%% client connections fails the migration before any queue work (#436).
+over_limit_after_preparation_fails_migration_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Queue = counted_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}], 6, 10),
+    mock_classic_queues([Queue]),
+    %% Preparation starts one gatherer, and the queue work two more.
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    Id = {erlang:system_time(), node()},
+    Opts0 = eligible_count_opts(undefined, []),
+    Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
+    ?assertMatch(
+        {error, {error, {queues_over_quorum_length_limit, [_]}}},
+        rqm:start_with_lock({?MODULE, self()}, [], Opts)
+    ),
+    ?assertEqual(1, meck:num_calls(rqm_gatherer, start_link, [])),
+    {ok, M} = rqm_db:get_migration(Id),
+    ?assertEqual(failed, M#queue_migration.status),
+    ?assertEqual(
+        <<
+            "1 queue(s) hold more messages than their quorum queue's length limit once "
+            "client connections are closed: queue 'q1' in vhost '/'. No queue was migrated. "
+            "Run the compatibility check, then start the migration again."
+        >>,
+        M#queue_migration.error
+    ).
+
 %% A queue name need not be valid UTF-8, and its status record outlives the
 %% queue, so the status of its migration must still encode (#131). Valid
 %% UTF-8 names are kept as they are.
@@ -10499,6 +10540,8 @@ rollback_hint_only_after_queue_migration_failure_test(_Config) ->
         }}
     end),
     ok = meck:expect(rqm_db, update_migration_failed, fun(_, _) -> {ok, failed} end),
+    %% No queues for the length limit check after preparation (#436).
+    mock_classic_queues([]),
     Opts0 = eligible_count_opts(undefined, []),
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
     %% Preparation starts the first gatherer and the queue migration step the
@@ -12203,3 +12246,103 @@ quorum_length_limit_issue_message_test(_Config) ->
     mock_classic_queues([limited_queue(<<"q1">>, [])]),
     {<<"/">>, [{_, {unsuitable, Issues}}], _} = rqm_compat_checker:check_vhost(<<"/">>),
     ?assertMatch([{quorum_length_limit, _}], Issues).
+
+%% =============================================================================
+%% More messages than the quorum queue's length limit (#436)
+%% =============================================================================
+
+%% Answers a classic queue's info call with these counts, until killed.
+answer_queue_counts(Messages, Bytes) ->
+    receive
+        {'$gen_call', From, {info, _Items}} ->
+            gen:reply(From, {ok, [{messages, Messages}, {message_bytes, Bytes}]}),
+            answer_queue_counts(Messages, Bytes)
+    end.
+
+%% A reject-publish classic queue with these arguments, whose process answers
+%% with these counts.
+counted_queue(Name, Args, Messages, Bytes) ->
+    Pid = spawn_link(fun() -> answer_queue_counts(Messages, Bytes) end),
+    Queue = limited_queue(Name, [{<<"x-overflow">>, longstr, <<"reject-publish">>} | Args]),
+    amqqueue:set_pid(Queue, Pid).
+
+over_limit_issues(Queue) ->
+    mock_classic_queues([Queue]),
+    case rqm_checks:check_queue_suitability(<<"/">>, #{}) of
+        ok ->
+            [];
+        {error, {unsuitable_queues, #{problematic_queues := Issues}}} ->
+            [D || #unsuitable_queue{reason = over_quorum_length_limit, details = D} <- Issues]
+    end.
+
+%% A reject-publish queue can hold more messages than its own limit, which
+%% the quorum queue keeps; one that holds no more is suitable.
+over_quorum_max_length_unsuitable_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Args = [{<<"x-max-length">>, long, 5}],
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length">>, value => 5, current => 6}]}],
+        over_limit_issues(counted_queue(<<"q1">>, Args, 6, 10))
+    ),
+    meck:unload(),
+    ?assertEqual([], over_limit_issues(counted_queue(<<"q1">>, Args, 5, 10))).
+
+%% The byte limit, here the lower of the argument and the quorum queue's
+%% policy.
+over_quorum_max_length_bytes_unsuitable_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(
+                <<"qq">>, <<"^q">>, <<"quorum_queues">>, -1, [{<<"max-length-bytes">>, 300}]
+            )
+        ],
+        []
+    ),
+    Args = [{<<"x-max-length-bytes">>, long, 100}],
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length-bytes">>, value => 100, current => 150}]}],
+        over_limit_issues(counted_queue(<<"q1">>, Args, 1, 150))
+    ),
+    meck:unload(),
+    ?assertEqual([], over_limit_issues(counted_queue(<<"q1">>, Args, 1, 100))).
+
+%% The temporary quorum queue's limit counts, the lower one if both get one.
+over_temporary_queue_limit_unsuitable_test(_Config) ->
+    set_test_policies(
+        [
+            ha_test_policy(),
+            test_policy(<<"tmp">>, <<"^tmp_">>, <<"quorum_queues">>, 0, [{<<"max-length">>, 3}])
+        ],
+        []
+    ),
+    ?assertEqual(
+        [#{limits => [#{limit => <<"max-length">>, value => 3, current => 4}]}],
+        over_limit_issues(counted_queue(<<"q1">>, [{<<"x-max-length">>, long, 10}], 4, 10))
+    ).
+
+%% A queue whose quorum queue gets no limit is not asked for its counts.
+no_quorum_limit_queue_not_asked_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    Queue = amqqueue:set_pid(limited_queue(<<"q1">>, []), self()),
+    ?assertEqual([], over_limit_issues(Queue)),
+    receive
+        {'$gen_call', _, {info, _}} = Call -> ct:fail({queue_asked, Call})
+    after 0 -> ok
+    end.
+
+%% A queue that cannot be asked is left to the disk check.
+unanswered_queue_not_over_limit_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    {Pid, MRef} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', MRef, process, Pid, _} -> ok
+    end,
+    Queue = amqqueue:set_pid(limited_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}]), Pid),
+    ?assertEqual([], over_limit_issues(Queue)).
+
+over_quorum_length_limit_issue_message_test(_Config) ->
+    set_test_policies([ha_test_policy()], []),
+    mock_classic_queues([counted_queue(<<"q1">>, [{<<"x-max-length">>, long, 5}], 6, 10)]),
+    {<<"/">>, [{_, {unsuitable, Issues}}], _} = rqm_compat_checker:check_vhost(<<"/">>),
+    ?assertMatch([{over_quorum_length_limit, _}], Issues).

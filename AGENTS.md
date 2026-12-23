@@ -769,7 +769,7 @@ Performance varies significantly based on:
 
 ### Skip Unsuitable Queues Feature
 - **Skip Mode**: `skip_unsuitable_queues` parameter allows migration to proceed by skipping problematic queues
-- **Skip Reasons**: Tracks why queues were skipped. Validation produces six reasons via `#unsuitable_queue{reason = ...}` (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `quorum_length_limit` (#427, computed from the policy and operator policy `rabbit_policy:set/1` gives a would-be quorum queue, for both the final and the `tmp_` name) and `name_too_long`); a seventh, `interrupted`, is recorded for queues from a previously interrupted migration
+- **Skip Reasons**: Tracks why queues were skipped. Validation produces seven reasons via `#unsuitable_queue{reason = ...}` (`unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `quorum_length_limit` (#427, computed from the policy and operator policy `rabbit_policy:set/1` gives a would-be quorum queue, for both the final and the `tmp_` name), `over_quorum_length_limit` (#436, a queue holding more messages or bytes than that quorum queue's limit; checked again after preparation, where it fails the migration before any queue work) and `name_too_long`); an eighth, `interrupted`, is recorded for queues from a previously interrupted migration
 - **Integration Tests**: SkipUnsuitableTest validates feature works correctly
 
 ### Batch Migration Feature

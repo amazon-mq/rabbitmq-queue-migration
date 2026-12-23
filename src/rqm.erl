@@ -748,6 +748,8 @@ run_created_migration(
             GlobalLockId, Nodes, VHost, MigrationId
         ),
 
+        ok = check_queues_within_quorum_length_limits(Opts),
+
         {ok, MigrationDuration, CompletionStatus} = migrate_queues(
             PreparationState, Nodes, Opts
         ),
@@ -774,6 +776,29 @@ run_created_migration(
             {error, {Class, Reason}}
     after
         global:del_lock(GlobalLockId)
+    end.
+
+%% Preparation has closed every client connection, which returned their
+%% unacknowledged messages to the queues, so that the queues' counts no longer
+%% change. A queue that now holds more than its quorum queue's length limit
+%% would lose messages (#436), so the migration fails here, before any queue
+%% work, as a failed preparation does: its preparation snapshots are deleted
+%% and the listeners resumed. It fails in skip mode too: the migration record
+%% and the skipped records are already written, and a new start skips the
+%% queue.
+check_queues_within_quorum_length_limits(#migration_opts{
+    vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
+}) ->
+    Queues = rqm_checks:exclude_skipped(
+        rqm_checks:migration_queues(VHost, QueueNames), UnsuitableQueues
+    ),
+    case rqm_checks:over_quorum_length_limit_issues(Queues) of
+        [] ->
+            ok;
+        Issues ->
+            erlang:error(
+                {queues_over_quorum_length_limit, [R || #unsuitable_queue{resource = R} <- Issues]}
+            )
     end.
 
 %% The default queue type is set only for a completed migration, not an
@@ -3435,6 +3460,8 @@ format_migration_error(_Class, {migration_failed_no_rollback, {errors, Errors}})
     rqm_util:unicode_format("Migration failed: ~p error(s), ~p aborted. No rollback needed.~ts", [
         ErrorCount, AbortedCount, FirstError
     ]);
+format_migration_error(_Class, {queues_over_quorum_length_limit, Resources}) ->
+    rqm_checks:format_over_quorum_length_limit_error(Resources);
 format_migration_error(_Class, {preparation_failed, Reason}) when is_binary(Reason) ->
     <<"Preparation failed: ", Reason/binary>>;
 format_migration_error(_Class, {preparation_failed, Reason}) ->

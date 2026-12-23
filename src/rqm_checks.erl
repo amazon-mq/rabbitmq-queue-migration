@@ -43,6 +43,8 @@
     select_migration_queues/2,
     select_migration_queues/3,
     exclude_skipped/2,
+    over_quorum_length_limit_issues/1,
+    format_over_quorum_length_limit_error/1,
     batch_limit/2,
     unsuitable_queue_count/1,
     leaders_balanced/1
@@ -1498,12 +1500,15 @@ collect_all_suitability_issues(Queues, Opts) ->
     % Check for a length limit that only the quorum queue would get (#427)
     QuorumLengthLimitIssues = collect_quorum_length_limit_issues(Queues),
 
+    % Check for more messages than the quorum queue's length limit (#436)
+    OverQuorumLengthLimitIssues = over_quorum_length_limit_issues(Queues),
+
     NameLengthIssues = collect_name_length_issues(Queues),
 
     % Combine all issues. The queue count limit applies to the run, not to
     % each queue: see check_queue_count/3.
     RejectPublishDlxIssues ++ QueueExpiresIssues ++ MessageTtlIssues ++ QuorumLengthLimitIssues ++
-        NameLengthIssues.
+        OverQuorumLengthLimitIssues ++ NameLengthIssues.
 
 %% @doc Collect reject-publish-dlx issues from queues
 -spec collect_reject_publish_dlx_issues([amqqueue:amqqueue()]) -> list().
@@ -1661,6 +1666,18 @@ collect_quorum_length_limit_issues(Queues) ->
 %% The length limits a quorum queue named Resource, declared as the migration
 %% declares it from Queue, would get beyond those Queue already has.
 quorum_length_limits(Queue, Resource) ->
+    QQ = would_be_quorum_queue(Queue, Resource),
+    [
+        #{limit => Key, value => QuorumLimit}
+     || Key <- [<<"max-length">>, <<"max-length-bytes">>],
+        QuorumLimit <- [effective_length_limit(Key, QQ)],
+        is_integer(QuorumLimit),
+        not within_limit(effective_length_limit(Key, Queue), QuorumLimit)
+    ].
+
+%% A quorum queue named Resource, declared as the migration declares it from
+%% Queue, with the policy and operator policy RabbitMQ would give it.
+would_be_quorum_queue(Queue, Resource) ->
     %% The migration keeps the length limit arguments (rqm:convert_args/1),
     %% and no other argument changes which policy applies.
     Args = [
@@ -1682,14 +1699,114 @@ quorum_length_limits(Queue, Resource) ->
         #{},
         rabbit_quorum_queue
     ),
-    QQ1 = rabbit_policy:set(QQ0),
+    rabbit_policy:set(QQ0).
+
+%% @doc The queues that hold more messages, or more message bytes, than their
+%% quorum queue's length limit (#436). Whatever its overflow, the quorum queue
+%% drops or refuses the messages beyond its limit. A classic queue with
+%% x-overflow=reject-publish can hold more than its own limit, since it drops
+%% none of the messages that are requeued, or that a lower limit leaves beyond
+%% it. Unacknowledged messages count too: closing their connections returns
+%% them to the queue. The limit is the lower of the final and the temporary
+%% quorum queue's. A queue that does not answer is left out: the disk check
+%% refuses a start for it.
+-spec over_quorum_length_limit_issues([amqqueue:amqqueue()]) -> [#unsuitable_queue{}].
+over_quorum_length_limit_issues(Queues) ->
+    %% As in collect_quorum_length_limit_issues/1.
+    TmpId = {erlang:system_time(millisecond), node()},
+    Limited = [
+        {Queue, Limits}
+     || Queue <- Queues,
+        Limits <- [quorum_queue_limits(Queue, TmpId)],
+        Limits =/= []
+    ],
+    Infos = queues_info([Queue || {Queue, _} <- Limited], [messages, message_bytes]),
+    lists:filtermap(
+        fun({{Queue, Limits}, Info}) -> over_quorum_length_limit_issue(Queue, Limits, Info) end,
+        lists:zip(Limited, Infos)
+    ).
+
+%% Each length limit the quorum queues for Queue would get, as {Key, Limit},
+%% the lower one if both the final and the temporary quorum queue get one.
+quorum_queue_limits(Queue, TmpId) ->
+    #resource{name = Name} = Resource = amqqueue:get_name(Queue),
+    TmpResource = Resource#resource{name = rqm_queue_naming:add_temp_prefix(Name, TmpId)},
+    QQs = [would_be_quorum_queue(Queue, R) || R <- [Resource, TmpResource]],
     [
-        #{limit => Key, value => QuorumLimit}
+        {Key, lists:min(Limits)}
      || Key <- [<<"max-length">>, <<"max-length-bytes">>],
-        QuorumLimit <- [effective_length_limit(Key, QQ1)],
-        is_integer(QuorumLimit),
-        not within_limit(effective_length_limit(Key, Queue), QuorumLimit)
+        Limits <- [[L || QQ <- QQs, L <- [effective_length_limit(Key, QQ)], is_integer(L)]],
+        Limits =/= []
     ].
+
+over_quorum_length_limit_issue(Queue, Limits, Info) when is_list(Info) ->
+    Current = #{
+        <<"max-length">> => proplists:get_value(messages, Info, 0),
+        <<"max-length-bytes">> => proplists:get_value(message_bytes, Info, 0)
+    },
+    Over = [
+        #{limit => Key, value => Limit, current => maps:get(Key, Current)}
+     || {Key, Limit} <- Limits,
+        maps:get(Key, Current) > Limit
+    ],
+    case Over of
+        [] ->
+            false;
+        _ ->
+            {true, #unsuitable_queue{
+                resource = amqqueue:get_name(Queue),
+                reason = over_quorum_length_limit,
+                details = #{limits => Over}
+            }}
+    end;
+over_quorum_length_limit_issue(_Queue, _Limits, _Unanswered) ->
+    false.
+
+%% Asks each queue for Items, as queue_info/3 does, each from a process of its
+%% own and with one deadline, so that a queue that does not answer holds up
+%% the others by one call timeout at most. Results keep the queues' order: a
+%% queue's info, or `timeout' or `unreachable'.
+queues_info(Queues, Items) ->
+    Ref = make_ref(),
+    Self = self(),
+    Askers = [
+        spawn_monitor(fun() ->
+            Self ! {Ref, self(), queue_info(Queue, Items, ?CHECK_CALL_TIMEOUT_MS)}
+        end)
+     || Queue <- Queues
+    ],
+    Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
+    [await_queue_info(Ref, Pid, MRef, Deadline) || {Pid, MRef} <- Askers].
+
+await_queue_info(Ref, Pid, MRef, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Ref, Pid, Info} ->
+            erlang:demonitor(MRef, [flush]),
+            Info;
+        {'DOWN', MRef, process, Pid, _} ->
+            unreachable
+    after Timeout ->
+        exit(Pid, kill),
+        receive
+            {'DOWN', MRef, process, Pid, _} -> ok
+        end,
+        receive
+            {Ref, Pid, Info} -> Info
+        after 0 -> timeout
+        end
+    end.
+
+%% @doc The migration status error for queues that preparation found over
+%% their quorum queue's length limit.
+-spec format_over_quorum_length_limit_error([rabbit_types:r(queue)]) -> binary().
+format_over_quorum_length_limit_error(Resources) ->
+    rqm_util:unicode_format(
+        "~b queue(s) hold more messages than their quorum queue's length limit once "
+        "client connections are closed: ~ts. No queue was migrated. Run the "
+        "compatibility check, then start the migration again.",
+        [length(Resources), format_capped_queue_list(Resources)]
+    ).
 
 %% A queue's limit is the lower of its argument and its policy's, as both
 %% classic and quorum queues apply them.

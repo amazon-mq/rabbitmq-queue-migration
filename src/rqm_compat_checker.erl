@@ -149,6 +149,11 @@ issue_message(quorum_length_limit) ->
     "that the classic queue does not have, so the quorum queue could drop or refuse "
     "messages. Change the policies so that the limit applies to the classic queue "
     "too, or does not apply to the quorum queue, or skip the queue";
+issue_message(over_quorum_length_limit) ->
+    "The queue holds more messages, or more message bytes, than the max-length or "
+    "max-length-bytes limit the quorum queue would get, so the quorum queue would drop "
+    "or refuse the rest. Consume messages until the queue is within the limit, raise "
+    "the limit, or start with skip_unsuitable_queues to skip the queue";
 issue_message(name_too_long) ->
     rabbit_misc:format(
         "The queue's name is longer than ~b bytes. The migration's temporary name for "

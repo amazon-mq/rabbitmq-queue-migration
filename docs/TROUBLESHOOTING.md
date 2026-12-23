@@ -155,7 +155,8 @@ Unsynchronized queues will be skipped and can be migrated later after synchroniz
 - `unsuitable_overflow` - A queue uses `x-overflow=reject-publish-dlx`, which is not supported in quorum queues. Quorum queues support `drop-head` and `reject-publish` only.
 - `queue_expires` - A queue has an `x-expires` argument or `expires` policy, so the queue itself could expire during migration.
 - `message_ttl` - A queue has a queue-level `x-message-ttl` argument or `message-ttl` policy. **Deleting the policy to clear this reason does not make the queue safe to migrate:** the expiry it already stamped onto buffered messages survives removal and still causes `message_count_mismatch`. Migrate with `allow_message_ttl`, set a `tolerance`, or drain first. See [`message_ttl`](SKIP_UNSUITABLE_QUEUES.md#4-message_ttl) and [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
-- `name_too_long` - A queue's name is longer than 237 bytes, so the migration's temporary name for it would be longer than a shovel accepts. See [`name_too_long`](SKIP_UNSUITABLE_QUEUES.md#6-name_too_long).
+- `over_quorum_length_limit` - A queue holds more messages, or more message bytes, than its quorum queue's length limit, so the quorum queue would drop or refuse the rest. See [`over_quorum_length_limit`](SKIP_UNSUITABLE_QUEUES.md#6-over_quorum_length_limit).
+- `name_too_long` - A queue's name is longer than 237 bytes, so the migration's temporary name for it would be longer than a shovel accepts. See [`name_too_long`](SKIP_UNSUITABLE_QUEUES.md#7-name_too_long).
 - `unsynchronized` - A mirrored classic queue is not fully synchronized across its replicas.
 
 **Solutions:**
