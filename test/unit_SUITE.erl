@@ -105,6 +105,7 @@
     kept_prep_snapshot_handed_to_cleanup_test/1,
     every_protocol_closed_and_waited_for_test/1,
     mqtt_connections_missed_by_collector_closed_test/1,
+    mqtt_connections_missed_by_raising_collector_closed_test/1,
     stopped_plugins_not_touched_test/1,
     closing_connection_supervisor_skipped_test/1,
     failed_listing_leaves_close_unverified_test/1,
@@ -548,6 +549,7 @@ groups() ->
         {client_connections, [], [
             every_protocol_closed_and_waited_for_test,
             mqtt_connections_missed_by_collector_closed_test,
+            mqtt_connections_missed_by_raising_collector_closed_test,
             stopped_plugins_not_touched_test,
             closing_connection_supervisor_skipped_test,
             failed_listing_leaves_close_unverified_test,
@@ -2798,9 +2800,20 @@ every_protocol_closed_and_waited_for_test(_Config) ->
 %% query fails, is still closed and waited for, as an MQTT connection; a stream
 %% connection, registered as non-AMQP too, is closed only as a stream (#330).
 mqtt_connections_missed_by_collector_closed_test(_Config) ->
+    mqtt_connections_missed_by_collector_closed(fun() -> ok end).
+
+%% The same when the collector's query raises, as it does when no Ra server
+%% answers (#330).
+mqtt_connections_missed_by_raising_collector_closed_test(_Config) ->
+    mqtt_connections_missed_by_collector_closed(fun() ->
+        ok = meck:expect(rabbit_mqtt, local_connection_pids, fun() -> error({case_clause, x}) end)
+    end).
+
+mqtt_connections_missed_by_collector_closed(Mock) ->
     Conns = #{mqtt_unlisted => [connection()], stream => [connection()]},
     with_plugins(all_plugins(), fun() ->
         mock_connections(Conns, #{}),
+        ok = Mock(),
         ?assertEqual({2, true}, rqm_util:close_local_client_connections()),
         [?assertEqual(false, is_process_alive(P)) || P <- lists:append(maps:values(Conns))],
         ?assertEqual(
