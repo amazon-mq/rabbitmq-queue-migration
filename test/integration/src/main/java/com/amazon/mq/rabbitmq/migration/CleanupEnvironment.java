@@ -261,7 +261,7 @@ public class CleanupEnvironment {
       logger.info("  Active connections: {} (should be 0)", connections.size());
 
       // Verify we have exactly the expected clean state
-      if (vhosts.size() == 1 && queues.size() == 0 && connections.size() == 0) {
+      if (vhosts.size() == 1 && queueCount == 0 && connections.size() == 0) {
         logger.info("✅ Clean state verification passed");
       } else {
         logger.warn("⚠️ Clean state verification shows unexpected resources remaining");
