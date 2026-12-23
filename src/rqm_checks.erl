@@ -1978,6 +1978,18 @@ format_validation_error(
         "responsive before migration.",
         [lists:join("; ", Parts)]
     );
+format_validation_error({error, {insufficient_disk_space, Details}}) ->
+    format_disk_space_error({insufficient_disk_space, Details});
+format_validation_error({error, {queue_leaders_imbalanced, Details}}) ->
+    format_leader_balance_error({imbalanced, Details});
+%% The start's form, which names the queues in its own field.
+format_validation_error({error, {unsynchronized_queues, QueueNames}}) ->
+    rqm_util:unicode_format(
+        "~b queue(s) have mirrors that are not synchronized. Wait for them to "
+        "synchronize, synchronize them with 'rabbitmqctl sync_queue', "
+        "or start with skip_unsuitable_queues to skip them.",
+        [length(QueueNames)]
+    );
 format_validation_error({error, {migration_exists, _}}) ->
     <<"Another migration already has this start's migration ID. Start the migration again.">>;
 format_validation_error({error, {not_started, _}}) ->
@@ -2087,11 +2099,13 @@ check_leader_balance_result(QueueNames, VHostQueues) ->
                 status => passed,
                 message => <<"Queue leaders are balanced across cluster nodes">>
             };
-        {error, ImbalanceDetails} ->
+        {error, {imbalanced, ImbalanceDetails}} ->
             #{
                 check_type => leader_balance,
                 status => failed,
-                message => format_leader_balance_error(ImbalanceDetails)
+                message => format_validation_error(
+                    {error, {queue_leaders_imbalanced, ImbalanceDetails}}
+                )
             }
     end.
 
@@ -2202,11 +2216,11 @@ check_disk_space_result(VHost, QueueNames, Skipped, VHostQueues) ->
                 status => failed,
                 message => format_validation_error(Error)
             };
-        {error, {insufficient_disk_space, Details}} ->
+        {error, {insufficient_disk_space, Details}} = Error ->
             #{
                 check_type => disk_space,
                 status => failed,
-                message => format_disk_space_error({insufficient_disk_space, Details}),
+                message => format_validation_error(Error),
                 required_free_mb => maps:get(required_free_mb, Details, 0),
                 available_for_migration_mb => maps:get(available_for_migration_mb, Details, 0)
             }
@@ -2265,7 +2279,8 @@ format_disk_space_error({insufficient_disk_space, Details}) ->
     RequiredMB = maps:get(required_free_mb, Details, 0),
     AvailableMB = maps:get(available_for_migration_mb, Details, 0),
     rqm_util:unicode_format(
-        "Insufficient disk space for migration. Required: ~pMB, Available: ~pMB",
+        "Insufficient disk space for migration. Required: ~pMB, Available: ~pMB. "
+        "Free up disk space before migration.",
         [RequiredMB, AvailableMB]
     ).
 
