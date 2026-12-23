@@ -9,6 +9,8 @@
 
 -module(rqm_ebs).
 
+-include("rqm.hrl").
+
 -include_lib("kernel/include/logger.hrl").
 
 -export([
@@ -91,7 +93,7 @@ instance_volumes(Get) ->
         {ok, InstanceId} ->
             Path =
                 "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
-                    InstanceId ++ "&Version=2016-11-15",
+                    InstanceId ++ ?EC2_VERSION_PARAM,
             case Get(Path) of
                 {ok, Response} ->
                     case parse_volumes_response(Response) of
@@ -232,7 +234,7 @@ build_snapshot_body(VolumeId, Description, Tags, DryRun) ->
         "Action=CreateSnapshot&VolumeId=" ++ VolumeId ++
             "&Description=" ++ uri_string:quote(DescStr) ++
             build_tag_specification(Tags) ++
-            "&Version=2016-11-15",
+            ?EC2_VERSION_PARAM,
     case DryRun of
         true -> BaseBody ++ "&DryRun=true";
         false -> BaseBody
@@ -255,7 +257,7 @@ build_tag_param(N, Key, Value) ->
 build_delete_path(SnapshotId, DryRun) ->
     BasePath =
         "/?Action=DeleteSnapshot&SnapshotId=" ++ SnapshotId ++
-            "&Version=2016-11-15",
+            ?EC2_VERSION_PARAM,
     case DryRun of
         true -> BasePath ++ "&DryRun=true";
         false -> BasePath
@@ -340,7 +342,7 @@ ec2_get(SnapshotId, Path) ->
         {error, {credentials, _}} ->
             RefreshPath =
                 "/?Action=DescribeSnapshots&Filter.1.Name=snapshot-id&Filter.1.Value.1=" ++
-                    SnapshotId ++ "&Version=2016-11-15",
+                    SnapshotId ++ ?EC2_VERSION_PARAM,
             case rabbitmq_aws:api_get_request("ec2", RefreshPath) of
                 {error, credentials} -> {error, {credentials, refresh_failed}};
                 _ -> rabbitmq_aws:get("ec2", Path)
