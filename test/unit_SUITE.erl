@@ -276,6 +276,9 @@
     cleanup_takes_no_lock_when_nothing_pending_test/1,
     cleanup_without_lock_skips_late_resume_test/1,
     drained_node_not_resumed_after_failed_preparation_test/1,
+    late_node_resumed_before_others_report_test/1,
+    coordinator_waits_for_cleanup_lock_test/1,
+    peer_resumes_own_late_listeners_test/1,
     kept_ebs_snapshot_ids_test/1,
     kept_ebs_snapshot_ids_other_modes_test/1,
     service_available_init_state_timeout_test/1,
@@ -712,6 +715,9 @@ groups() ->
             cleanup_takes_no_lock_when_nothing_pending_test,
             cleanup_without_lock_skips_late_resume_test,
             drained_node_not_resumed_after_failed_preparation_test,
+            late_node_resumed_before_others_report_test,
+            coordinator_waits_for_cleanup_lock_test,
+            peer_resumes_own_late_listeners_test,
             failed_preparation_does_not_wait_test,
             preparation_cleanup_skips_none_mode_test,
             preparation_cleanup_honours_setting_test,
@@ -8636,6 +8642,124 @@ drained_node_not_resumed_after_failed_preparation_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rqm_util, resume_non_http_listeners, '_')),
     ?assertEqual(0, meck:num_calls(rqm_listener_guard, resume, '_')).
 
+%% A late node's listeners are resumed as soon as its result arrives, while
+%% another node is still preparing, rather than once every node has reported
+%% (#292).
+late_node_resumed_before_others_report_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Self = self(),
+    ok = meck:new(rqm_util, [passthrough, no_link]),
+    ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
+        Self ! {resumed, Listeners},
+        {ok, Listeners}
+    end),
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    report_preparation(Gatherer, {error, ?PREPARATION_ERROR}),
+    %% The late node, and one that is still preparing.
+    ok = rqm_gatherer:fork(Gatherer),
+    ok = rqm_gatherer:fork(Gatherer),
+    ?assertEqual(
+        {error, {migration_preparation, ?PREPARATION_ERROR}},
+        from_other_process(fun() ->
+            catch rqm:collect_preparation_results(Gatherer, 3, test_lock())
+        end)
+    ),
+    Late = #{
+        node() => #{
+            ebs_snapshot_state => <<"none">>,
+            connection_preparation_state => #{
+                node => node(), vhost => <<"/">>, suspended_listeners => [late_listener]
+            }
+        }
+    },
+    ok = rqm_gatherer:in(Gatherer, {ok, Late}),
+    ok = rqm_gatherer:finish(Gatherer),
+    receive
+        {resumed, Listeners} -> ?assertEqual([late_listener], Listeners)
+    after 5000 -> ct:fail(late_listeners_not_resumed)
+    end,
+    %% The other node has not reported, so the cleanup still holds the lock.
+    ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+    ok = rqm_gatherer:finish(Gatherer),
+    ok = wait_until_status(not_running, 50).
+
+%% The coordinator raises a failed preparation only once the cleanup has tried
+%% to take the migration lock (#258, #292). Here another migration holds it, so
+%% the cleanup's try ends in a warning, which is logged before the coordinator
+%% returns.
+coordinator_waits_for_cleanup_lock_test(_Config) ->
+    mock_snapshot_cleanup(),
+    Holder = hold_migration_lock(),
+    try
+        {ok, Gatherer} = rqm_gatherer:start_link(),
+        report_preparation(Gatherer, {error, ?PREPARATION_ERROR}),
+        ok = rqm_gatherer:fork(Gatherer),
+        Logged = capture_log_messages(fun() ->
+            ?assertEqual(
+                {error, {migration_preparation, ?PREPARATION_ERROR}},
+                from_other_process(fun() ->
+                    catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+                end)
+            )
+        end),
+        ?assertMatch([_], [M || M <- Logged, string:find(M, "could not take") =/= nomatch]),
+        ok = rqm_gatherer:finish(Gatherer)
+    after
+        exit(Holder, kill)
+    end.
+
+%% Each late node resumes its own listeners: the cleanup asks the node that
+%% prepared late, here a peer bound to 127.0.0.1 with a stand-in rqm, not the
+%% node it runs on (#292).
+peer_resumes_own_late_listeners_test(_Config) ->
+    {ok, Peer, Other} = peer:start_link(#{
+        name => peer:random_name(rqm_late_peer),
+        args => [
+            "-kernel",
+            "inet_dist_use_interface",
+            "{127,0,0,1}",
+            "-pa",
+            filename:dirname(code:which(rqm_gatherer))
+        ]
+    }),
+    try
+        {module, rqm} = erpc:call(Other, code, load_binary, [
+            rqm, "rqm.erl", compile_source(peer_resume_stand_in())
+        ]),
+        true = register(rqm_peer_test, self()),
+        mock_snapshot_cleanup(),
+        {ok, Gatherer} = rqm_gatherer:start_link(),
+        report_preparation(Gatherer, {error, ?PREPARATION_ERROR}),
+        ok = rqm_gatherer:fork(Gatherer),
+        ?assertEqual(
+            {error, {migration_preparation, ?PREPARATION_ERROR}},
+            from_other_process(fun() ->
+                catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+            end)
+        ),
+        Late = #{Other => #{ebs_snapshot_state => <<"none">>}},
+        ok = rqm_gatherer:in(Gatherer, {ok, Late}),
+        ok = rqm_gatherer:finish(Gatherer),
+        receive
+            {resumed_on, Node, State} ->
+                ?assertEqual(Other, Node),
+                ?assertEqual(Late, State)
+        after 5000 -> ct:fail(peer_not_asked_to_resume)
+        end,
+        ok = wait_until_status(not_running, 50)
+    after
+        catch unregister(rqm_peer_test),
+        catch peer:stop(Peer)
+    end.
+
+peer_resume_stand_in() ->
+    "-module(rqm).\n"
+    "-export([resume_preparation_listeners/1]).\n"
+    "resume_preparation_listeners(PreparationState) ->\n"
+    "    [Coordinator | _] = nodes(connected),\n"
+    "    {rqm_peer_test, Coordinator} ! {resumed_on, node(), PreparationState},\n"
+    "    {ok, #{}}.\n".
+
 %% A node that goes down after it reported still fails preparation, but the
 %% cleanup goes on waiting for the node still preparing, and cleans up its
 %% snapshot once it reports (#234).
@@ -8679,7 +8803,7 @@ preparation_cleanup_counts_each_node_once_test(_Config) ->
     ?assertEqual(
         #{Down => State, Slow => State},
         rqm:collect_remaining_preparation(
-            Gatherer, 1, {#{Reported => State}, [Down]}, #{}, Deadline
+            Gatherer, 1, {#{Reported => State}, [Down]}, #{}, Deadline, false
         )
     ).
 

@@ -94,7 +94,7 @@
     pre_migration_preparation/4,
     spawn_dispatch/3,
     stop_node_watch/1,
-    collect_remaining_preparation/5,
+    collect_remaining_preparation/6,
     restore_connection_listeners/1,
     wait_for_total_queue_count/2,
     wait_for_per_queue_migration_results/2,
@@ -1110,13 +1110,19 @@ clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held) ->
     Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
     ok = clean_up_preparation_snapshots(Prepared),
     PreparedLater = collect_remaining_preparation(
-        Gatherer, Count, {Prepared, Down}, #{}, Deadline
+        Gatherer, Count, {Prepared, Down}, #{}, Deadline, Held
     ),
     _ = catch rqm_gatherer:stop(Gatherer),
-    %% A node that prepares after the failure has suspended its listeners,
-    %% and nothing else resumes them (#258).
-    Held andalso resume_late_preparation_listeners(PreparedLater),
     clean_up_preparation_snapshots(PreparedLater).
+
+%% A node that prepares after the failure has suspended its listeners, and
+%% nothing else resumes them (#258). They are resumed as soon as its result
+%% arrives, not once every node has reported (#292), and only while the
+%% cleanup holds the migration lock.
+resume_late_preparation_listeners(true, Result) ->
+    resume_late_preparation_listeners(Result);
+resume_late_preparation_listeners(false, _Result) ->
+    ok.
 
 resume_late_preparation_listeners(PreparedLater) ->
     case maps:keys(PreparedLater) of
@@ -1169,9 +1175,9 @@ resume_preparation_listeners(PreparationState) ->
             restore_connection_listeners(ConnectionPreparationState)
     end.
 
-collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline, _Held) ->
     Acc;
-collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline, _Held) ->
     case [N || N <- Down, not is_map_key(N, Acc)] of
         [] ->
             ok;
@@ -1184,7 +1190,7 @@ collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) -
             )
     end,
     Acc;
-collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline) ->
+collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline, Held) ->
     Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     try rqm_gatherer:out(Gatherer, Timeout) of
         empty ->
@@ -1193,8 +1199,9 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
             %% A node already counted as down takes no further slot.
             Late = [N || N <- maps:keys(Result), lists:member(N, Down)],
             Next = Count - 1 + length(Late),
+            ok = resume_late_preparation_listeners(Held, Result),
             collect_remaining_preparation(
-                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline
+                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline, Held
             );
         {value, {error, {node_down, Node}}} ->
             %% A node that already reported, or was already counted as down,
@@ -1204,14 +1211,14 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
                     lists:member(Node, Down)
             of
                 true ->
-                    collect_remaining_preparation(Gatherer, Count, Seen, Acc, Deadline);
+                    collect_remaining_preparation(Gatherer, Count, Seen, Acc, Deadline, Held);
                 false ->
                     collect_remaining_preparation(
-                        Gatherer, Count - 1, {Prepared, [Node | Down]}, Acc, Deadline
+                        Gatherer, Count - 1, {Prepared, [Node | Down]}, Acc, Deadline, Held
                     )
             end;
         {value, _Failed} ->
-            collect_remaining_preparation(Gatherer, Count - 1, Seen, Acc, Deadline)
+            collect_remaining_preparation(Gatherer, Count - 1, Seen, Acc, Deadline, Held)
     catch
         exit:Reason ->
             ?LOG_WARNING(
