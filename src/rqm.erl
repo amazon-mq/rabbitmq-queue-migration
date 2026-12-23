@@ -3255,7 +3255,10 @@ get_rollback_pending_migration_json() ->
 %% the same rule as the HTTP status endpoint (end_rollback/2), so a repeat
 %% returns {ok, unchanged}. Like the HTTP API, which answers 503 then, it
 %% changes nothing while the plugin on this node is not ready, whose tables
-%% may not be loaded (#400).
+%% may not be loaded (#400): wait until rqm_init_state:status() returns
+%% ready. Keep the id from before the restore, since the restored record is
+%% no longer rollback_pending. rabbitmqctl eval exits 0 whatever this
+%% returns, so a caller checks the printed result (#347).
 -spec mark_rollback_completed(binary()) ->
     {ok, changed | unchanged}
     | {error,
@@ -3283,7 +3286,9 @@ mark_rollback_completed_when_ready(MigrationId, ready) ->
 mark_rollback_completed_when_ready(_MigrationId, Status) ->
     {error, {plugin_not_ready, Status}}.
 
-%% @doc End a migration's pending rollback by marking it To. The HTTP status
+%% @doc End a migration's pending rollback by marking it To. MigrationId is
+%% the parsed id, from rqm_util:parse_migration_id/1, not the URL-safe one
+%% that mark_rollback_completed/1 and the HTTP API take. The HTTP status
 %% endpoint and mark_rollback_completed/1 both call this, so they apply one
 %% rule. A conflict also says why, so a caller can explain it without
 %% working the rule out again: a migration is running; the cluster is not

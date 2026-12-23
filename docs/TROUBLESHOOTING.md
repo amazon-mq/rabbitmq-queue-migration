@@ -842,6 +842,7 @@ A restore returns the cluster to the moment this migration run started, after it
    ```bash
    rabbitmqctl eval 'rqm:mark_rollback_completed(<<"<migration_id>">>).'
    ```
+   Note the migration id before the restore: afterwards no migration reads `rollback_pending`, so it can't be looked up that way. For tooling that makes this call, see the notes after `rqm:mark_rollback_completed/1` in [the HTTP API guide](HTTP_API.md#authentication).
 5. **Fix the issue that caused failure**
 6. **Start new migration when ready**
 

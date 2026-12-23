@@ -65,6 +65,20 @@ rabbitmqctl eval 'rqm:mark_rollback_completed(<<"g2gCbgYAALIy8poBdwxyYWJiaXRAbm9
 | `{error,invalid_migration_id}` | The id is not a migration id |
 | `{error,{plugin_not_ready,Status}}` | Nothing was changed: the plugin on this node is `initializing`, `failed`, or `unavailable` (not running), and its tables may not be loaded (`503`) |
 
+When tooling makes this call:
+
+- **Keep the migration id from before the restore.** The restored record reads `in_progress`, as it did when the snapshots were taken, so `rqm:get_rollback_pending_migration_json/0` returns `{error,not_found}` afterwards.
+- **Wait for the node with a bound.** Without `--timeout`, `rabbitmqctl await_startup` waits indefinitely. Give it one, in seconds, and then check that the plugin reports `ready`.
+- **Pass the id as an argument.** `rabbitmqctl eval` binds the arguments after the expression to `_1`, `_2` and so on, as binaries. A shell variable inside the single-quoted expression is sent literally.
+- **Check the printed result.** `rabbitmqctl eval` exits 0 whatever the function returns, `{error,_}` included.
+
+```bash
+declare -r migration_id='g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE'
+rabbitmqctl await_startup --timeout 300
+rabbitmqctl eval 'rqm_init_state:status().'
+rabbitmqctl eval 'rqm:mark_rollback_completed(_1).' "$migration_id"
+```
+
 `rollback_skipped` follows the same rules: a migration that is `rollback_pending`, `in_progress` or `interrupted`, or `failed` by the one-time fix, can be marked, and any other status, apart from a repeat, gets `409 Conflict`. A migration that is `in_progress`, or `interrupted` without a completion time, while no migration is running did not finish, for example because its coordinating node was restarted, and no other migration can start until it is marked. Its other nodes may still be migrating the queues they were given; see Coordinator Stopped in the troubleshooting guide for what to do after marking it. While a cluster node is down or partitioned, such a migration's coordinator may still be running on the other side, so it can't be marked `rollback_skipped` and the response is `409 Conflict`.
 
 **Example:**
