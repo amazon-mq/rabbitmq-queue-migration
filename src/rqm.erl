@@ -39,6 +39,16 @@
 -else.
 -define(RESTORE_WAIT_MS, 300000).
 -endif.
+%% How long a classic queue is given to answer before its work starts: its
+%% message count before its child starts, and its size for batch ordering. A
+%% queue that stops answering after the checks would otherwise block its
+%% worker, or its node's dispatch, forever (#268). Once the child runs, its
+%% reads are bounded by the worker's own timeout instead.
+-ifdef(TEST).
+-define(QUEUE_INFO_TIMEOUT_MS, 500).
+-else.
+-define(QUEUE_INFO_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
+-endif.
 -ifdef(TEST).
 -define(PREPARATION_DISPATCH_TIMEOUT_MS, 1000).
 -else.
@@ -2159,7 +2169,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
     ),
 
     ?LOG_DEBUG("rqm: marking ~ts as in_progress", [rabbit_misc:rs(Resource)]),
-    {ok, TotalMessageCount} = rqm_db:get_message_count(Resource),
+    {ok, TotalMessageCount} = rqm_db:get_message_count(Resource, ?QUEUE_INFO_TIMEOUT_MS),
     ?LOG_DEBUG(
         "rqm: ~ts has ~w messages to migrate",
         [rabbit_misc:rs(Resource), TotalMessageCount]
@@ -3570,21 +3580,27 @@ sort_and_limit_queues(Queues, Limit, BatchOrder) when is_integer(Limit) ->
     SortedQueues = sort_queues_by_size(Queues, BatchOrder),
     lists:sublist(SortedQueues, Limit).
 
+%% A queue that does not report its size in time goes last, whatever the
+%% order: if it still does not answer when its work starts, only that queue
+%% fails (#268).
 sort_queues_by_size(Queues, BatchOrder) ->
     QueuesWithSize = lists:map(
         fun(Q) ->
-            Info = rqm_db:classic_queue_info(Q, [message_bytes]),
-            Size = proplists:get_value(message_bytes, Info, 0),
-            {Size, Q}
+            try rqm_db:classic_queue_info(Q, [message_bytes], ?QUEUE_INFO_TIMEOUT_MS) of
+                Info -> {proplists:get_value(message_bytes, Info, 0), Q}
+            catch
+                error:{message_count_unavailable, _, timeout} -> {unknown, Q}
+            end
         end,
         Queues
     ),
+    {Unknown, Known} = lists:partition(fun({Size, _}) -> Size =:= unknown end, QueuesWithSize),
     Sorted =
         case BatchOrder of
-            smallest_first -> lists:keysort(1, QueuesWithSize);
-            largest_first -> lists:reverse(lists:keysort(1, QueuesWithSize))
+            smallest_first -> lists:keysort(1, Known);
+            largest_first -> lists:reverse(lists:keysort(1, Known))
         end,
-    [Q || {_Size, Q} <- Sorted].
+    [Q || {_Size, Q} <- Sorted ++ Unknown].
 
 %% Helper function to count errors and aborted results
 count_errors_and_aborted(Errors) ->

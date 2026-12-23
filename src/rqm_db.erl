@@ -21,16 +21,8 @@
 -define(QUORUM_COUNT_RETRY_MS, 1000).
 -endif.
 
-%% How long a classic queue is given to answer an info call. A queue that
-%% does not answer in time raises rather than block its caller (#268).
--ifdef(TEST).
--define(CLASSIC_INFO_TIMEOUT_MS, 500).
--else.
--define(CLASSIC_INFO_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
--endif.
-
 %% General queue operations
--export([get_message_count/1, classic_queue_info/2]).
+-export([get_message_count/1, get_message_count/2, classic_queue_info/3]).
 
 %% Migration record operations
 -export([
@@ -86,7 +78,16 @@
 
 %% @doc Get message count for a queue
 -spec get_message_count(#resource{} | amqqueue:amqqueue()) -> {ok, non_neg_integer()}.
-get_message_count(Queue) when ?amqqueue_is_quorum(Queue) ->
+get_message_count(Queue) ->
+    get_message_count(Queue, infinity).
+
+%% As get_message_count/1, but a classic queue that does not answer within
+%% Timeout raises {message_count_unavailable, QName, timeout}, as a quorum
+%% queue whose count cannot be read does (#268). A quorum queue's read is
+%% bounded either way.
+-spec get_message_count(#resource{} | amqqueue:amqqueue(), timeout()) ->
+    {ok, non_neg_integer()}.
+get_message_count(Queue, _Timeout) when ?amqqueue_is_quorum(Queue) ->
     QName = amqqueue:get_name(Queue),
     Leader = amqqueue:get_pid(Queue),
     {_, LeaderNode} = Leader,
@@ -96,18 +97,18 @@ get_message_count(Queue) when ?amqqueue_is_quorum(Queue) ->
         [QName, node(), LeaderNode, node() =:= LeaderNode, Count]
     ),
     {ok, Count};
-get_message_count(Queue) when ?amqqueue_is_classic(Queue) ->
-    case classic_queue_info(Queue, [messages]) of
+get_message_count(Queue, Timeout) when ?amqqueue_is_classic(Queue) ->
+    case classic_queue_info(Queue, [messages], Timeout) of
         [{messages, Count}] ->
             {ok, Count};
         Unexpected ->
             ?LOG_DEBUG("rqm: ~tp Unexpected ~tp", [?FUNCTION_NAME, Unexpected]),
             {ok, 0}
     end;
-get_message_count(Resource) when is_record(Resource, resource) ->
+get_message_count(Resource, Timeout) when is_record(Resource, resource) ->
     case rabbit_amqqueue:lookup(Resource) of
         {ok, Q} ->
-            get_message_count(Q);
+            get_message_count(Q, Timeout);
         {error, not_found} ->
             ?LOG_DEBUG("rqm: ~tp NOT FOUND", [?FUNCTION_NAME]),
             {ok, 0}
@@ -134,19 +135,21 @@ quorum_message_count(QName, Leader, AttemptsLeft) ->
             erlang:error({message_count_unavailable, QName, Error})
     end.
 
-%% rabbit_amqqueue:info/2 for a classic queue, but bounded: the queue process
-%% is asked with a timeout instead of infinity, and one that does not answer
-%% raises {message_count_unavailable, QName, timeout}, as a quorum queue whose
-%% count cannot be read does (#268). A crashed or stopped queue is answered
-%% without asking its process, as before.
--spec classic_queue_info(amqqueue:amqqueue(), [atom()]) -> rabbit_types:infos().
-classic_queue_info(Queue, Items) when
+%% rabbit_amqqueue:info/2 for a classic queue, but the queue process is
+%% asked with Timeout rather than infinity, and one that does not answer in
+%% time raises {message_count_unavailable, QName, timeout} (#268). With
+%% infinity, or for a crashed or stopped queue, which is answered without
+%% asking its process, it is rabbit_amqqueue:info/2.
+-spec classic_queue_info(amqqueue:amqqueue(), [atom()], timeout()) -> rabbit_types:infos().
+classic_queue_info(Queue, Items, infinity) ->
+    rabbit_amqqueue:info(Queue, Items);
+classic_queue_info(Queue, Items, _Timeout) when
     ?amqqueue_state_is(Queue, crashed) orelse ?amqqueue_state_is(Queue, stopped)
 ->
     rabbit_amqqueue:info(Queue, Items);
-classic_queue_info(Queue, Items) ->
+classic_queue_info(Queue, Items, Timeout) ->
     QPid = amqqueue:get_pid(Queue),
-    Call = {gen_server2, call, [{info, Items}, ?CLASSIC_INFO_TIMEOUT_MS]},
+    Call = {gen_server2, call, [{info, Items}, Timeout]},
     try delegate:invoke(QPid, Call) of
         {ok, Result} -> Result;
         {error, _} -> [];
@@ -155,7 +158,7 @@ classic_queue_info(Queue, Items) ->
         exit:{timeout, _} ->
             QName = amqqueue:get_name(Queue),
             ?LOG_WARNING("rqm: ~ts did not answer within ~b ms", [
-                rabbit_misc:rs(QName), ?CLASSIC_INFO_TIMEOUT_MS
+                rabbit_misc:rs(QName), Timeout
             ]),
             erlang:error({message_count_unavailable, QName, timeout})
     end.

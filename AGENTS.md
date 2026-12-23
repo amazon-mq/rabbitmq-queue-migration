@@ -308,8 +308,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `update_queue_status_*` - Various queue status updates
 - `get_migration_status/0` - Get all migrations
 - `get_queue_migration_status/1` - Get specific migration details
-- `get_message_count/1` - A queue's message count. Bounded for both queue types: a quorum queue whose count cannot be read, or a classic queue that does not answer within 30 seconds, raises `{message_count_unavailable, QName, Reason}`
-- `classic_queue_info/2` - `rabbit_amqqueue:info/2` for a classic queue, with that 30-second bound; batch ordering uses it too, so a queue that stops answering after the checks fails its queue, or for the batch sort its node's dispatch and so the migration, instead of blocking a worker (#268)
+- `get_message_count/1,2` - A queue's message count. A quorum queue's read is always bounded, and raises `{message_count_unavailable, QName, Reason}` if it keeps failing; `/2` bounds a classic queue's too, raising after the given timeout. The worker reads a queue's count with a 30-second bound before it starts the queue's child, so a queue that stops answering after the checks fails just that queue instead of blocking the worker (#268); the child's own reads are bounded by the worker's timeout
+- `classic_queue_info/3` - `rabbit_amqqueue:info/2` for a classic queue, with a timeout; batch ordering uses it with the same 30-second bound, and puts a queue that does not answer last
 
 ### `rqm_mgmt.erl` (HTTP API)
 

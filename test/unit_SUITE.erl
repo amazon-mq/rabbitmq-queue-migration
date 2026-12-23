@@ -76,7 +76,7 @@
     classic_count_read_test/1,
     unanswered_classic_count_raises_test/1,
     unanswered_queue_fails_before_child_test/1,
-    unanswered_queue_fails_batch_sort_test/1,
+    unanswered_queue_sorted_last_test/1,
     failed_disk_reading_reported_as_unknown_test/1,
     failed_memory_reading_reported_as_unknown_test/1,
     memory_over_limit_reported_before_unknown_test/1,
@@ -855,7 +855,7 @@ groups() ->
             classic_count_read_test,
             unanswered_classic_count_raises_test,
             unanswered_queue_fails_before_child_test,
-            unanswered_queue_fails_batch_sort_test
+            unanswered_queue_sorted_last_test
         ]},
         {resource_readings, [], [
             failed_disk_reading_reported_as_unknown_test,
@@ -4046,7 +4046,7 @@ node_applies_batch_size_test(_Config) ->
      || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]
     ]),
     Sizes = fun() ->
-        ok = meck:expect(rqm_db, classic_queue_info, fun(Q, [message_bytes]) ->
+        ok = meck:expect(rqm_db, classic_queue_info, fun(Q, [message_bytes], _Timeout) ->
             case (amqqueue:get_name(Q))#resource.name of
                 <<"m.b">> -> [{message_bytes, 1}];
                 _ -> [{message_bytes, 100}]
@@ -6020,6 +6020,7 @@ mock_worker_db(MeckOpts) ->
     ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> true end),
     ok = meck:expect(rqm_db, store_original_queue_metadata, fun(_, _, _, _) -> {ok, stored} end),
     ok = meck:expect(rqm_db, get_message_count, fun(_) -> {ok, 0} end),
+    ok = meck:expect(rqm_db, get_message_count, fun(_, _) -> {ok, 0} end),
     ok = meck:expect(rqm_db, update_queue_status_started, fun(R, M, N) ->
         {ok, #queue_migration_status{
             key = {R, M}, queue_resource = R, migration_id = M, total_messages = N
@@ -10630,19 +10631,20 @@ answer_info_calls(Reply) ->
 classic_count_read_test(_Config) ->
     {Q, Pid} = classic_queue_answering(<<"q">>, {ok, [{messages, 3}]}),
     try
-        ?assertEqual({ok, 3}, rqm_db:get_message_count(Q))
+        ?assertEqual({ok, 3}, rqm_db:get_message_count(Q)),
+        ?assertEqual({ok, 3}, rqm_db:get_message_count(Q, 100))
     after
         Pid ! stop
     end.
 
-%% A queue that does not answer raises, as a quorum queue whose count cannot
-%% be read does, instead of blocking its caller.
+%% A queue that does not answer within the given time raises, as a quorum
+%% queue whose count cannot be read does, instead of blocking its caller.
 unanswered_classic_count_raises_test(_Config) ->
     {Q, Pid} = classic_queue_answering(<<"q">>, no_answer),
     try
         ?assertError(
             {message_count_unavailable, #resource{name = <<"q">>}, timeout},
-            rqm_db:get_message_count(Q)
+            rqm_db:get_message_count(Q, 100)
         )
     after
         Pid ! stop
@@ -10654,7 +10656,7 @@ unanswered_queue_fails_before_child_test(_Config) ->
     {Q, Pid} = classic_queue_answering(<<"q">>, no_answer),
     try
         mock_worker_db([no_link, passthrough]),
-        ok = meck:expect(rqm_db, get_message_count, fun(R) -> meck:passthrough([R]) end),
+        ok = meck:expect(rqm_db, get_message_count, fun(R, T) -> meck:passthrough([R, T]) end),
         ok = meck:new(rabbit_amqqueue, [no_link, passthrough]),
         ok = meck:expect(rabbit_amqqueue, lookup, 1, {ok, Q}),
         Resource = amqqueue:get_name(Q),
@@ -10668,22 +10670,23 @@ unanswered_queue_fails_before_child_test(_Config) ->
         Pid ! stop
     end.
 
-%% Ordering a batch by size raises when a queue does not report its size, so
-%% that its node's dispatch fails the migration rather than block.
-unanswered_queue_fails_batch_sort_test(_Config) ->
-    {Answered, Pid1} = classic_queue_answering(<<"a">>, {ok, [{message_bytes, 10}]}),
-    {Unanswered, Pid2} = classic_queue_answering(<<"b">>, no_answer),
+%% A queue that does not report its size in time goes last when a batch is
+%% ordered, in either order, rather than fail its node's dispatch.
+unanswered_queue_sorted_last_test(_Config) ->
+    {Unanswered, Pid1} = classic_queue_answering(<<"a">>, no_answer),
+    {Small, Pid2} = classic_queue_answering(<<"b">>, {ok, [{message_bytes, 1}]}),
+    {Large, Pid3} = classic_queue_answering(<<"c">>, {ok, [{message_bytes, 100}]}),
+    Queues = [Unanswered, Large, Small],
     try
         ?assertEqual(
-            [Answered], rqm:sort_and_limit_queues([Answered], 1, smallest_first)
+            [Small, Large, Unanswered], rqm:sort_and_limit_queues(Queues, 3, smallest_first)
         ),
-        ?assertError(
-            {message_count_unavailable, #resource{name = <<"b">>}, timeout},
-            rqm:sort_and_limit_queues([Answered, Unanswered], 1, smallest_first)
-        )
+        ?assertEqual(
+            [Large, Small, Unanswered], rqm:sort_and_limit_queues(Queues, 3, largest_first)
+        ),
+        ?assertEqual([Small], rqm:sort_and_limit_queues(Queues, 1, smallest_first))
     after
-        Pid1 ! stop,
-        Pid2 ! stop
+        [P ! stop || P <- [Pid1, Pid2, Pid3]]
     end.
 
 %% =============================================================================
