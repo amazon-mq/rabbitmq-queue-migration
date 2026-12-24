@@ -30,6 +30,9 @@
 -define(PURPOSE_TAG_VALUE, "pre-migration").
 %% EC2 rejects a request that would give a resource more than 50 tags.
 -define(MAX_SNAPSHOT_TAGS, 50).
+%% Inside the 30 seconds rqm_checks:check_snapshot_not_in_progress/0 waits for
+%% each node (#326).
+-define(SNAPSHOT_CHECK_BUDGET_MS, 25000).
 
 %% @doc Create a snapshot using the configured snapshot mode
 -spec create_snapshot(rabbit_types:vhost()) -> {ok, snapshot_state()} | {error, term()}.
@@ -219,18 +222,24 @@ check_no_snapshots_in_progress(ebs) ->
     check_ebs_snapshots_in_progress().
 
 %% Finds the volume as the dry run does, so that a refused DescribeVolumes
-%% is not retried on every node; the dry run then refuses the start.
+%% is not retried on every node; the dry run then refuses the start. No retry
+%% starts that could not end within SNAPSHOT_CHECK_BUDGET_MS, so that a check
+%% the coordinator has stopped waiting for does not go on sending requests
+%% ahead of the node's dry run (#326).
 check_ebs_snapshots_in_progress() ->
-    case discover_data_volume(fun rqm_ebs:checked_instance_volumes/0) of
+    Deadline = erlang:monotonic_time(millisecond) + ?SNAPSHOT_CHECK_BUDGET_MS,
+    case discover_data_volume(fun() -> rqm_ebs:checked_instance_volumes(Deadline) end) of
         {ok, _InstanceId, Volume} ->
-            check_volume_snapshots_in_progress(proplists:get_value(volume_id, Volume));
+            check_volume_snapshots_in_progress(proplists:get_value(volume_id, Volume), Deadline);
         {error, {volume_discovery_failed, _}} = Error ->
-            ?LOG_DEBUG("rqm: skipping snapshot check, volume not found: ~p", [Error]),
+            ?LOG_WARNING("rqm: snapshot-in-progress check skipped, data volume not found: ~p", [
+                Error
+            ]),
             ok
     end.
 
-check_volume_snapshots_in_progress(VolumeId) ->
-    case describe_snapshots(VolumeId) of
+check_volume_snapshots_in_progress(VolumeId, Deadline) ->
+    case describe_snapshots(VolumeId, Deadline) of
         {ok, Snapshots} ->
             InProgress = lists:filter(fun is_snapshot_in_progress/1, Snapshots),
             case InProgress of
@@ -251,12 +260,14 @@ check_volume_snapshots_in_progress(VolumeId) ->
             ok
     end.
 
-describe_snapshots(VolumeId) ->
+%% A refused DescribeSnapshots is not retried, and its error keeps EC2's
+%% code (#326).
+describe_snapshots(VolumeId, Deadline) ->
     Path =
         "/?Action=DescribeSnapshots"
         "&Filter.1.Name=volume-id&Filter.1.Value.1=" ++ VolumeId ++
             ?EC2_VERSION_PARAM,
-    case rabbitmq_aws:api_get_request("ec2", Path) of
+    case rqm_ebs:checked_get("DescribeSnapshots", Path, Deadline) of
         {ok, Response} -> parse_snapshots_response(Response);
         {error, Reason} -> {error, Reason}
     end.

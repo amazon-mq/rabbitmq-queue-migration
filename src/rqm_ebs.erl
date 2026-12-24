@@ -16,6 +16,8 @@
 -export([
     instance_volumes/0,
     checked_instance_volumes/0,
+    checked_instance_volumes/1,
+    checked_get/3,
     create_volume_snapshot/1,
     create_volume_snapshot/2,
     delete_volume_snapshot/1,
@@ -38,6 +40,8 @@
 %% Each attempt can wait on several instance metadata requests; three keep
 %% the lookup inside the dry run's 30-second erpc timeout.
 -define(CREDENTIALS_ATTEMPTS, 3).
+%% rabbitmq_aws's HTTP timeout, DEFAULT_HTTP_TIMEOUT, with a margin.
+-define(EC2_REQUEST_MS, 3000).
 
 -type attachment_info() :: [{device, string()} | {state, string()}].
 -type volume_info() :: [
@@ -86,7 +90,25 @@ instance_volumes() ->
 %% be loaded.
 %% @end
 checked_instance_volumes() ->
-    instance_volumes(fun(Path) -> describe_volumes(Path, ?DESCRIBE_ATTEMPTS) end).
+    checked_instance_volumes(infinity).
+
+-spec checked_instance_volumes(integer() | infinity) ->
+    {'ok', {string(), volumes_list()}} | {'error', term()}.
+%% @doc As checked_instance_volumes/0, but with no retry started that could
+%% not end before Deadline, in erlang:monotonic_time(millisecond).
+%% @end
+checked_instance_volumes(Deadline) ->
+    instance_volumes(fun(Path) -> checked_get("DescribeVolumes", Path, Deadline) end).
+
+-spec checked_get(string(), string(), integer() | infinity) -> {ok, term()} | {error, term()}.
+%% @doc An EC2 GET of Path, for Action, retried as
+%% rabbitmq_aws:api_get_request/2 retries it, but returning EC2's error as
+%% `{ec2_error, ErrorData}': an UnauthorizedOperation at once, and any other
+%% failure once the attempts run out, or once a retry could not end before
+%% Deadline (#326).
+%% @end
+checked_get(Action, Path, Deadline) ->
+    checked_get(Action, Path, ?DESCRIBE_ATTEMPTS, Deadline).
 
 instance_volumes(Get) ->
     case rabbitmq_aws_config:instance_id() of
@@ -351,34 +373,44 @@ ec2_get(SnapshotId, Path) ->
             Result
     end.
 
-%% DescribeVolumes, retried as rabbitmq_aws:api_get_request/2 retries it, but
-%% returning EC2's error: an UnauthorizedOperation at once, and any other
-%% failure once the attempts run out.
--spec describe_volumes(string(), pos_integer()) -> {ok, term()} | {error, term()}.
-describe_volumes(Path, Attempts) ->
+-spec checked_get(string(), string(), pos_integer(), integer() | infinity) ->
+    {ok, term()} | {error, term()}.
+checked_get(Action, Path, Attempts, Deadline) ->
     case rabbitmq_aws:get("ec2", Path) of
         {error, {credentials, _}} ->
-            describe_volumes_loading_credentials(Path, ?CREDENTIALS_ATTEMPTS);
+            checked_get_loading_credentials(Action, Path, ?CREDENTIALS_ATTEMPTS, Deadline);
         Result ->
-            case describe_volumes_result(Result) of
+            case checked_get_result(Result) of
                 {ok, _} = Ok ->
                     Ok;
                 {error, {ec2_error, ErrorData}} = Error ->
                     case error_code(ErrorData) of
                         {ok, "UnauthorizedOperation"} -> Error;
-                        _ -> retry_describe_volumes(Error, Path, Attempts)
+                        _ -> retry_checked_get(Error, Action, Path, Attempts, Deadline)
                     end;
                 {error, _} = Error ->
-                    retry_describe_volumes(Error, Path, Attempts)
+                    retry_checked_get(Error, Action, Path, Attempts, Deadline)
             end
     end.
 
-retry_describe_volumes(Error, _Path, 1) ->
+retry_checked_get(Error, _Action, _Path, 1, _Deadline) ->
     Error;
-retry_describe_volumes(Error, Path, Attempts) ->
-    ?LOG_WARNING("rqm: DescribeVolumes failed, ~b attempt(s) left: ~tp", [Attempts - 1, Error]),
-    timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
-    describe_volumes(Path, Attempts - 1).
+retry_checked_get(Error, Action, Path, Attempts, Deadline) ->
+    case retry_ends_in_time(Deadline) of
+        true ->
+            ?LOG_WARNING("rqm: ~s failed, ~b attempt(s) left: ~tp", [Action, Attempts - 1, Error]),
+            timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
+            checked_get(Action, Path, Attempts - 1, Deadline);
+        false ->
+            Error
+    end.
+
+%% A retry waits, then sends a request that can take up to rabbitmq_aws's own
+%% HTTP timeout.
+retry_ends_in_time(infinity) ->
+    true;
+retry_ends_in_time(Deadline) ->
+    erlang:monotonic_time(millisecond) + ?DESCRIBE_RETRY_WAIT_MS + ?EC2_REQUEST_MS < Deadline.
 
 %% get/2 cannot sign a request on a node where nothing has loaded credentials
 %% yet, or once they have expired. api_get_request/2 loads them in this
@@ -388,31 +420,36 @@ retry_describe_volumes(Error, Path, Attempts) ->
 %% an EC2 error as "AWS service is unavailable": then ask once more, with the
 %% credentials now loaded, for EC2's error. When no credentials can be
 %% loaded, try again, as the instance metadata service may not have answered.
-describe_volumes_loading_credentials(Path, Attempts) ->
+checked_get_loading_credentials(Action, Path, Attempts, Deadline) ->
     case rabbitmq_aws:api_get_request("ec2", Path) of
         {ok, Response} ->
             {ok, Response};
-        {error, credentials} when Attempts > 1 ->
-            ?LOG_WARNING("rqm: no AWS credentials for DescribeVolumes, ~b attempt(s) left", [
-                Attempts - 1
-            ]),
-            timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
-            describe_volumes_loading_credentials(Path, Attempts - 1);
+        {error, credentials} = Error when Attempts > 1 ->
+            case retry_ends_in_time(Deadline) of
+                true ->
+                    ?LOG_WARNING("rqm: no AWS credentials for ~s, ~b attempt(s) left", [
+                        Action, Attempts - 1
+                    ]),
+                    timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
+                    checked_get_loading_credentials(Action, Path, Attempts - 1, Deadline);
+                false ->
+                    Error
+            end;
         {error, credentials} = Error ->
             Error;
         {error, _} ->
-            describe_volumes_result(rabbitmq_aws:get("ec2", Path))
+            checked_get_result(rabbitmq_aws:get("ec2", Path))
     end.
 
-describe_volumes_result({ok, {_Headers, Response}}) ->
+checked_get_result({ok, {_Headers, Response}}) ->
     {ok, Response};
-describe_volumes_result({error, {credentials, _}}) ->
+checked_get_result({error, {credentials, _}}) ->
     {error, credentials};
-describe_volumes_result({error, _Message, {_Headers, [{"Response", ErrorData}]}}) ->
+checked_get_result({error, _Message, {_Headers, [{"Response", ErrorData}]}}) ->
     {error, {ec2_error, ErrorData}};
-describe_volumes_result({error, Message, {_Headers, _Response}}) ->
+checked_get_result({error, Message, {_Headers, _Response}}) ->
     {error, {unexpected_response, Message}};
-describe_volumes_result({error, Reason, undefined}) ->
+checked_get_result({error, Reason, undefined}) ->
     {error, {request_failed, Reason}}.
 
 -spec categorize_delete_error(string(), term()) -> {error, term()} | retry.
