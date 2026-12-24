@@ -96,7 +96,7 @@ java -jar target/migration-test-setup-1.0.0.jar end-to-end \
 
 When `--load-balancer` is specified:
 - All connections use TLS (HTTPS port 443, AMQPS port 5671)
-- Hostname verification is disabled (certificate CN won't match)
+- Any server certificate is accepted, without checking its chain; AMQP connections do not check the hostname either, but the HTTPS calls do
 - AMQP listener verification is skipped (cannot verify individual nodes through LB)
 - If `--port` is specified, it must be 443
 

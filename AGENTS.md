@@ -104,6 +104,7 @@ The `queue_migration` and `queue_migration_status` records are persisted as Mnes
 These are known, documented and accepted. Don't report them as findings in reviews, and don't file issues for them:
 
 - **MQTT 5 delayed Wills** (#329): closing an MQTT 5 client that has a Will Delay Interval and a session expiry above 0 leaves its Will in a durable `mqtt-will-<client id>` queue. RabbitMQ publishes it when the delay ends, possibly during the migration. It could then reach a migrating queue, as a duplicate, as a lost Will or as a count mismatch, or the `mqtt-will-*` queue itself could be migrated. This is documented in [MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md#connection-handling-during-migration).
+- **Integration tests trust any TLS certificate in `--load-balancer` mode** (#468): `TlsUtils.createTrustAllSslContext()` accepts any certificate, so that the suite runs against test brokers whose certificate the JVM does not trust, such as a self-signed one. AMQP connections do not check the hostname either; the HTTPS calls still do, as the JDK's HTTP client always checks it. The suite is a test tool that an operator runs against their own test brokers, so checking the certificate (for example by pinning it, or passing a truststore) would cost every run more than it protects.
 
 ### Two-Phase Migration Algorithm
 
