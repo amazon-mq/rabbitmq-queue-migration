@@ -299,15 +299,15 @@ pre_migration_validation(
     } = Opts
 ) ->
     handle_check_disk_space(
-        rqm_checks:check_disk_space(
+        rqm_checks_resources:check_disk_space(
             VHost, QueueNames, UnsuitableQueues, rqm_checks_queue_set:vhost_queues(VHost), TimedOut
         ),
         Opts
     );
 pre_migration_validation(active_alarms, Opts) ->
-    handle_check_active_alarms(rqm_checks:check_active_alarms(), Opts);
+    handle_check_active_alarms(rqm_checks_resources:check_active_alarms(), Opts);
 pre_migration_validation(memory_usage, Opts) ->
-    handle_check_memory_usage(rqm_checks:check_memory_usage(), Opts);
+    handle_check_memory_usage(rqm_checks_resources:check_memory_usage(), Opts);
 pre_migration_validation(plugin_ready_on_all_nodes, Opts) ->
     handle_check_plugin_ready_on_all_nodes(
         rqm_checks:check_plugin_ready_on_all_nodes(), Opts

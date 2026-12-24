@@ -1735,7 +1735,7 @@ determine_insufficient_space_reason_test(_Config) ->
     % Test already below limit
     ?assertEqual(
         already_below_limit,
-        rqm_checks:determine_insufficient_space_reason(
+        rqm_checks_resources:determine_insufficient_space_reason(
             1000, 2000, 500, -1000
         )
     ),
@@ -1743,7 +1743,7 @@ determine_insufficient_space_reason_test(_Config) ->
     % Test insufficient available space
     ?assertEqual(
         insufficient_available_space,
-        rqm_checks:determine_insufficient_space_reason(
+        rqm_checks_resources:determine_insufficient_space_reason(
             10000, 2000, 10000, 8000
         )
     ),
@@ -1752,7 +1752,7 @@ determine_insufficient_space_reason_test(_Config) ->
     % Available space is sufficient, but after migration we'd be below the disk free limit
     ?assertEqual(
         would_exceed_limit_after_migration,
-        rqm_checks:determine_insufficient_space_reason(
+        rqm_checks_resources:determine_insufficient_space_reason(
             10000, 9500, 1000, 2000
         )
     ).
@@ -4045,7 +4045,7 @@ disk_estimate_counts_only_migrated_queues_test(_Config) ->
     try
         {error, {insufficient_disk_space, #{estimated_migration_usage_bytes := Estimate}}} =
             from_other_process(fun() ->
-                rqm_checks:check_disk_space(
+                rqm_checks_resources:check_disk_space(
                     <<"/">>, [<<"m.in">>, <<"p.plain">>, <<"m.skipped">>], Skipped
                 )
             end),
@@ -4568,14 +4568,14 @@ chain_failures_keep_details_and_text_test(_Config) ->
     Cases = [
         {rqm_checks_queue_set, check_leader_balance, 2, {error, {imbalanced, Details}},
             {error, {queue_leaders_imbalanced, Details}}},
-        {rqm_checks, check_disk_space, 5, {error, {insufficient_disk_space, Disk}},
+        {rqm_checks_resources, check_disk_space, 5, {error, {insufficient_disk_space, Disk}},
             {error, {insufficient_disk_space, Disk}}}
     ],
     mock_validation_chain(),
     lists:foreach(
         fun({Module, Check, Arity, CheckResult, Expected}) ->
             ok = meck:expect(rqm_checks_queue_set, check_leader_balance, 2, {ok, balanced}),
-            ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
+            ok = meck:expect(rqm_checks_resources, check_disk_space, 5, {ok, sufficient}),
             ok = meck:expect(Module, Check, Arity, CheckResult),
             Logs = capture_log_messages(fun() ->
                 ?assertEqual(Expected, rqm:validate_migration(#{vhost => <<"/">>}))
@@ -4834,13 +4834,13 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_suitability, queue_suitability, fun(_, _, _) ->
         Report(queue_suitability, {ok, []})
     end),
-    ok = meck:expect(rqm_checks, check_disk_space, fun(_, _, _, _, _) ->
+    ok = meck:expect(rqm_checks_resources, check_disk_space, fun(_, _, _, _, _) ->
         Report(check_disk_space, {ok, sufficient})
     end),
-    ok = meck:expect(rqm_checks, check_active_alarms, fun() ->
+    ok = meck:expect(rqm_checks_resources, check_active_alarms, fun() ->
         Report(check_active_alarms, ok)
     end),
-    ok = meck:expect(rqm_checks, check_memory_usage, fun() ->
+    ok = meck:expect(rqm_checks_resources, check_memory_usage, fun() ->
         Report(check_memory_usage, {ok, sufficient})
     end),
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, fun() ->
@@ -6988,7 +6988,7 @@ unanswered_queue_fails_disk_check_test(_Config) ->
     try
         ?assertEqual(
             {error, {queue_size_unknown, [{Resource, timeout}]}},
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
+            from_other_process(fun() -> rqm_checks_resources:estimate_queues_disk_usage([Q], []) end)
         ),
         %% The production wording, with the 30 s call timeout (#317).
         ?assertEqual(
@@ -7031,7 +7031,7 @@ gone_queue_fails_disk_check_test(_Config) ->
     ok = meck:expect(rabbit_amqqueue, lookup, fun(_) -> {ok, Q} end),
     ?assertEqual(
         {error, {queue_size_unknown, [{amqqueue:get_name(Q), unreachable}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
+        from_other_process(fun() -> rqm_checks_resources:estimate_queues_disk_usage([Q], []) end)
     ).
 
 %% A queue that cannot be asked because it was deleted after the queue list
@@ -7048,11 +7048,15 @@ deleted_or_moved_queue_read_again_test(_Config) ->
     try
         ?assertEqual(
             {ok, 0},
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone], []) end)
+            from_other_process(fun() ->
+                rqm_checks_resources:estimate_queues_disk_usage([Gone], [])
+            end)
         ),
         ?assertMatch(
             {ok, Usage} when Usage > 0,
-            from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Gone, Moved], []) end)
+            from_other_process(fun() ->
+                rqm_checks_resources:estimate_queues_disk_usage([Gone, Moved], [])
+            end)
         )
     after
         exit(Answering, kill)
@@ -7099,7 +7103,9 @@ disk_check_asks_queues_at_once_test(_Config) ->
     Queues = [queue_with_pid(<<"answers">>, Answering) | HungQueues],
     try
         Started = erlang:monotonic_time(millisecond),
-        Result = from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage(Queues, []) end),
+        Result = from_other_process(fun() ->
+            rqm_checks_resources:estimate_queues_disk_usage(Queues, [])
+        end),
         Elapsed = erlang:monotonic_time(millisecond) - Started,
         ?assertEqual(
             {error, {queue_size_unknown, [{amqqueue:get_name(Q), timeout} || Q <- HungQueues]}},
@@ -7111,7 +7117,7 @@ disk_check_asks_queues_at_once_test(_Config) ->
         ?assertMatch(
             {ok, Usage} when Usage > 0,
             from_other_process(fun() ->
-                rqm_checks:estimate_queues_disk_usage(
+                rqm_checks_resources:estimate_queues_disk_usage(
                     [queue_with_pid(<<"answers">>, Answering)], []
                 )
             end)
@@ -7132,13 +7138,13 @@ stuck_queue_size_asker_unanswered_test(_Config) ->
     ),
     ?assertEqual(
         {error, {queue_size_unknown, [{Resource, timeout}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
+        from_other_process(fun() -> rqm_checks_resources:estimate_queues_disk_usage([Q], []) end)
     ),
     %% An asker that crashes there counts as unreachable.
     ok = meck:expect(rabbit_amqqueue, info, fun(_, _) -> exit(noproc) end),
     ?assertEqual(
         {error, {queue_size_unknown, [{Resource, unreachable}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], []) end)
+        from_other_process(fun() -> rqm_checks_resources:estimate_queues_disk_usage([Q], []) end)
     ).
 
 queue_with_pid(Name, Pid) ->
@@ -7456,6 +7462,7 @@ start_refused_while_local_plugin_not_ready_test(_Config) ->
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_resources, [passthrough, no_link]),
     ok = meck:new(rqm_checks_suitability, [passthrough, no_link]),
     ok = meck:new(rqm_checks_queue_set, [passthrough, no_link]),
     ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
@@ -7467,9 +7474,9 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks_suitability, check_queue_synchronization, 2, ok),
     ok = meck:expect(rqm_checks_queue_set, vhost_queues, 1, []),
     ok = meck:expect(rqm_checks_suitability, queue_suitability, 3, {ok, []}),
-    ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
-    ok = meck:expect(rqm_checks, check_active_alarms, 0, ok),
-    ok = meck:expect(rqm_checks, check_memory_usage, 0, {ok, sufficient}),
+    ok = meck:expect(rqm_checks_resources, check_disk_space, 5, {ok, sufficient}),
+    ok = meck:expect(rqm_checks_resources, check_active_alarms, 0, ok),
+    ok = meck:expect(rqm_checks_resources, check_memory_usage, 0, {ok, sufficient}),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, ok),
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, ok),
@@ -12005,7 +12012,7 @@ failed_disk_reading_reported_as_unknown_test(_Config) ->
     ok = meck:new(rabbit_disk_monitor, [non_strict, no_link]),
     ok = meck:expect(rabbit_disk_monitor, get_disk_free, fun() -> erlang:error(boom) end),
     ok = meck:expect(rabbit_disk_monitor, get_disk_free_limit, fun() -> 0 end),
-    Result = rqm_checks:check_disk_space(<<"/">>, undefined, []),
+    Result = rqm_checks_resources:check_disk_space(<<"/">>, undefined, []),
     ?assertMatch({error, {insufficient_disk_space, #{reason := disk_space_unknown}}}, Result),
     ?assertEqual(
         <<"Unable to determine free disk space on one or more cluster nodes.">>,
@@ -12019,7 +12026,7 @@ failed_memory_reading_reported_as_unknown_test(_Config) ->
     ok = meck:new(vm_memory_monitor, [non_strict, no_link]),
     ok = meck:expect(vm_memory_monitor, get_rss_memory, fun() -> erlang:error(boom) end),
     ok = meck:expect(vm_memory_monitor, get_total_memory, fun() -> 100 end),
-    Result = rqm_checks:check_memory_usage(),
+    Result = rqm_checks_resources:check_memory_usage(),
     ?assertMatch({error, {memory_usage_unknown, #{nodes := [{_, {error, _}}]}}}, Result),
     Text = rqm_checks_format:format_validation_error(Result),
     ?assertMatch({match, _}, re:run(Text, "could not be read on 1 node\\(s\\)")),
@@ -12033,7 +12040,7 @@ memory_over_limit_reported_before_unknown_test(_Config) ->
     ok = meck:expect(vm_memory_monitor, get_total_memory, fun() -> 100 end),
     ?assertMatch(
         {error, {memory_usage_too_high, #{problematic_nodes := [{_, {ok, 99, 99, 100}}]}}},
-        rqm_checks:check_memory_usage()
+        rqm_checks_resources:check_memory_usage()
     ).
 
 %% A node whose boot state cannot be read counts as not booted.
@@ -12757,7 +12764,7 @@ disk_check_does_not_ask_timed_out_queues_test(_Config) ->
     Name = amqqueue:get_name(Q),
     ?assertEqual(
         {error, {queue_size_unknown, [{Name, timeout}]}},
-        from_other_process(fun() -> rqm_checks:estimate_queues_disk_usage([Q], [Name]) end)
+        from_other_process(fun() -> rqm_checks_resources:estimate_queues_disk_usage([Q], [Name]) end)
     ),
     receive
         {'$gen_call', _, {info, _}} = Call -> ct:fail({queue_asked, Call})
@@ -12770,9 +12777,11 @@ start_shares_timed_out_queues_with_disk_check_test(_Config) ->
     mock_validation_chain(),
     TimedOut = [rabbit_misc:r(<<"/">>, queue, <<"q1">>)],
     ok = meck:expect(rqm_checks_suitability, queue_suitability, 3, {ok, TimedOut}),
-    ok = meck:expect(rqm_checks, check_disk_space, 5, {error, {insufficient_disk_space, #{}}}),
+    ok = meck:expect(
+        rqm_checks_resources, check_disk_space, 5, {error, {insufficient_disk_space, #{}}}
+    ),
     _ = rqm:validate_migration(#{vhost => <<"/">>}),
-    ?assert(meck:called(rqm_checks, check_disk_space, ['_', '_', '_', '_', TimedOut])).
+    ?assert(meck:called(rqm_checks_resources, check_disk_space, ['_', '_', '_', '_', TimedOut])).
 
 %% So does /check.
 check_shares_timed_out_queues_with_disk_check_test(_Config) ->

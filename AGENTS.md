@@ -31,6 +31,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_checks_cluster.erl` | Cluster checks | Shovel plugin, Khepri, relaxed checks setting, snapshots, partitions and running nodes |
 | `rqm_checks_queue_set.erl` | Queue set | The queues a migration moves, how a run narrows them, leader balance and the queue count check |
 | `rqm_checks_suitability.erl` | Queue suitability | Mirror synchronization, and whether each queue's arguments, policies, name and length suit a quorum queue |
+| `rqm_checks_resources.erl` | Resource checks | Free disk space for the queues a migration would move, active alarms and memory use |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -358,9 +359,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 **System Checks:**
 - `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
-- `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
-- `check_active_alarms/0` - Check for memory/disk alarms
-- `check_memory_usage/0` - Verify memory usage acceptable
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
 
 ### `rqm_shovel.erl` (Shovel Management)
@@ -466,9 +464,6 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_checks.erl`
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `queue_check_results/3` - The synchronization and suitability checks' results over `VHostQueues`, computed once by `/check` for its system checks and its per-queue results
-- `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
-- `check_active_alarms/0` - Check for active RabbitMQ alarms
-- `check_memory_usage/0` - Validate memory usage is within limits
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
 
@@ -499,8 +494,15 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `queue_synchronization/2` - The same over a given `VHostQueues` list, `(QueueNames, VHostQueues)`; `rqm_checks:queue_check_results/3` uses it
 - `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging
 - `check_queue_suitability/2` - Comprehensive queue eligibility, `(VHost, Opts)`; honours `queue_names` in `Opts`; `/3` takes `VHostQueues` too
-- `queue_suitability/3` - As `check_queue_suitability/3`, with the queues whose count did not answer in time, which a start's disk check (`rqm_checks:check_disk_space/5`) takes as not reporting their size
+- `queue_suitability/3` - As `check_queue_suitability/3`, with the queues whose count did not answer in time, which a start's disk check (`rqm_checks_resources:check_disk_space/5`) takes as not reporting their size
 - `over_quorum_length_limit_issues/1` - The queues holding more messages or bytes than their quorum queue's length limit, as `unsuitable_queue` records, and apart from them the queues with a limit that did not answer; `rqm` runs it again after preparation, before any queue work (#436)
+
+### `rqm_checks_resources.erl` (Resource Checks)
+
+- `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
+- `check_disk_space/5` - The same over a given `VHostQueues` list, taking the queues that did not answer the suitability check (`rqm_checks_suitability:queue_suitability/3`) as not reporting their size, without asking them again
+- `check_active_alarms/0` - Check for active RabbitMQ alarms
+- `check_memory_usage/0` - Validate memory usage is within limits
 
 ### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`
