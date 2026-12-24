@@ -5610,10 +5610,11 @@ default_queue_type_set_only_when_completed_test(_Config) ->
         )
     ).
 
-%% The migration's changes to queues, bindings and the vhost name one acting
-%% user, rmq-queue-migration, in RabbitMQ's events, as rabbitmq_shovel names
-%% rmq-shovel (#166): setting the default queue type, copying a binding and
-%% deleting the source queue. The queue declarations pass the same macro.
+%% The migration's changes to queues, bindings, the vhost and its shovels'
+%% parameters name one acting user, rmq-queue-migration, in RabbitMQ's events,
+%% as rabbitmq_shovel names rmq-shovel (#166, #474): setting the default queue
+%% type, copying a binding, declaring a quorum queue, deleting the source
+%% queue, and setting and clearing a shovel's parameter.
 migration_acts_as_one_user_test(_Config) ->
     User = <<"rmq-queue-migration">>,
     ?assertEqual(User, ?RQM_ACTING_USER),
@@ -5639,7 +5640,32 @@ migration_acts_as_one_user_test(_Config) ->
     ok = meck:new(rabbit_amqqueue, [no_link]),
     ok = meck:expect(rabbit_amqqueue, delete, 4, {ok, 0}),
     _ = rqm:delete_source_queue(queue, Source),
-    ?assertEqual(1, meck:num_calls(rabbit_amqqueue, delete, [queue, false, false, User])).
+    ?assertEqual(1, meck:num_calls(rabbit_amqqueue, delete, [queue, false, false, User])),
+    ok = meck:expect(rabbit_amqqueue, declare, 6, {new, queue}),
+    Args = [{<<"x-queue-type">>, longstr, <<"quorum">>}],
+    {new, queue} = rqm:declare_quorum_queue(Destination, Args),
+    ?assertEqual(
+        1,
+        meck:num_calls(rabbit_amqqueue, declare, [Destination, true, false, Args, none, User])
+    ),
+    %% The first start raises, so the parameter is cleared before the retry,
+    %% and cleared again by the cleanup.
+    ok = meck:new(rabbit_runtime_parameters, [no_link]),
+    ok = meck:expect(
+        rabbit_runtime_parameters, set, 5, meck:seq([meck:raise(error, start_failed), ok])
+    ),
+    ok = meck:expect(rabbit_runtime_parameters, clear, 4, ok),
+    ok = meck:expect(rabbit_runtime_parameters, lookup, 3, [{value, []}]),
+    ok = rqm_shovel:create_with_retry(<<"/">>, <<"s">>, [], 2),
+    ?assertEqual(
+        2,
+        meck:num_calls(rabbit_runtime_parameters, set, [<<"/">>, <<"shovel">>, <<"s">>, [], User])
+    ),
+    ok = rqm_shovel:cleanup(<<"s">>, <<"/">>),
+    ?assertEqual(
+        2, meck:num_calls(rabbit_runtime_parameters, clear, [<<"/">>, <<"shovel">>, <<"s">>, User])
+    ),
+    ?assertEqual(2, meck:num_calls(rabbit_runtime_parameters, clear, 4)).
 
 %% The child process hangs in its own status check, so the worker's wait
 %% runs out.

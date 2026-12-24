@@ -421,6 +421,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 
 ### `rqm_util.erl`
 - `has_ha_policy/1` - Check if queue has HA policy applied
+- `has_policy_key/2` - Whether the queue's effective policy sets a key; `has_ha_policy/1` and the checks' expires and message TTL lookups use it
 - `has_all_mirrors_synchronized/1` - Check if all mirrors are synchronized
 - `base64url_encode/1` - URL-safe base64 encoding for migration IDs
 - `base64url_decode/1` - URL-safe base64 decoding

@@ -77,6 +77,7 @@
 %% Exported for testing
 -ifdef(TEST).
 -export([
+    declare_quorum_queue/2,
     message_ttl_opts/1,
     format_migration_error/2,
     start_with_lock/3,
@@ -2758,7 +2759,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
 
     % Create the final quorum queue (no name conflict now)
     NewQ =
-        case rabbit_amqqueue:declare(FinalResource, true, false, NewArgs, none, ?RQM_ACTING_USER) of
+        case declare_quorum_queue(FinalResource, NewArgs) of
             {new, Queue} ->
                 ?LOG_DEBUG("rqm: created final quorum ~ts", [rabbit_misc:rs(FinalResource)]),
                 Queue;
@@ -2825,7 +2826,7 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
     NewArgs = convert_args(amqqueue:get_arguments(Q)),
 
     NewQ =
-        case rabbit_amqqueue:declare(NewResource, true, false, NewArgs, none, ?RQM_ACTING_USER) of
+        case declare_quorum_queue(NewResource, NewArgs) of
             {new, Queue} ->
                 ?LOG_DEBUG("rqm: created new queue ~ts", [rabbit_misc:rs(NewResource)]),
                 Queue;
@@ -2870,6 +2871,11 @@ copy_bindings(Bindings, Source, Destination) ->
                 length(FailedBindings), rabbit_misc:rs(Source), FailedBindings
             ])
     end.
+
+%% Declares a durable quorum queue, the temporary or the final one, with the
+%% converted arguments, as the migration's acting user.
+declare_quorum_queue(Resource, Args) ->
+    rabbit_amqqueue:declare(Resource, true, false, Args, none, ?RQM_ACTING_USER).
 
 %% Deletes a queue the migration has moved, or an empty one it replaces.
 delete_source_queue(Q, Resource) ->

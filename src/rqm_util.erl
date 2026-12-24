@@ -39,6 +39,7 @@
 %% Public API
 -export([
     has_ha_policy/1,
+    has_policy_key/2,
     migration_eligibility/1,
     has_all_mirrors_synchronized/1,
     filter_by_queue_names/2,
@@ -68,9 +69,14 @@
 ]).
 
 has_ha_policy(Q) ->
+    has_policy_key(Q, <<"ha-mode">>).
+
+%% @doc Whether the queue's effective policy definition sets Key.
+-spec has_policy_key(amqqueue:amqqueue(), binary()) -> boolean().
+has_policy_key(Q, Key) ->
     case rabbit_policy:effective_definition(Q) of
         EffectivePolicies when is_list(EffectivePolicies) ->
-            proplists:lookup(<<"ha-mode">>, EffectivePolicies) =/= none;
+            proplists:lookup(Key, EffectivePolicies) =/= none;
         _ ->
             false
     end.

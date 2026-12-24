@@ -27,10 +27,9 @@
 %% Progress update configuration
 -define(DEFAULT_PROGRESS_UPDATE_FREQUENCY, 10).
 
-%% The acting user of the migration's changes to queues, bindings and the
-%% vhost, as rabbitmq_shovel uses rmq-shovel (#166). The migration shovels'
-%% runtime parameters are set and cleared by rqm_shovel, which this does not
-%% cover
+%% The acting user of the migration's changes to queues, bindings, the vhost
+%% and its shovels' runtime parameters, as rabbitmq_shovel uses rmq-shovel
+%% (#166, #474)
 -define(RQM_ACTING_USER, <<"rmq-queue-migration">>).
 
 %% The EC2 API version of every EC2 request
