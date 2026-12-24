@@ -27,6 +27,10 @@
 %% Progress update configuration
 -define(DEFAULT_PROGRESS_UPDATE_FREQUENCY, 10).
 
+%% The acting user of every change the migration makes to RabbitMQ's
+%% definitions, as rabbitmq_shovel uses rmq-shovel (#166)
+-define(RQM_ACTING_USER, <<"rmq-queue-migration">>).
+
 %% The EC2 API version of every EC2 request
 -define(EC2_VERSION_PARAM, "&Version=2016-11-15").
 

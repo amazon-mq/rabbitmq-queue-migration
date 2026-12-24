@@ -495,6 +495,7 @@
     wait_for_migration_timeout_names_queue_test/1,
     crashed_worker_reports_once_test/1,
     default_queue_type_set_only_when_completed_test/1,
+    migration_acts_as_one_user_test/1,
     timed_out_worker_reports_once_test/1,
     queue_completed_as_budget_ends_reported_completed_test/1,
     queue_failed_as_budget_ends_keeps_its_error_test/1,
@@ -1097,6 +1098,7 @@ groups() ->
             wait_for_migration_timeout_names_queue_test,
             crashed_worker_reports_once_test,
             default_queue_type_set_only_when_completed_test,
+            migration_acts_as_one_user_test,
             timed_out_worker_reports_once_test,
             queue_completed_as_budget_ends_reported_completed_test,
             queue_failed_as_budget_ends_keeps_its_error_test,
@@ -5554,6 +5556,37 @@ default_queue_type_set_only_when_completed_test(_Config) ->
             rabbit_vhost, update_metadata, [<<"/">>, #{default_queue_type => <<"quorum">>}, '_']
         )
     ).
+
+%% Every change the migration makes names one acting user, rmq-queue-migration,
+%% in RabbitMQ's events, as rabbitmq_shovel names rmq-shovel (#166): setting
+%% the default queue type, copying a binding and deleting the source queue.
+%% The queue declarations pass the same macro.
+migration_acts_as_one_user_test(_Config) ->
+    User = <<"rmq-queue-migration">>,
+    ?assertEqual(User, ?RQM_ACTING_USER),
+    ok = meck:new(rabbit_vhost, [no_link]),
+    ok = meck:expect(rabbit_vhost, update_metadata, 3, ok),
+    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
+    ?assertEqual(1, meck:num_calls(rabbit_vhost, update_metadata, ['_', '_', User])),
+    ok = meck:new(rabbit_binding, [no_link]),
+    ok = meck:expect(rabbit_binding, add, 2, ok),
+    Source = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Destination = rabbit_misc:r(<<"/">>, queue, <<"tmp_q">>),
+    Binding = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"x">>),
+        key = <<"k">>,
+        destination = Source,
+        args = []
+    },
+    _ = rqm:copy_bindings([Binding], Source, Destination),
+    ?assertEqual(
+        1,
+        meck:num_calls(rabbit_binding, add, [Binding#binding{destination = Destination}, User])
+    ),
+    ok = meck:new(rabbit_amqqueue, [no_link]),
+    ok = meck:expect(rabbit_amqqueue, delete, 4, {ok, 0}),
+    _ = rqm:delete_source_queue(queue, Source),
+    ?assertEqual(1, meck:num_calls(rabbit_amqqueue, delete, [queue, false, false, User])).
 
 %% The child process hangs in its own status check, so the worker's wait
 %% runs out.

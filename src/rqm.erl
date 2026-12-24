@@ -109,7 +109,9 @@
     completed_after_budget/3,
     node_snapshot/1,
     extract_snapshots_from_preparation_state/1,
-    handle_migration_result/3
+    handle_migration_result/3,
+    copy_bindings/3,
+    delete_source_queue/2
 ]).
 -endif.
 
@@ -845,9 +847,7 @@ maybe_set_default_queue_type(VHost, QueueType) when is_binary(QueueType) ->
     ?LOG_INFO(
         "rqm: setting default queue type of vhost ~ts to ~ts", [VHost, QueueType]
     ),
-    try
-        rabbit_vhost:update_metadata(VHost, #{default_queue_type => QueueType}, <<"internal_user">>)
-    of
+    try rabbit_vhost:update_metadata(VHost, #{default_queue_type => QueueType}, ?RQM_ACTING_USER) of
         ok ->
             ok;
         {error, Reason} ->
@@ -2757,9 +2757,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
 
     % Create the final quorum queue (no name conflict now)
     NewQ =
-        case
-            rabbit_amqqueue:declare(FinalResource, true, false, NewArgs, none, <<"internal_user">>)
-        of
+        case rabbit_amqqueue:declare(FinalResource, true, false, NewArgs, none, ?RQM_ACTING_USER) of
             {new, Queue} ->
                 ?LOG_DEBUG("rqm: created final quorum ~ts", [rabbit_misc:rs(FinalResource)]),
                 Queue;
@@ -2826,9 +2824,7 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
     NewArgs = convert_args(amqqueue:get_arguments(Q)),
 
     NewQ =
-        case
-            rabbit_amqqueue:declare(NewResource, true, false, NewArgs, none, <<"internal_user">>)
-        of
+        case rabbit_amqqueue:declare(NewResource, true, false, NewArgs, none, ?RQM_ACTING_USER) of
             {new, Queue} ->
                 ?LOG_DEBUG("rqm: created new queue ~ts", [rabbit_misc:rs(NewResource)]),
                 Queue;
@@ -2860,7 +2856,7 @@ copy_bindings(Bindings, Source, Destination) ->
         ]
     ),
     BindingResults = [
-        rabbit_binding:add(B#binding{destination = Destination}, <<"internaluser">>)
+        rabbit_binding:add(B#binding{destination = Destination}, ?RQM_ACTING_USER)
      || B <- FilteredBindings
     ],
     case [R || R <- BindingResults, R =/= ok] of
@@ -2877,7 +2873,7 @@ copy_bindings(Bindings, Source, Destination) ->
 %% Deletes a queue the migration has moved, or an empty one it replaces.
 delete_source_queue(Q, Resource) ->
     try
-        case rabbit_amqqueue:delete(Q, false, false, <<"migration_user">>) of
+        case rabbit_amqqueue:delete(Q, false, false, ?RQM_ACTING_USER) of
             {ok, _} ->
                 ?LOG_DEBUG("rqm: deleted source queue ~ts", [rabbit_misc:rs(Resource)]);
             Error ->
