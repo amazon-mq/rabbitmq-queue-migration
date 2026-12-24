@@ -117,16 +117,8 @@ public class TestConfiguration {
    * A connection factory for an AMQP endpoint and virtual host, using TLS in load balancer mode.
    */
   public ConnectionFactory amqpConnectionFactory(AmqpEndpoint endpoint, String virtualHost) {
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(endpoint.getHostname());
-    factory.setPort(endpoint.getPort());
-    factory.setUsername(endpoint.getUsername());
-    factory.setPassword(endpoint.getPassword());
-    factory.setVirtualHost(virtualHost);
-    if (isLoadBalancerMode()) {
-      factory.useSslProtocol(getSslContext());
-    }
-    return factory;
+    return clusterTopology.amqpConnectionFactory(
+        endpoint.getHostname(), endpoint.getPort(), virtualHost);
   }
 
   /** Create a QueueMigrationClient configured for this topology. */

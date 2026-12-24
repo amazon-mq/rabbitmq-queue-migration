@@ -1,5 +1,6 @@
 package com.amazon.mq.rabbitmq;
 
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.ClientParameters;
 import com.rabbitmq.http.client.JdkHttpClientHttpLayer;
@@ -232,5 +233,22 @@ public class ClusterTopology {
 
   public SSLContext getSslContext() {
     return sslContext;
+  }
+
+  /**
+   * A connection factory for an AMQP host and port and a virtual host, with this topology's
+   * credentials, using TLS in load balancer mode.
+   */
+  public ConnectionFactory amqpConnectionFactory(String host, int port, String virtualHost) {
+    ConnectionFactory factory = new ConnectionFactory();
+    factory.setHost(host);
+    factory.setPort(port);
+    factory.setUsername(username);
+    factory.setPassword(password);
+    factory.setVirtualHost(virtualHost);
+    if (loadBalancerMode) {
+      factory.useSslProtocol(sslContext);
+    }
+    return factory;
   }
 }
