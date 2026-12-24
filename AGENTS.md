@@ -24,6 +24,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
+| `rqm_checks_format.erl` | Check failure reasons | The readable reasons for failed checks |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -477,7 +478,11 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_cluster_partitions/0` - Verify no cluster partitions and all nodes up
 - `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
+
+### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`
+- `format_too_many_queues_error/1`, `format_no_aws_credentials_error/1`, `format_data_volume_not_found_error/1`, `format_snapshot_not_permitted_error/1`, `format_over_quorum_length_limit_error/2` - The reasons for single checks, which `rqm` also logs
+- `unsuitable_queue_count/1` - How many queues a list of `unsuitable_queue` records names
 
 ### `rqm_compat_checker.erl`
 - `check_all_vhosts/0` - Check compatibility across all vhosts
