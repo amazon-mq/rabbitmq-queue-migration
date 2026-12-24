@@ -12076,7 +12076,7 @@ failed_prep_snapshot_delete_listed_test(_Config) ->
         {_, Owner, _} = prep_suspend_and_register(1),
         ok = rqm_listener_guard:coordinator_done(Owner, false),
         ok = wait_for_listed(1, [prep_entry()]),
-        ?assertNot(rqm_util:has_restorable_snapshots(prep_snapshots_of(1)))
+        ?assertNot(rqm_prep_snapshots:has_restorable_snapshots(prep_snapshots_of(1)))
     after
         stop_listener_guard(Guard)
     end.
@@ -12323,8 +12323,12 @@ pending_note_cleared_by_delete_test(Config) ->
 %% rollback restores from.
 kept_prep_snapshots_not_restorable_test(_Config) ->
     Entry = prep_entry(),
-    ?assertNot(rqm_util:has_restorable_snapshots([Entry])),
-    ?assert(rqm_util:has_restorable_snapshots([Entry, {node(), <<"snap-1">>, <<"v">>, <<"i">>}])),
+    ?assertNot(rqm_prep_snapshots:has_restorable_snapshots([Entry])),
+    ?assert(
+        rqm_prep_snapshots:has_restorable_snapshots([
+            Entry, {node(), <<"snap-1">>, <<"v">>, <<"i">>}
+        ])
+    ),
     ok = prep_migration(1, [Entry]),
     #{snapshots := [Formatted]} = rqm_mgmt:migration_to_json_detail(
         element(2, rqm_db:get_migration(migration_id(1)))

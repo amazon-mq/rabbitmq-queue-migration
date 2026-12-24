@@ -341,7 +341,7 @@ orphans_detectable(LockHeld) ->
 
 unresolved_migrations(Migrations) ->
     [
-        {Id, VHost, rqm_util:has_restorable_snapshots(Snapshots)}
+        {Id, VHost, rqm_prep_snapshots:has_restorable_snapshots(Snapshots)}
      || #queue_migration{id = Id, vhost = VHost, snapshots = Snapshots} <- Migrations
     ].
 

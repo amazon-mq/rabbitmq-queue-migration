@@ -857,7 +857,7 @@ log_rollback_skipped(
         [
             rqm_util:format_migration_id(Id),
             acting_user(Context),
-            skipped_snapshots_warning(rqm_util:has_restorable_snapshots(Snapshots))
+            skipped_snapshots_warning(rqm_prep_snapshots:has_restorable_snapshots(Snapshots))
         ]
     );
 log_rollback_skipped(_To, _Change, _Migration, _Context) ->

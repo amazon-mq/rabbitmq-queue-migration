@@ -30,6 +30,7 @@
     dispose/4,
     entry/2,
     is_preparation_entry/1,
+    has_restorable_snapshots/1,
     queue_work_may_have_started/1,
     pending_state/2,
     record_kept/2,
@@ -163,6 +164,22 @@ entry(Node, {SnapshotId, VolumeId, InstanceId}) ->
 -spec is_preparation_entry(tuple()) -> boolean().
 is_preparation_entry({_Node, _Id, _Volume, _Instance, preparation}) -> true;
 is_preparation_entry(_) -> false.
+
+%% @doc Whether a migration's recorded snapshots can be restored from. In
+%% snapshot mode none, each node's entry is a <<"none">> placeholder. A
+%% snapshot kept after a preparation that never reached queue work is not
+%% one to restore from (#298).
+-spec has_restorable_snapshots(undefined | [tuple()]) -> boolean().
+has_restorable_snapshots(undefined) ->
+    false;
+has_restorable_snapshots(Snapshots) ->
+    lists:any(
+        fun(Snapshot) ->
+            element(2, Snapshot) =/= <<"none">> andalso
+                not is_preparation_entry(Snapshot)
+        end,
+        Snapshots
+    ).
 
 %% Adds the entries to the migration record, so that its status lists them.
 -spec record_kept(term(), [tuple()]) -> ok.
