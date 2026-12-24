@@ -20,6 +20,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
+| `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
@@ -269,7 +270,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Update Frequency**: Configurable via `progress_update_frequency` (default: 10 messages between status writes)
 - **Verification on completion**: After the shovel reports completion, `rqm:verify_and_update_progress/5` reads the source and destination message counts and writes the actual delivered count via `rqm_db:update_queue_status_progress/3`
 - **Real-time Updates**: Database updated as queues complete each phase
-- **Percentage Calculation**: `rqm_mgmt:calculate_progress_percentage/2` computes `trunc((completed / total) * 100)`
+- **Percentage Calculation**: `rqm_mgmt_json:calculate_progress_percentage/2` computes `trunc((completed / total) * 100)`
 
 **Note:** The setting `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration = true` must be enabled **before** migration (validated during pre-migration checks). This allows applications to redeclare queues with classic arguments after migration without errors.
 
@@ -325,6 +326,12 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `accept_compatibility_check/2` - Handle POST /api/queue-migration/check/:vhost
 - `accept_interrupt/3` - Handle POST /api/queue-migration/interrupt/:migration_id
 - `to_json/2` - Format responses for status endpoints
+
+### `rqm_mgmt_json.erl` (HTTP API JSON)
+
+- `migration_to_json/1`, `migration_to_json_detail/1` - A migration record as JSON, for the status list and for one migration (with its snapshots); `rqm:get_rollback_pending_migration_json/0` uses the detail form
+- `queue_status_to_json/1` - A queue status record as JSON, with `skip_reasons` for a skipped queue
+- `json_text/1` - A binary that is valid UTF-8 as it is, any other as Latin-1, so that `rabbit_json` can encode it
 
 ### `rqm_checks.erl` (Validation)
 

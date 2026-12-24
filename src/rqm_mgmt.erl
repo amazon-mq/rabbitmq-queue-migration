@@ -7,7 +7,7 @@
 
 -behaviour(rabbit_mgmt_extension).
 
--export([dispatcher/0, web_ui/0, to_json/2, migration_to_json_detail/1]).
+-export([dispatcher/0, web_ui/0, to_json/2]).
 -export([
     init/2,
     service_available/2,
@@ -25,8 +25,6 @@
     parse_all_options/2,
     decode_body/1,
     maybe_parse_json_body/2,
-    migration_to_json/1,
-    queue_status_to_json/1,
     format_queue_checks/1,
     format_readiness/1,
     start_validated_migration/3,
@@ -169,7 +167,7 @@ to_json(ReqData, {rollback_pending, Context}) ->
         [Migration | _] = Pending ->
             %% The most recent one, and how many there are: every one of them
             %% blocks new migrations until it is marked.
-            Detail0 = migration_to_json_detail(Migration),
+            Detail0 = rqm_mgmt_json:migration_to_json_detail(Migration),
             Detail1 = Detail0#{rollback_pending_count => length(Pending)},
             Json = rabbit_json:encode(Detail1),
             {Json, ReqData, {rollback_pending, Context}};
@@ -188,7 +186,7 @@ to_json(ReqData, {status_list, Context}) ->
     Detectable = orphans_detectable(Status, lists:any(fun rqm_db:is_unfinished/1, Migrations)),
     MigrationData = [
         begin
-            MigrationJson = migration_to_json(M),
+            MigrationJson = rqm_mgmt_json:migration_to_json(M),
             MigrationJson#{orphaned => orphaned(M, Detectable)}
         end
      || M <- Migrations
@@ -207,13 +205,13 @@ to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} =
     Detectable = orphans_detectable(Status, rqm_db:is_unfinished(Migration)),
     Json = rabbit_json:encode(#{
         migration => begin
-            Detail = migration_to_json_detail(Migration),
+            Detail = rqm_mgmt_json:migration_to_json_detail(Migration),
             Detail#{
                 orphaned => orphaned(Migration, Detectable),
                 failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
             }
         end,
-        queues => [queue_status_to_json(Q) || Q <- QueueStatuses]
+        queues => [rqm_mgmt_json:queue_status_to_json(Q) || Q <- QueueStatuses]
     }),
     {Json, ReqData, {status_detail, Context}}.
 
@@ -364,7 +362,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks:format_validation_error(Error),
-                unsynchronized_queues => [json_text(Name) || Name <- QueueNames]
+                unsynchronized_queues => [rqm_mgmt_json:json_text(Name) || Name <- QueueNames]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {rollback_pending, Pending}} = Error ->
@@ -481,167 +479,6 @@ accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
         error ->
             not_found_reply(ReqData, {EndpointType, Context})
     end.
-
-migration_to_json(#queue_migration{
-    id = Id,
-    vhost = VHost,
-    started_at = StartedAt,
-    completed_at = CompletedAt,
-    total_queues = TotalQueues,
-    completed_queues = CompletedQueues,
-    skipped_queues = SkippedQueues,
-    status = Status,
-    skip_unsuitable_queues = SkipUnsuitableQueues,
-    tolerance = Tolerance,
-    error = Error
-}) ->
-    #{
-        id => rqm_util:format_migration_id(Id),
-        display_id => format_display_id(Id, VHost, StartedAt),
-        vhost => json_text(VHost),
-        started_at => format_timestamp(StartedAt),
-        completed_at => format_timestamp(CompletedAt),
-        total_queues => TotalQueues,
-        completed_queues => CompletedQueues,
-        skipped_queues => SkippedQueues,
-        progress_percentage => calculate_progress_percentage(CompletedQueues, TotalQueues),
-        status => Status,
-        skip_unsuitable_queues => SkipUnsuitableQueues,
-        tolerance => undefined_to_null(Tolerance),
-        error => error_to_json(Error)
-    }.
-
-migration_to_json_detail(#queue_migration{
-    id = Id,
-    vhost = VHost,
-    started_at = StartedAt,
-    completed_at = CompletedAt,
-    total_queues = TotalQueues,
-    completed_queues = CompletedQueues,
-    skipped_queues = SkippedQueues,
-    status = Status,
-    snapshots = Snapshots,
-    skip_unsuitable_queues = SkipUnsuitableQueues,
-    tolerance = Tolerance,
-    error = Error
-}) ->
-    #{
-        id => rqm_util:format_migration_id(Id),
-        display_id => format_display_id(Id, VHost, StartedAt),
-        vhost => json_text(VHost),
-        started_at => format_timestamp(StartedAt),
-        completed_at => format_timestamp(CompletedAt),
-        total_queues => TotalQueues,
-        completed_queues => CompletedQueues,
-        skipped_queues => SkippedQueues,
-        progress_percentage => calculate_progress_percentage(CompletedQueues, TotalQueues),
-        status => Status,
-        snapshots => format_snapshots(Snapshots),
-        skip_unsuitable_queues => SkipUnsuitableQueues,
-        tolerance => undefined_to_null(Tolerance),
-        error => error_to_json(Error)
-    }.
-
-queue_status_to_json(#queue_migration_status{
-    queue_resource = Resource,
-    started_at = StartedAt,
-    completed_at = CompletedAt,
-    total_messages = TotalMsgs,
-    migrated_messages = MigratedMsgs,
-    status = Status,
-    error = Error0
-}) ->
-    {Error, SkipReasons} = skip_reasons_json(Status, Error0),
-    maps:merge(
-        #{
-            resource => format_resource(Resource),
-            started_at => format_timestamp(StartedAt),
-            completed_at => format_timestamp(CompletedAt),
-            total_messages => TotalMsgs,
-            migrated_messages => MigratedMsgs,
-            progress_percentage => calculate_progress_percentage(MigratedMsgs, TotalMsgs),
-            status => Status,
-            error => error_to_json(Error)
-        },
-        SkipReasons
-    ).
-
-%% A skipped status holds a list of reasons, or a single reason in records
-%% written by earlier versions. `error` keeps one reason for existing clients.
-skip_reasons_json(skipped, [First | _] = Reasons) ->
-    {First, #{skip_reasons => [error_to_json(R) || R <- Reasons]}};
-skip_reasons_json(skipped, Reason) ->
-    {Reason, #{skip_reasons => [error_to_json(Reason)]}};
-skip_reasons_json(_Status, Error) ->
-    {Error, #{}}.
-
-format_display_id(Id, VHost, _StartedAt) ->
-    json_text(rqm_util:format_display_id(Id, VHost)).
-
-format_resource(#resource{virtual_host = VHost, name = Name}) ->
-    #{
-        vhost => json_text(VHost),
-        name => json_text(Name)
-    }.
-
-format_timestamp(undefined) ->
-    null;
-format_timestamp(Timestamp) ->
-    {{Year, Month, Day}, {Hour, Minute, Second}} = calendar:now_to_datetime(Timestamp),
-    list_to_binary(
-        io_lib:format(
-            "~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w",
-            [Year, Month, Day, Hour, Minute, Second]
-        )
-    ).
-
-undefined_to_null(undefined) ->
-    null;
-undefined_to_null(Error) ->
-    Error.
-
-error_to_json(Error) when is_binary(Error) ->
-    json_text(Error);
-error_to_json(Error) ->
-    undefined_to_null(Error).
-
-%% rabbit_json cannot encode a binary that is not valid UTF-8, and one such
-%% value fails the whole status response. A migration error stored by 1.x can
-%% hold Latin-1 bytes, and a queue name need not be valid UTF-8, so take such
-%% a binary as Latin-1. Valid UTF-8 is taken as written, which misreads the
-%% rare Latin-1 byte sequence that happens to be valid UTF-8.
-json_text(Bin) ->
-    case rqm_util:is_valid_utf8(Bin) of
-        true -> Bin;
-        false -> unicode:characters_to_binary(Bin, latin1)
-    end.
-
-calculate_progress_percentage(_, 0) ->
-    0;
-calculate_progress_percentage(Completed, Total) ->
-    trunc((Completed / Total) * 100).
-
-format_snapshots(undefined) ->
-    [];
-format_snapshots([]) ->
-    [];
-format_snapshots(Snapshots) ->
-    [format_snapshot(Snapshot) || Snapshot <- Snapshots].
-
-%% A snapshot kept after a preparation that never reached queue work (#298).
-format_snapshot({Node, SnapshotId, VolumeId, InstanceId, preparation}) ->
-    Snapshot = format_snapshot({Node, SnapshotId, VolumeId, InstanceId}),
-    Snapshot#{kept_after_preparation => true};
-format_snapshot({Node, SnapshotId, VolumeId, InstanceId}) ->
-    #{
-        node => Node,
-        snapshot_id => SnapshotId,
-        volume_id => VolumeId,
-        instance_id => InstanceId
-    };
-%% Records written by 1.0.0 and 1.0.1 have no instance ID.
-format_snapshot({Node, SnapshotId, VolumeId}) ->
-    format_snapshot({Node, SnapshotId, VolumeId, null}).
 
 parse_migration_options(VHost, ReqData) ->
     maybe_parse_json_body(#{vhost => VHost}, read_body(ReqData)).
@@ -972,7 +809,7 @@ format_readiness(#{
     queue_checks := QueueChecks
 }) ->
     #{
-        vhost => json_text(VHost),
+        vhost => rqm_mgmt_json:json_text(VHost),
         overall_ready => Ready,
         skip_unsuitable_queues => Skip,
         system_checks => format_system_checks(SysChecks),
@@ -991,11 +828,16 @@ format_queue_checks(#{summary := Summary, results := Results}) ->
 queue_sort_key(#resource{virtual_host = VHost, name = Name}) -> {VHost, Name}.
 
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {compatible, _}}) ->
-    #{name => json_text(Name), vhost => json_text(VHost), compatible => true, issues => []};
+    #{
+        name => rqm_mgmt_json:json_text(Name),
+        vhost => rqm_mgmt_json:json_text(VHost),
+        compatible => true,
+        issues => []
+    };
 format_queue_result({#resource{name = Name, virtual_host = VHost}, {unsuitable, Issues}}) ->
     #{
-        name => json_text(Name),
-        vhost => json_text(VHost),
+        name => rqm_mgmt_json:json_text(Name),
+        vhost => rqm_mgmt_json:json_text(VHost),
         compatible => false,
         issues => [format_issue(I) || I <- Issues]
     }.

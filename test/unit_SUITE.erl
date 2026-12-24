@@ -2489,9 +2489,9 @@ status_json_converts_latin1_error_test(_Config) ->
             ?assertEqual(Expected, Error)
         end,
         [
-            rqm_mgmt:migration_to_json(Migration),
-            rqm_mgmt:migration_to_json_detail(Migration),
-            rqm_mgmt:queue_status_to_json(QueueStatus)
+            rqm_mgmt_json:migration_to_json(Migration),
+            rqm_mgmt_json:migration_to_json_detail(Migration),
+            rqm_mgmt_json:queue_status_to_json(QueueStatus)
         ]
     ).
 
@@ -4203,13 +4203,13 @@ queue_count_result_excludes_skipped_queues_test(_Config) ->
 
 %% `error` keeps the first reason so existing clients still get one value.
 skipped_status_json_lists_all_reasons_test(_Config) ->
-    Json = rqm_mgmt:queue_status_to_json(skipped_status([queue_expires, message_ttl])),
+    Json = rqm_mgmt_json:queue_status_to_json(skipped_status([queue_expires, message_ttl])),
     ?assertEqual(queue_expires, maps:get(error, Json)),
     ?assertEqual([queue_expires, message_ttl], maps:get(skip_reasons, Json)).
 
 %% Records written before skip_reasons hold a single reason atom.
 skipped_status_json_with_one_reason_test(_Config) ->
-    Json = rqm_mgmt:queue_status_to_json(skipped_status(unsuitable_overflow)),
+    Json = rqm_mgmt_json:queue_status_to_json(skipped_status(unsuitable_overflow)),
     ?assertEqual(unsuitable_overflow, maps:get(error, Json)),
     ?assertEqual([unsuitable_overflow], maps:get(skip_reasons, Json)).
 
@@ -4497,11 +4497,11 @@ status_converts_latin1_vhost_name_test(_Config) ->
         migrated_messages = 1
     },
     #{<<"vhost">> := Name, <<"display_id">> := DisplayId} =
-        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:migration_to_json(M))),
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt_json:migration_to_json(M))),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, Name),
     ?assertMatch(<<"caf\x{E9} ("/utf8, _/binary>>, DisplayId),
     #{<<"resource">> := #{<<"vhost">> := QVHost}} =
-        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:queue_status_to_json(Q))),
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt_json:queue_status_to_json(Q))),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, QVHost).
 
 %% A start refused for unsynchronized queues gets its 400 even when a queue
@@ -8367,7 +8367,9 @@ status_json_converts_latin1_queue_name_test(_Config) ->
                 status = completed
             },
             #{<<"resource">> := Resource} =
-                rabbit_json:decode(rabbit_json:encode(rqm_mgmt:queue_status_to_json(QueueStatus))),
+                rabbit_json:decode(
+                    rabbit_json:encode(rqm_mgmt_json:queue_status_to_json(QueueStatus))
+                ),
             ?assertEqual(#{<<"vhost">> => <<"/">>, <<"name">> => Expected}, Resource)
         end,
         [
@@ -8399,7 +8401,9 @@ old_snapshot_record_json_test(_Config) ->
     {ok, _} = rqm_db:update_migration_snapshots(Id, [{node(), <<"snap-1">>, <<"vol-1">>}]),
     {ok, Migration} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
     %% The status detail and rollback-pending endpoints both encode this.
-    Json = rabbit_json:decode(rabbit_json:encode(rqm_mgmt:migration_to_json_detail(Migration))),
+    Json = rabbit_json:decode(
+        rabbit_json:encode(rqm_mgmt_json:migration_to_json_detail(Migration))
+    ),
     ?assertEqual(
         [
             #{
@@ -12389,7 +12393,7 @@ kept_prep_snapshots_not_restorable_test(_Config) ->
         ])
     ),
     ok = prep_migration(1, [Entry]),
-    #{snapshots := [Formatted]} = rqm_mgmt:migration_to_json_detail(
+    #{snapshots := [Formatted]} = rqm_mgmt_json:migration_to_json_detail(
         element(2, rqm_db:get_migration(migration_id(1)))
     ),
     ?assertMatch(#{snapshot_id := <<"snap-prep">>, kept_after_preparation := true}, Formatted).
