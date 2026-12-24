@@ -4447,7 +4447,7 @@ compat_results_convert_latin1_queue_name_test(_Config) ->
     #{<<"results">> := [#{<<"name">> := Name}]} =
         rabbit_json:decode(
             rabbit_json:encode(
-                rqm_mgmt:format_queue_checks(#{summary => Summary, results => Results})
+                rqm_mgmt_check:format_queue_checks(#{summary => Summary, results => Results})
             )
         ),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, Name).
@@ -4470,7 +4470,7 @@ check_all_converts_latin1_vhost_name_test(_Config) ->
         }
     },
     #{<<"vhost">> := Name, <<"queue_checks">> := #{<<"results">> := [#{<<"vhost">> := QName}]}} =
-        rabbit_json:decode(rabbit_json:encode(rqm_mgmt:format_readiness(Readiness))),
+        rabbit_json:decode(rabbit_json:encode(rqm_mgmt_check:format_readiness(Readiness))),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, Name),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, QName).
 
@@ -4622,10 +4622,10 @@ imbalance_details() ->
 check_all_route_checks_vhost_named_all_test(_Config) ->
     ok = meck:new(rabbit_vhost, [no_link]),
     ok = meck:expect(rabbit_vhost, exists, fun(<<"all">>) -> false end),
-    ?assertEqual(all_vhosts, rqm_mgmt:compatibility_check_scope(<<"all">>)),
+    ?assertEqual(all_vhosts, rqm_mgmt_check:compatibility_check_scope(<<"all">>)),
     ok = meck:expect(rabbit_vhost, exists, fun(<<"all">>) -> true end),
-    ?assertEqual(<<"all">>, rqm_mgmt:compatibility_check_scope(<<"all">>)),
-    ?assertEqual(<<"/">>, rqm_mgmt:compatibility_check_scope(<<"/">>)).
+    ?assertEqual(<<"all">>, rqm_mgmt_check:compatibility_check_scope(<<"all">>)),
+    ?assertEqual(<<"/">>, rqm_mgmt_check:compatibility_check_scope(<<"/">>)).
 
 %% /check builds its per-queue results from the same synchronization and
 %% suitability results as its system checks, rather than reading each
