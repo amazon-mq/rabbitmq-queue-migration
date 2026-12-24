@@ -2,6 +2,7 @@ package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
 import com.amazon.mq.rabbitmq.ClusterTopology;
+import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.http.client.Client;
 
 /** Configuration class for migration test setup parameters. */
@@ -110,6 +111,22 @@ public class TestConfiguration {
 
   public javax.net.ssl.SSLContext getSslContext() {
     return clusterTopology.getSslContext();
+  }
+
+  /**
+   * A connection factory for an AMQP endpoint and virtual host, using TLS in load balancer mode.
+   */
+  public ConnectionFactory amqpConnectionFactory(AmqpEndpoint endpoint, String virtualHost) {
+    ConnectionFactory factory = new ConnectionFactory();
+    factory.setHost(endpoint.getHostname());
+    factory.setPort(endpoint.getPort());
+    factory.setUsername(endpoint.getUsername());
+    factory.setPassword(endpoint.getPassword());
+    factory.setVirtualHost(virtualHost);
+    if (isLoadBalancerMode()) {
+      factory.useSslProtocol(getSslContext());
+    }
+    return factory;
   }
 
   /** Create a QueueMigrationClient configured for this topology. */

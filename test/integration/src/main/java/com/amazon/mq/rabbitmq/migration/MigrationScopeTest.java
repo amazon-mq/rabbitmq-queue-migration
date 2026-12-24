@@ -185,24 +185,9 @@ public class MigrationScopeTest {
     Client httpClient = config.createHttpClient();
     httpClient.declarePolicy(vhost, UNSYNC_POLICY, policy);
 
-    // A queue with no mirrors yet counts as synchronized, so wait for the policy to add them.
-    long deadline = System.currentTimeMillis() + 30_000;
-    while (System.currentTimeMillis() < deadline) {
-      QueueInfo queue = httpClient.getQueue(vhost, UNSYNCHRONIZED_QUEUE);
-      List<String> mirrors = queue == null ? null : queue.getMirrorNodes();
-      List<String> synchronised = queue == null ? null : queue.getSynchronisedMirrorNodes();
-      int synchronisedCount = synchronised == null ? 0 : synchronised.size();
-      if (mirrors != null && !mirrors.isEmpty() && synchronisedCount < mirrors.size()) {
-        logger.info(
-            "{} has mirrors {}, synchronised {}", UNSYNCHRONIZED_QUEUE, mirrors, synchronised);
-        // Lets the ha-all policy mirror the other new, empty queue.
-        Thread.sleep(5000);
-        return;
-      }
-      Thread.sleep(500);
-    }
-    throw new RuntimeException(
-        "Timeout waiting for unsynchronized mirrors of " + UNSYNCHRONIZED_QUEUE);
+    QueueMirrors.awaitUnsynchronized(httpClient, vhost, UNSYNCHRONIZED_QUEUE);
+    // Lets the ha-all policy mirror the other new, empty queue.
+    Thread.sleep(5000);
   }
 
   /** Without this, a queue whose mirrors had synchronized would not test the sync check's scope. */
@@ -211,12 +196,11 @@ public class MigrationScopeTest {
         config
             .createHttpClient()
             .getQueue(config.getAmqpEndpoint(0).getVirtualHost(), UNSYNCHRONIZED_QUEUE);
-    List<String> mirrors = queue == null ? null : queue.getMirrorNodes();
-    List<String> synchronised = queue == null ? null : queue.getSynchronisedMirrorNodes();
-    int synchronisedCount = synchronised == null ? 0 : synchronised.size();
-    if (mirrors == null || mirrors.isEmpty() || synchronisedCount >= mirrors.size()) {
+    if (!QueueMirrors.isUnsynchronized(queue)) {
       throw new RuntimeException(
-          UNSYNCHRONIZED_QUEUE + " is no longer unsynchronized: mirrors " + mirrors);
+          UNSYNCHRONIZED_QUEUE
+              + " is no longer unsynchronized: mirrors "
+              + (queue == null ? null : queue.getMirrorNodes()));
     }
   }
 
@@ -729,15 +713,7 @@ public class MigrationScopeTest {
   private static Connection connect(
       TestConfiguration config, int node, String vhost, String connectionName) throws Exception {
     AmqpEndpoint endpoint = config.getAmqpEndpoint(node);
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(endpoint.getHostname());
-    factory.setPort(endpoint.getPort());
-    factory.setUsername(endpoint.getUsername());
-    factory.setPassword(endpoint.getPassword());
-    factory.setVirtualHost(vhost);
-    if (config.isLoadBalancerMode()) {
-      factory.useSslProtocol(config.getSslContext());
-    }
+    ConnectionFactory factory = config.amqpConnectionFactory(endpoint, vhost);
     return factory.newConnection(connectionName);
   }
 

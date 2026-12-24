@@ -24,17 +24,8 @@ public class ConnectionTest {
           endpoint.getPort(),
           endpoint.getVirtualHost());
 
-      ConnectionFactory factory = new ConnectionFactory();
-      factory.setHost(endpoint.getHostname());
-      factory.setPort(endpoint.getPort());
-      factory.setUsername(endpoint.getUsername());
-      factory.setPassword(endpoint.getPassword());
-      factory.setVirtualHost(endpoint.getVirtualHost());
+      ConnectionFactory factory = config.amqpConnectionFactory(endpoint, endpoint.getVirtualHost());
       factory.setConnectionTimeout(5000);
-
-      if (config.isLoadBalancerMode()) {
-        factory.useSslProtocol(config.getSslContext());
-      }
 
       try (Connection connection = factory.newConnection("connection-test")) {
         logger.info(

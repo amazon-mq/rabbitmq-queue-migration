@@ -63,24 +63,15 @@ public class RabbitMQSetup {
     channels = new Channel[nodeCount];
 
     // Initialize AMQP connections
-    boolean loadBalancerMode = config.isLoadBalancerMode();
     for (int i = 0; i < nodeCount; i++) {
       AmqpEndpoint endpoint = config.getAmqpEndpoint(i);
 
       try {
-        ConnectionFactory factory = new ConnectionFactory();
-        factory.setHost(endpoint.getHostname());
-        factory.setPort(endpoint.getPort());
-        factory.setUsername(endpoint.getUsername());
-        factory.setPassword(endpoint.getPassword());
-        factory.setVirtualHost(endpoint.getVirtualHost());
+        ConnectionFactory factory =
+            config.amqpConnectionFactory(endpoint, endpoint.getVirtualHost());
         factory.setAutomaticRecoveryEnabled(true);
         factory.setNetworkRecoveryInterval(5000);
         factory.setConnectionTimeout(10000); // 10 second timeout
-
-        if (loadBalancerMode) {
-          factory.useSslProtocol(config.getSslContext());
-        }
 
         connections[i] =
             factory.newConnection(

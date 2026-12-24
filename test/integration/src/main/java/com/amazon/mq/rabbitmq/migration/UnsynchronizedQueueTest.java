@@ -9,10 +9,8 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.MessageProperties;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.PolicyInfo;
-import com.rabbitmq.http.client.domain.QueueInfo;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,15 +64,7 @@ public class UnsynchronizedQueueTest {
   private static void declareUnsynchronizedQueue(TestConfiguration config) throws Exception {
     // Node 1: the setup leaves node 0 with one more leader than each other node.
     AmqpEndpoint endpoint = config.getAmqpEndpoint(1);
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(endpoint.getHostname());
-    factory.setPort(endpoint.getPort());
-    factory.setUsername(endpoint.getUsername());
-    factory.setPassword(endpoint.getPassword());
-    factory.setVirtualHost(endpoint.getVirtualHost());
-    if (config.isLoadBalancerMode()) {
-      factory.useSslProtocol(config.getSslContext());
-    }
+    ConnectionFactory factory = config.amqpConnectionFactory(endpoint, endpoint.getVirtualHost());
     try (Connection connection = factory.newConnection("unsynchronized-queue-test");
         Channel channel = connection.createChannel()) {
       channel.queueDeclare(
@@ -97,26 +87,8 @@ public class UnsynchronizedQueueTest {
     config.createHttpClient().declarePolicy(endpoint.getVirtualHost(), POLICY_NAME, policy);
     logger.info(
         "Declared {} with {} messages and manual mirror sync", UNSYNCHRONIZED_QUEUE, MESSAGE_COUNT);
-    awaitUnsynchronizedMirrors(config.createHttpClient(), endpoint.getVirtualHost());
-  }
-
-  /** A queue with no mirrors yet counts as synchronized, so wait for the policy to add them. */
-  private static void awaitUnsynchronizedMirrors(Client httpClient, String vhost) throws Exception {
-    long deadline = System.currentTimeMillis() + 30_000;
-    while (System.currentTimeMillis() < deadline) {
-      QueueInfo queue = httpClient.getQueue(vhost, UNSYNCHRONIZED_QUEUE);
-      List<String> mirrors = queue == null ? null : queue.getMirrorNodes();
-      List<String> synchronised = queue == null ? null : queue.getSynchronisedMirrorNodes();
-      int synchronisedCount = synchronised == null ? 0 : synchronised.size();
-      if (mirrors != null && !mirrors.isEmpty() && synchronisedCount < mirrors.size()) {
-        logger.info(
-            "{} has mirrors {}, synchronised {}", UNSYNCHRONIZED_QUEUE, mirrors, synchronised);
-        return;
-      }
-      Thread.sleep(500);
-    }
-    throw new RuntimeException(
-        "Timeout waiting for unsynchronized mirrors of " + UNSYNCHRONIZED_QUEUE);
+    QueueMirrors.awaitUnsynchronized(
+        config.createHttpClient(), endpoint.getVirtualHost(), UNSYNCHRONIZED_QUEUE);
   }
 
   private static boolean rejectedWithQueueName(QueueMigrationClient client) throws Exception {

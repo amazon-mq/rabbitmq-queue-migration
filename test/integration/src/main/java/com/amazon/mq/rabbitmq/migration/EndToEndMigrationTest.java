@@ -544,12 +544,7 @@ public class EndToEndMigrationTest {
    */
   private static boolean acceptsAmqpConnection(
       TestConfiguration config, AmqpEndpoint endpoint, int timeoutMillis) {
-    ConnectionFactory factory = new ConnectionFactory();
-    factory.setHost(endpoint.getHostname());
-    factory.setPort(endpoint.getPort());
-    factory.setUsername(endpoint.getUsername());
-    factory.setPassword(endpoint.getPassword());
-    factory.setVirtualHost(config.getVirtualHost());
+    ConnectionFactory factory = config.amqpConnectionFactory(endpoint, config.getVirtualHost());
     factory.setConnectionTimeout(timeoutMillis);
     // A slow handshake would otherwise read as a suspended listener.
     factory.setHandshakeTimeout(2 * timeoutMillis);
