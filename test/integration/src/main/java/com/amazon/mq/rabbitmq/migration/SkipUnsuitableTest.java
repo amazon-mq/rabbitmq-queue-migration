@@ -1,6 +1,7 @@
 package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.ClusterTopology;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.rabbitmq.http.client.Client;
 import com.rabbitmq.http.client.domain.QueueInfo;
 import java.time.Duration;
@@ -99,12 +100,19 @@ public class SkipUnsuitableTest {
       return false;
     } catch (Exception e) {
       String errorMsg = e.getMessage();
-      if (errorMsg != null
-          && (errorMsg.contains("unsuitable") || errorMsg.contains("validation error"))) {
+      JsonNode body =
+          e instanceof MigrationApiException api && api.getStatusCode() == 400
+              ? api.getBody()
+              : null;
+      if (body != null
+          && body.path("problematic_queue_count").asInt(-1) == UNSUITABLE_QUEUE_COUNT) {
         logger.info("✅ Migration correctly failed: {}", errorMsg);
         return true;
       } else {
-        logger.error("Migration failed but with unexpected error: {}", errorMsg);
+        logger.error(
+            "Expected a 400 with problematic_queue_count {}, got: {}",
+            UNSUITABLE_QUEUE_COUNT,
+            errorMsg);
         return false;
       }
     }

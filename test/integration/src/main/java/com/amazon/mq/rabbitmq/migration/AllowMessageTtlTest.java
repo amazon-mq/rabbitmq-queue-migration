@@ -2,6 +2,7 @@ package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
 import com.amazon.mq.rabbitmq.ClusterTopology;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
@@ -131,12 +132,19 @@ public class AllowMessageTtlTest {
       return false;
     } catch (Exception e) {
       String errorMsg = e.getMessage();
-      if (errorMsg != null
-          && (errorMsg.contains("unsuitable") || errorMsg.contains("validation error"))) {
+      JsonNode body =
+          e instanceof MigrationApiException api && api.getStatusCode() == 400
+              ? api.getBody()
+              : null;
+      if (body != null
+          && body.path("problematic_queue_count").asInt(-1) == EXPECTED_TTL_QUEUE_COUNT) {
         logger.info("✅ Migration correctly failed without the flag: {}", errorMsg);
         return true;
       }
-      logger.error("Migration failed but with unexpected error: {}", errorMsg);
+      logger.error(
+          "Expected a 400 with problematic_queue_count {}, got: {}",
+          EXPECTED_TTL_QUEUE_COUNT,
+          errorMsg);
       return false;
     }
   }
