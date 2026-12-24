@@ -3,6 +3,15 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
+%% The resource of the global migration lock. Every lock id is
+%% {?RQM_LOCK_RESOURCE, Requester}, so every start, migration and status read
+%% contends for the same lock.
+-define(RQM_LOCK_RESOURCE, rqm).
+%% A status read takes the migration lock for a moment, so a start retries
+%% briefly before deciding that a migration holds it; global backs off for up
+%% to a quarter, half and one second.
+-define(START_LOCK_RETRIES, 3).
+
 %% Worker pool configuration
 -define(QUEUE_MIGRATION_WORKER_POOL, rqm_worker_pool).
 -define(DEFAULT_WORKER_POOL_MAX, 32).

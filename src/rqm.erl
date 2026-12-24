@@ -11,12 +11,6 @@
 -include_lib("rabbit/include/amqqueue.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
-%% A status read takes the migration lock for a moment, so a start retries
-%% briefly before deciding that a migration holds it; global backs off for up
-%% to a quarter, half and one second.
--define(START_LOCK_RETRIES, 3).
-%% The migration lock's requester id for status reads.
--define(STATUS_LOCK_ID, {?MODULE, status}).
 %% Shovel completion stability check iterations
 -define(SHOVEL_STABILITY_ITERATIONS, 15).
 %% Long enough for rabbitmq_shovel to stop a shovel while other shovels hold
@@ -62,9 +56,7 @@
     start/1,
     validate_migration/1,
     validate_and_start/1,
-    status/0,
     get_rollback_pending_migration_json/0,
-    migration_running/0,
     mark_rollback_completed/1,
     end_rollback/2,
     start_migration_preparation_on_node/3,
@@ -94,7 +86,6 @@
     run_validated_migration/4,
     wait_for_shovel_completion/7,
     maybe_set_default_queue_type/3,
-    get_queue_migrate_lock/1,
     start_node_watch/2,
     pre_migration_preparation/4,
     spawn_dispatch/3,
@@ -124,7 +115,7 @@
 %% holds it until the migration ends, so that no other migration can run in
 %% between and make the checks stale (#245).
 start(OptsMap) when is_map(OptsMap) ->
-    case get_queue_migrate_lock([node() | nodes()]) of
+    case rqm_lock:get_queue_migrate_lock([node() | nodes()]) of
         false ->
             ?LOG_WARNING("rqm: already in progress."),
             {error, in_progress};
@@ -173,7 +164,7 @@ validate_migration(OptsMap) when is_map(OptsMap) ->
 %% failed migration is recorded under it, so its status can be read.
 -spec validate_and_start(map()) -> {ok, term()} | {error, term()}.
 validate_and_start(OptsMap) when is_map(OptsMap) ->
-    LockId = {?MODULE, make_ref()},
+    LockId = {?RQM_LOCK_RESOURCE, make_ref()},
     case global:set_lock(LockId, [node() | nodes()], ?START_LOCK_RETRIES) of
         false ->
             ?LOG_WARNING("rqm: already in progress."),
@@ -221,31 +212,6 @@ validate_and_hand_off(LockId, OptsMap) ->
             Result;
         {error, _} = Error ->
             Error
-    end.
-
-%% Answers from migration_running/0, so that every caller that asks whether
-%% a migration is running gets the same answer (#366).
-status() ->
-    case migration_running() of
-        false ->
-            {ok, not_running};
-        true ->
-            {ok, in_progress}
-    end.
-
-%% Whether a migration is running, or a start is being checked, as a start
-%% would find it: the lock is tried with the start's retries, so that a
-%% moment's hold by rqm:start/1 does not count. Every probe uses the same
-%% requester id, so probes that overlap share the lock rather than seeing
-%% each other as a migration. A start's or a migration's hold still makes
-%% them fail.
--spec migration_running() -> boolean().
-migration_running() ->
-    Id = ?STATUS_LOCK_ID,
-    try
-        not global:set_lock(Id, [node() | nodes()], ?START_LOCK_RETRIES)
-    after
-        global:del_lock(Id)
     end.
 
 %% Private API
@@ -3318,22 +3284,6 @@ qstr(Q) when ?is_amqqueue(Q) ->
     Res = amqqueue:get_name(Q),
     rabbit_misc:rs(Res).
 
--spec get_queue_migrate_lock(list(node())) ->
-    {true, {?MODULE, reference()}} | false.
-get_queue_migrate_lock(Nodes) when is_list(Nodes) ->
-    %% A fresh id for each start, not this process: a failed preparation's
-    %% cleanup can still hold the last start's lock under its id, and global
-    %% would let a retry from the same process join it (#258).
-    Id = {?MODULE, make_ref()},
-    %% Retried, as a validated start is, so that a status read or a check
-    %% does not refuse it (#213).
-    case global:set_lock(Id, Nodes, ?START_LOCK_RETRIES) of
-        true ->
-            {true, Id};
-        false ->
-            false
-    end.
-
 %% @doc Get rollback pending migration as JSON string for HOTW workflow
 %% Returns the most recent rollback_pending migration, which may still be
 %% running, as the JSON binary itself, not wrapped in {ok, _}, and
@@ -3399,7 +3349,7 @@ mark_rollback_completed_when_ready(_MigrationId, Status) ->
     | {error, not_found}
     | {error, {conflict, migration_status(), rollback_end_conflict()}}.
 end_rollback(MigrationId, To) ->
-    Running = rqm:migration_running(),
+    Running = rqm_lock:migration_running(),
     From =
         rollback_end_from(To, Running, MigrationId) ++
             earlier_version_fix_from(MigrationId, Running),

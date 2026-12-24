@@ -183,7 +183,7 @@ to_json(ReqData, {rollback_pending, Context}) ->
             {stop, ReqData2, {rollback_pending, Context}}
     end;
 to_json(ReqData, {status_list, Context}) ->
-    {ok, Status} = rqm:status(),
+    {ok, Status} = rqm_lock:status(),
     Migrations = rqm_db:get_all_migrations(),
     Detectable = orphans_detectable(Status, lists:any(fun rqm_db:is_unfinished/1, Migrations)),
     MigrationData = [
@@ -202,7 +202,7 @@ to_json(ReqData, {status_list, Context}) ->
 to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} = Context) ->
     %% The status is read before the record, so that a migration ending in
     %% between is not shown orphaned (#294).
-    {ok, Status} = rqm:status(),
+    {ok, Status} = rqm_lock:status(),
     {ok, {Migration, QueueStatuses}} = rqm_db:get_queue_migration_status(MigrationId),
     Detectable = orphans_detectable(Status, rqm_db:is_unfinished(Migration)),
     Json = rabbit_json:encode(#{
