@@ -31,6 +31,9 @@
 %% How long, after a node fails preparation, to wait for the others to finish
 %% theirs so that their snapshots can be cleaned up. A tar snapshot is slow.
 -define(PREPARATION_CLEANUP_WAIT_MS, 600000).
+%% How much longer than a late resume's own erpc timeout the cleanup waits for
+%% it, so that the timeout, and the error it logs, come first.
+-define(LATE_RESUME_MARGIN_MS, 5000).
 %% After a run, how long to wait for every node to restore its listeners
 %% (#234). A node that does not restore them in time has them
 %% resumed by its listener guard.
@@ -94,7 +97,7 @@
     pre_migration_preparation/4,
     spawn_dispatch/3,
     stop_node_watch/1,
-    collect_remaining_preparation/5,
+    collect_remaining_preparation/7,
     restore_connection_listeners/1,
     wait_for_total_queue_count/2,
     wait_for_per_queue_migration_results/2,
@@ -1109,14 +1112,47 @@ release_cleanup_lock(_Lock, _Held) ->
 clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held) ->
     Deadline = erlang:monotonic_time(millisecond) + ?PREPARATION_CLEANUP_WAIT_MS,
     ok = clean_up_preparation_snapshots(Prepared),
-    PreparedLater = collect_remaining_preparation(
-        Gatherer, Count, {Prepared, Down}, #{}, Deadline
+    {PreparedLater, Resumes} = collect_remaining_preparation(
+        Gatherer, Count, {Prepared, Down}, #{}, Deadline, Held, []
     ),
     _ = catch rqm_gatherer:stop(Gatherer),
-    %% A node that prepares after the failure has suspended its listeners,
-    %% and nothing else resumes them (#258).
-    Held andalso resume_late_preparation_listeners(PreparedLater),
+    ok = await_late_resumes(Resumes),
     clean_up_preparation_snapshots(PreparedLater).
+
+%% A node that prepares after the failure has suspended its listeners, and
+%% nothing else resumes them (#258). They are resumed as soon as its result
+%% arrives, not once every node has reported (#292), and only while the
+%% cleanup holds the migration lock. Each resume runs in a process of its
+%% own, so that one that blocks does not stop the cleanup reading the results
+%% of other nodes.
+start_late_resume(true, Result, Resumes) ->
+    {Pid, MRef} = spawn_monitor(fun() -> resume_late_preparation_listeners(Result) end),
+    Started = erlang:monotonic_time(millisecond),
+    [{Pid, MRef, Started} | Resumes];
+start_late_resume(false, _Result, Resumes) ->
+    Resumes.
+
+%% The cleanup releases the migration lock only once every resume has ended,
+%% so that none can resume listeners a later migration suspended (#258). The
+%% wait is bounded by a resume's own timeout, and a margin, from the last one
+%% started. A local resume process still running then is killed; a remote call
+%% it already sent is not stopped, and may still run.
+await_late_resumes([]) ->
+    ok;
+await_late_resumes([{_Pid, _MRef, LastStarted} | _] = Resumes) ->
+    Deadline = LastStarted + ?PREPARATION_CLEANUP_TIMEOUT_MS + ?LATE_RESUME_MARGIN_MS,
+    lists:foreach(fun(Resume) -> await_late_resume(Resume, Deadline) end, Resumes).
+
+await_late_resume({Pid, MRef, _Started}, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {'DOWN', MRef, process, Pid, _Reason} ->
+            ok
+    after Timeout ->
+        true = erlang:demonitor(MRef, [flush]),
+        true = exit(Pid, kill),
+        ok
+    end.
 
 resume_late_preparation_listeners(PreparedLater) ->
     case maps:keys(PreparedLater) of
@@ -1169,9 +1205,9 @@ resume_preparation_listeners(PreparationState) ->
             restore_connection_listeners(ConnectionPreparationState)
     end.
 
-collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline) ->
-    Acc;
-collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) ->
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, []}, Acc, _Deadline, _Held, Resumes) ->
+    {Acc, Resumes};
+collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline, _Held, Resumes) ->
     case [N || N <- Down, not is_map_key(N, Acc)] of
         [] ->
             ok;
@@ -1183,18 +1219,21 @@ collect_remaining_preparation(_Gatherer, 0, {_Prepared, Down}, Acc, _Deadline) -
                 [Lost]
             )
     end,
-    Acc;
-collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline) ->
+    {Acc, Resumes};
+collect_remaining_preparation(
+    Gatherer, Count, {Prepared, Down} = Seen, Acc, Deadline, Held, Resumes
+) ->
     Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     try rqm_gatherer:out(Gatherer, Timeout) of
         empty ->
-            Acc;
+            {Acc, Resumes};
         {value, {ok, Result}} when is_map(Result) ->
             %% A node already counted as down takes no further slot.
             Late = [N || N <- maps:keys(Result), lists:member(N, Down)],
             Next = Count - 1 + length(Late),
+            Resumes1 = start_late_resume(Held, Result, Resumes),
             collect_remaining_preparation(
-                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline
+                Gatherer, Next, Seen, maps:merge(Acc, Result), Deadline, Held, Resumes1
             );
         {value, {error, {node_down, Node}}} ->
             %% A node that already reported, or was already counted as down,
@@ -1204,14 +1243,24 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
                     lists:member(Node, Down)
             of
                 true ->
-                    collect_remaining_preparation(Gatherer, Count, Seen, Acc, Deadline);
+                    collect_remaining_preparation(
+                        Gatherer, Count, Seen, Acc, Deadline, Held, Resumes
+                    );
                 false ->
                     collect_remaining_preparation(
-                        Gatherer, Count - 1, {Prepared, [Node | Down]}, Acc, Deadline
+                        Gatherer,
+                        Count - 1,
+                        {Prepared, [Node | Down]},
+                        Acc,
+                        Deadline,
+                        Held,
+                        Resumes
                     )
             end;
         {value, _Failed} ->
-            collect_remaining_preparation(Gatherer, Count - 1, Seen, Acc, Deadline)
+            collect_remaining_preparation(
+                Gatherer, Count - 1, Seen, Acc, Deadline, Held, Resumes
+            )
     catch
         exit:Reason ->
             ?LOG_WARNING(
@@ -1220,7 +1269,7 @@ collect_remaining_preparation(Gatherer, Count, {Prepared, Down} = Seen, Acc, Dea
                 "listener guards: ~tp",
                 [Count, Reason]
             ),
-            Acc
+            {Acc, Resumes}
     end.
 
 %% Each node cleans up its own snapshot, or tar archive, which is local to it,
