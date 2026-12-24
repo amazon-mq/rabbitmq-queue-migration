@@ -118,6 +118,9 @@
     pending_note_not_removed_fails_test/1,
     pending_snapshot_of_other_mode_kept_test/1,
     kept_prep_snapshot_handed_to_cleanup_test/1,
+    node_snapshot_shapes_test/1,
+    none_mode_snapshot_entries_test/1,
+    interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
     classic_limit_covers_quorum_limit_test/1,
     temporary_queue_limit_unsuitable_test/1,
@@ -721,7 +724,10 @@ groups() ->
             pending_snapshot_kept_by_setting_listed_test,
             pending_note_cleared_by_delete_test,
             pending_snapshot_of_other_mode_kept_test,
-            pending_note_not_removed_fails_test
+            pending_note_not_removed_fails_test,
+            node_snapshot_shapes_test,
+            none_mode_snapshot_entries_test,
+            interrupted_skip_reason_is_a_list_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -12492,3 +12498,52 @@ check_shares_timed_out_queues_with_disk_check_test(_Config) ->
     ?assertMatch(
         [#{status := failed}], [C || #{check_type := disk_space} = C <- Checks]
     ).
+
+%% One decoder reads a node's snapshot state for both cleanup and the
+%% migration record: an EBS snapshot and a tar archive are three-tuples,
+%% snapshot mode none is its placeholder entry, and no snapshot or an
+%% unknown shape is none (#166).
+node_snapshot_shapes_test(_Config) ->
+    Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
+    Tar = {<<"/tmp/a/n.tar.gz">>, <<"/tmp/a/">>, <<"host">>},
+    ?assertEqual(Ebs, rqm:node_snapshot(#{ebs_snapshot_state => Ebs})),
+    ?assertEqual(Tar, rqm:node_snapshot(#{ebs_snapshot_state => Tar})),
+    ?assertEqual(
+        {<<"none">>, <<"none">>, <<>>}, rqm:node_snapshot(#{ebs_snapshot_state => <<"none">>})
+    ),
+    ?assertEqual(none, rqm:node_snapshot(#{})),
+    ?assertEqual(none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, <<"vol-1">>}})),
+    ?assertEqual(
+        none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, undefined, <<"i-1">>}})
+    ).
+
+%% In snapshot mode none, the migration record lists the placeholder entry
+%% for each node, as before, so that it shows that queue work may have
+%% started (#166).
+none_mode_snapshot_entries_test(_Config) ->
+    Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
+    ?assertEqual(
+        [{'a@host', <<"none">>, <<"none">>, <<>>}],
+        rqm:extract_snapshots_from_preparation_state(#{
+            'a@host' => #{ebs_snapshot_state => <<"none">>}
+        })
+    ),
+    ?assertEqual(
+        [{'a@host', <<"snap-1">>, <<"vol-1">>, <<"i-1">>}],
+        rqm:extract_snapshots_from_preparation_state(#{
+            'a@host' => #{ebs_snapshot_state => Ebs},
+            'b@host' => #{}
+        })
+    ).
+
+%% A queue an interrupt stopped is skipped with a list of reasons, as every
+%% other skipped queue is, and its status still reports interrupted (#166).
+interrupted_skip_reason_is_a_list_test(_Config) ->
+    Id = real_id_migration('interrupted_list@host'),
+    Q = rabbit_misc:r(<<"/">>, queue, <<"q.interrupted">>),
+    {ok, _, interrupted} = rqm:handle_migration_result(
+        {interrupted, [{aborted, Q, interrupted}]}, Id, erlang:system_time(second)
+    ),
+    [#queue_migration_status{status = skipped, error = Error}] =
+        mnesia:dirty_read(queue_migration_status, {Q, Id}),
+    ?assertEqual([interrupted], Error).

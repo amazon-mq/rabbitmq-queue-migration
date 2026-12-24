@@ -106,7 +106,10 @@
     collect_restore_results/4,
     end_migration_on_nodes/2,
     kept_ebs_snapshot_ids/1,
-    completed_after_budget/3
+    completed_after_budget/3,
+    node_snapshot/1,
+    extract_snapshots_from_preparation_state/1,
+    handle_migration_result/3
 ]).
 -endif.
 
@@ -1666,17 +1669,37 @@ cleanup_node_snapshots(NodePreparationState) ->
             ?LOG_DEBUG("rqm: snapshot cleanup disabled, skipping cleanup"),
             ok;
         true ->
-            case maps:get(ebs_snapshot_state, NodePreparationState, undefined) of
-                undefined ->
+            case node_snapshot(NodePreparationState) of
+                none ->
                     ?LOG_DEBUG("rqm: no snapshots to clean up for node ~tp", [node()]),
                     ok;
-                SnapshotState when is_binary(SnapshotState) ->
-                    cleanup_single_snapshot(SnapshotState);
-                {SnapshotId, _VolumeId} when is_binary(SnapshotId) ->
-                    cleanup_single_snapshot(SnapshotId);
-                {SnapshotId, _VolumeId, _InstanceId} when is_binary(SnapshotId) ->
+                {SnapshotId, _VolumeId, _InstanceId} ->
                     cleanup_single_snapshot(SnapshotId)
             end
+    end.
+
+%% The snapshot a node's preparation state holds, as rqm_snapshot:create_snapshot/1
+%% returned it: an EBS snapshot's id, volume and instance, or a tar archive's
+%% path, directory and host; none if the node took none. Snapshot mode none
+%% returns the placeholder <<"none">>, which is kept as the entry
+%% {<<"none">>, <<"none">>, <<>>}: the migration record lists it like a
+%% snapshot, so that the record shows that queue work may have started
+%% (rqm_prep_snapshots:queue_work_may_have_started/1), and the readers of
+%% the record skip it as a snapshot to restore from.
+-spec node_snapshot(map()) -> none | {binary(), binary(), binary()}.
+node_snapshot(NodeState) ->
+    case maps:get(ebs_snapshot_state, NodeState, undefined) of
+        undefined ->
+            none;
+        <<"none">> ->
+            {<<"none">>, <<"none">>, <<>>};
+        {SnapshotId, VolumeId, _InstanceId} = Snapshot when
+            is_binary(SnapshotId) andalso is_binary(VolumeId)
+        ->
+            Snapshot;
+        Other ->
+            ?LOG_WARNING("rqm: unexpected snapshot state format: ~p", [Other]),
+            none
     end.
 
 -spec cleanup_single_snapshot(binary()) -> ok.
@@ -1839,7 +1862,7 @@ handle_migration_result({interrupted, Results}, MigrationId, Start) ->
     ?LOG_INFO("rqm: migration ~s interrupted", [format_migration_id(MigrationId)]),
     InterruptedQueues = [Resource || {aborted, Resource, interrupted} <- Results],
     _ = [
-        rqm_db:create_skipped_queue_status(Resource, MigrationId, interrupted)
+        rqm_db:create_skipped_queue_status(Resource, MigrationId, [interrupted])
      || Resource <- InterruptedQueues
     ],
     {ok, _} = rqm_db:update_migration_skipped_count(MigrationId),
@@ -4005,24 +4028,17 @@ create_skipped_queue_records(MigrationId, UnsuitableQueues) ->
     ).
 
 %% @doc Extract snapshot information from preparation state
--spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), string(), string()}].
+-spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), binary(), binary()}].
 extract_snapshots_from_preparation_state(PreparationState) ->
     maps:fold(fun extract_node_snapshots/3, [], PreparationState).
 
 %% @doc Extract snapshots from a single node's preparation state
 extract_node_snapshots(Node, NodeState, Acc) ->
-    case maps:get(ebs_snapshot_state, NodeState, undefined) of
-        undefined ->
+    case node_snapshot(NodeState) of
+        none ->
             Acc;
-        SnapshotState when is_binary(SnapshotState) ->
-            % For tar mode, store as single entry with path as "volume"
-            [{Node, SnapshotState, rqm_util:to_unicode(SnapshotState), <<>>} | Acc];
-        {SnapshotId, VolumeId, InstanceId} when is_binary(SnapshotId) andalso is_binary(VolumeId) ->
-            % For EBS mode, snapshot-volume-instance triple
-            [{Node, SnapshotId, VolumeId, InstanceId} | Acc];
-        Other ->
-            ?LOG_WARNING("rqm: unexpected snapshot state format: ~p", [Other]),
-            Acc
+        {SnapshotId, VolumeId, InstanceId} ->
+            [{Node, SnapshotId, VolumeId, InstanceId} | Acc]
     end.
 
 wait_for_monitored_processes(PidsAndRefs) ->
