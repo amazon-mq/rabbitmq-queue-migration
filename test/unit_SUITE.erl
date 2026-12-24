@@ -391,6 +391,8 @@
     snapshot_refusal_reported_before_missing_volume_test/1,
     snapshots_in_progress_checks_data_volume_test/1,
     snapshots_in_progress_skipped_without_data_volume_test/1,
+    snapshots_in_progress_refused_not_retried_test/1,
+    checked_get_stops_retrying_at_deadline_test/1,
     status_json_converts_latin1_error_test/1,
     status_json_converts_latin1_queue_name_test/1,
 
@@ -909,6 +911,8 @@ groups() ->
             snapshot_refusal_reported_before_missing_volume_test,
             snapshots_in_progress_checks_data_volume_test,
             snapshots_in_progress_skipped_without_data_volume_test,
+            snapshots_in_progress_refused_not_retried_test,
+            checked_get_stops_retrying_at_deadline_test,
             status_json_converts_latin1_error_test,
             status_json_converts_latin1_queue_name_test,
             unsynchronized_queues_message_keeps_unicode_test
@@ -2763,9 +2767,9 @@ snapshots_in_progress_checks_data_volume_test(_Config) ->
         describe_volumes_item("vol-root", "/dev/xvda", [{"Name", "root-disk"}]),
         describe_volumes_item("vol-data", "/dev/sdh", [{"Name", "my-cluster"}])
     ]),
-    ok = meck:expect(rabbitmq_aws, api_get_request, fun
-        ("ec2", "/?Action=DescribeVolumes" ++ _) -> {ok, Volumes};
-        ("ec2", "/?Action=DescribeSnapshots" ++ _) -> {ok, Snapshots}
+    ok = meck:expect(rabbitmq_aws, get, fun
+        ("ec2", "/?Action=DescribeVolumes" ++ _) -> {ok, {[], Volumes}};
+        ("ec2", "/?Action=DescribeSnapshots" ++ _) -> {ok, {[], Snapshots}}
     end),
     ?assertEqual(
         {error,
@@ -2774,7 +2778,7 @@ snapshots_in_progress_checks_data_volume_test(_Config) ->
             }}},
         rqm_snapshot:check_no_snapshots_in_progress()
     ),
-    SnapshotsPath = meck:capture(last, rabbitmq_aws, api_get_request, '_', 2),
+    SnapshotsPath = meck:capture(last, rabbitmq_aws, get, '_', 2),
     ?assertMatch(
         "/?Action=DescribeSnapshots&Filter.1.Name=volume-id&Filter.1.Value.1=vol-data&" ++ _,
         SnapshotsPath
@@ -2791,6 +2795,53 @@ snapshots_in_progress_skipped_without_data_volume_test(_Config) ->
     %% The volume is looked up as the dry run looks it up, and no
     %% DescribeSnapshots is sent.
     ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
+
+%% EC2 refusing DescribeSnapshots is not retried; the check logs it and
+%% passes, and the dry run refuses the start (#326).
+snapshots_in_progress_refused_not_retried_test(_Config) ->
+    mock_ebs_instance({error, unexpected}),
+    Volumes = describe_volumes_response([
+        describe_volumes_item("vol-data", "/dev/sdh", [{"Name", "my-cluster"}])
+    ]),
+    Refused = ec2_error_response("UnauthorizedOperation", "not authorized"),
+    ok = meck:expect(rabbitmq_aws, get, fun
+        ("ec2", "/?Action=DescribeVolumes" ++ _) -> {ok, {[], Volumes}};
+        ("ec2", "/?Action=DescribeSnapshots" ++ _) -> Refused
+    end),
+    ?assertEqual(ok, rqm_snapshot:check_no_snapshots_in_progress()),
+    %% One DescribeVolumes, one DescribeSnapshots.
+    ?assertEqual(2, meck:num_calls(rabbitmq_aws, get, '_')).
+
+%% No request, and no retry, starts that could not end before the deadline
+%% (#326).
+checked_get_stops_retrying_at_deadline_test(_Config) ->
+    ok = meck:new(rabbitmq_aws, [no_link]),
+    Path = "/?Action=DescribeSnapshots",
+    Throttled = ec2_error_response("RequestLimitExceeded", "slow down"),
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _Path) -> Throttled end),
+    Now = erlang:monotonic_time(millisecond),
+    %% Too late for a first request.
+    ?assertEqual(
+        {error, {deadline_reached, "DescribeSnapshots"}},
+        rqm_ebs:checked_get("DescribeSnapshots", Path, Now)
+    ),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, get, '_')),
+    %% Time for one request, but not for a retry.
+    ?assertMatch(
+        {error, {ec2_error, _}},
+        rqm_ebs:checked_get("DescribeSnapshots", Path, Now + 3400)
+    ),
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    %% Time for a request, but not for loading credentials.
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _Path) -> {error, {credentials, expired}} end),
+    ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _Path) -> {ok, []} end),
+    ?assertEqual(
+        {error, {deadline_reached, "DescribeSnapshots"}},
+        rqm_ebs:checked_get(
+            "DescribeSnapshots", Path, erlang:monotonic_time(millisecond) + 10000
+        )
+    ),
     ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
 
 describe_volumes_response(VolumeItems) ->
