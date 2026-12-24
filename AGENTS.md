@@ -397,7 +397,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_snapshot.erl`
 - `create_snapshot/1` - Create snapshot using configured mode (tar or ebs)
 - `create_snapshot/2` - Create snapshot with specific mode
-- `check_no_snapshots_in_progress/0` - Validate no concurrent EBS snapshots (used by validation chain); its `DescribeVolumes` and `DescribeSnapshots` go through `rqm_ebs` with a 25-second deadline, so a refused request is not retried and no retry starts past the deadline (#326)
+- `check_no_snapshots_in_progress/0` - Validate no concurrent EBS snapshots (used by validation chain); its `DescribeVolumes` and `DescribeSnapshots` go through `rqm_ebs` with a 25-second deadline, so a refused request is not retried and no request or retry starts that could not end by the deadline (#326)
 - `check_snapshot_permitted/0` - Find this node's data volume with `rqm_ebs:checked_instance_volumes/0`, then DryRun its tagged `CreateSnapshot` request; errors on `UnauthorizedOperation` from either, when no AWS credentials load, and when no attached volume, or more than one, has the configured device (used by validation chain via `rqm_checks`)
 - `check_no_snapshots_in_progress/1` - Pattern match on snapshot mode (tar skips, ebs checks)
 - `find_rabbitmq_volume/1` - Discover EBS volume for RabbitMQ data
@@ -408,7 +408,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_ebs.erl`
 - `instance_volumes/0` - List all EBS volumes attached to current instance
 - `checked_instance_volumes/0` - Like `instance_volumes/0`, but returns EC2's error as `{ec2_error, ErrorData}` and an `UnauthorizedOperation` without retrying it, and `{error, credentials}` when no AWS credentials load (used by the snapshot dry run)
-- `checked_instance_volumes/1`, `checked_get/3` - The same with a deadline (a monotonic time in milliseconds, or `infinity`): no retry starts that could not end before it; `checked_get/3` sends any EC2 GET this way (used by the snapshot-in-progress check)
+- `checked_instance_volumes/1`, `checked_get/3` - The same with a deadline (a monotonic time in milliseconds, or `infinity`): no request or retry starts that could not end before it, and one that could not returns `{error, {deadline_reached, Action}}`; `checked_get/3` sends any EC2 GET this way (used by the snapshot-in-progress check)
 - `create_volume_snapshot/1` - Create snapshot for volume with default description
 - `create_volume_snapshot/2` - Create snapshot with custom description and tags
 - `error_code/1` - Extract the error code from a parsed EC2 error response

@@ -42,6 +42,10 @@
 -define(CREDENTIALS_ATTEMPTS, 3).
 %% rabbitmq_aws's HTTP timeout, DEFAULT_HTTP_TIMEOUT, with a margin.
 -define(EC2_REQUEST_MS, 3000).
+%% rabbitmq_aws:api_get_request/2 at its slowest: loading credentials (three
+%% instance metadata requests), then MAX_RETRIES requests with
+%% LINEAR_BACK_OFF_MILLIS between them, each up to DEFAULT_HTTP_TIMEOUT.
+-define(API_GET_REQUEST_MS, 21000).
 
 -type attachment_info() :: [{device, string()} | {state, string()}].
 -type volume_info() :: [
@@ -376,6 +380,12 @@ ec2_get(SnapshotId, Path) ->
 -spec checked_get(string(), string(), pos_integer(), integer() | infinity) ->
     {ok, term()} | {error, term()}.
 checked_get(Action, Path, Attempts, Deadline) ->
+    case ends_in_time(Deadline, ?EC2_REQUEST_MS) of
+        true -> checked_get_in_time(Action, Path, Attempts, Deadline);
+        false -> {error, {deadline_reached, Action}}
+    end.
+
+checked_get_in_time(Action, Path, Attempts, Deadline) ->
     case rabbitmq_aws:get("ec2", Path) of
         {error, {credentials, _}} ->
             checked_get_loading_credentials(Action, Path, ?CREDENTIALS_ATTEMPTS, Deadline);
@@ -407,10 +417,14 @@ retry_checked_get(Error, Action, Path, Attempts, Deadline) ->
 
 %% A retry waits, then sends a request that can take up to rabbitmq_aws's own
 %% HTTP timeout.
-retry_ends_in_time(infinity) ->
-    true;
 retry_ends_in_time(Deadline) ->
-    erlang:monotonic_time(millisecond) + ?DESCRIBE_RETRY_WAIT_MS + ?EC2_REQUEST_MS < Deadline.
+    ends_in_time(Deadline, ?DESCRIBE_RETRY_WAIT_MS + ?EC2_REQUEST_MS).
+
+%% Whether something that takes up to Ms, started now, ends before Deadline.
+ends_in_time(infinity, _Ms) ->
+    true;
+ends_in_time(Deadline, Ms) ->
+    erlang:monotonic_time(millisecond) + Ms < Deadline.
 
 %% get/2 cannot sign a request on a node where nothing has loaded credentials
 %% yet, or once they have expired. api_get_request/2 loads them in this
@@ -420,12 +434,20 @@ retry_ends_in_time(Deadline) ->
 %% an EC2 error as "AWS service is unavailable": then ask once more, with the
 %% credentials now loaded, for EC2's error. When no credentials can be
 %% loaded, try again, as the instance metadata service may not have answered.
+%% Neither api_get_request/2 nor the request after it starts unless it can
+%% end before Deadline.
 checked_get_loading_credentials(Action, Path, Attempts, Deadline) ->
+    case ends_in_time(Deadline, ?API_GET_REQUEST_MS) of
+        true -> checked_get_loading_credentials_in_time(Action, Path, Attempts, Deadline);
+        false -> {error, {deadline_reached, Action}}
+    end.
+
+checked_get_loading_credentials_in_time(Action, Path, Attempts, Deadline) ->
     case rabbitmq_aws:api_get_request("ec2", Path) of
         {ok, Response} ->
             {ok, Response};
         {error, credentials} = Error when Attempts > 1 ->
-            case retry_ends_in_time(Deadline) of
+            case ends_in_time(Deadline, ?DESCRIBE_RETRY_WAIT_MS + ?API_GET_REQUEST_MS) of
                 true ->
                     ?LOG_WARNING("rqm: no AWS credentials for ~s, ~b attempt(s) left", [
                         Action, Attempts - 1
@@ -438,7 +460,10 @@ checked_get_loading_credentials(Action, Path, Attempts, Deadline) ->
         {error, credentials} = Error ->
             Error;
         {error, _} ->
-            checked_get_result(rabbitmq_aws:get("ec2", Path))
+            case ends_in_time(Deadline, ?EC2_REQUEST_MS) of
+                true -> checked_get_result(rabbitmq_aws:get("ec2", Path));
+                false -> {error, {deadline_reached, Action}}
+            end
     end.
 
 checked_get_result({ok, {_Headers, Response}}) ->

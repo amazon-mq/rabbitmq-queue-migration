@@ -2811,17 +2811,36 @@ snapshots_in_progress_refused_not_retried_test(_Config) ->
     %% One DescribeVolumes, one DescribeSnapshots.
     ?assertEqual(2, meck:num_calls(rabbitmq_aws, get, '_')).
 
-%% No retry starts that could not end before the deadline (#326).
+%% No request, and no retry, starts that could not end before the deadline
+%% (#326).
 checked_get_stops_retrying_at_deadline_test(_Config) ->
     ok = meck:new(rabbitmq_aws, [no_link]),
+    Path = "/?Action=DescribeSnapshots",
     Throttled = ec2_error_response("RequestLimitExceeded", "slow down"),
     ok = meck:expect(rabbitmq_aws, get, fun("ec2", _Path) -> Throttled end),
-    Deadline = erlang:monotonic_time(millisecond),
+    Now = erlang:monotonic_time(millisecond),
+    %% Too late for a first request.
+    ?assertEqual(
+        {error, {deadline_reached, "DescribeSnapshots"}},
+        rqm_ebs:checked_get("DescribeSnapshots", Path, Now)
+    ),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, get, '_')),
+    %% Time for one request, but not for a retry.
     ?assertMatch(
         {error, {ec2_error, _}},
-        rqm_ebs:checked_get("DescribeSnapshots", "/?Action=DescribeSnapshots", Deadline)
+        rqm_ebs:checked_get("DescribeSnapshots", Path, Now + 3400)
     ),
-    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')).
+    ?assertEqual(1, meck:num_calls(rabbitmq_aws, get, '_')),
+    %% Time for a request, but not for loading credentials.
+    ok = meck:expect(rabbitmq_aws, get, fun("ec2", _Path) -> {error, {credentials, expired}} end),
+    ok = meck:expect(rabbitmq_aws, api_get_request, fun("ec2", _Path) -> {ok, []} end),
+    ?assertEqual(
+        {error, {deadline_reached, "DescribeSnapshots"}},
+        rqm_ebs:checked_get(
+            "DescribeSnapshots", Path, erlang:monotonic_time(millisecond) + 10000
+        )
+    ),
+    ?assertEqual(0, meck:num_calls(rabbitmq_aws, api_get_request, '_')).
 
 describe_volumes_response(VolumeItems) ->
     rabbitmq_aws_xml:parse(
