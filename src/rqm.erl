@@ -270,7 +270,7 @@ pre_migration_validation(relaxed_checks_setting, Opts) ->
 pre_migration_validation(
     balanced_queue_leaders, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
 ) ->
-    handle_check_leader_balance(rqm_checks:check_leader_balance(VHost, QueueNames), Opts);
+    handle_check_leader_balance(rqm_checks_queue_set:check_leader_balance(VHost, QueueNames), Opts);
 pre_migration_validation(
     queue_synchronization, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
 ) ->
@@ -286,7 +286,7 @@ pre_migration_validation(
     {Suitability, TimedOut} = rqm_checks:queue_suitability(
         VHost,
         #{allow_message_ttl => AllowMessageTtl, queue_names => QueueNames},
-        rqm_checks:vhost_queues(VHost)
+        rqm_checks_queue_set:vhost_queues(VHost)
     ),
     handle_check_queue_suitability(Suitability, Opts#migration_opts{timed_out_queues = TimedOut});
 pre_migration_validation(
@@ -300,7 +300,7 @@ pre_migration_validation(
 ) ->
     handle_check_disk_space(
         rqm_checks:check_disk_space(
-            VHost, QueueNames, UnsuitableQueues, rqm_checks:vhost_queues(VHost), TimedOut
+            VHost, QueueNames, UnsuitableQueues, rqm_checks_queue_set:vhost_queues(VHost), TimedOut
         ),
         Opts
     );
@@ -508,7 +508,7 @@ handle_recheck_plugin_ready({error, _} = Error, _Nodes, Opts) ->
     handle_check_plugin_ready_on_all_nodes(Error, Opts).
 
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
-    handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes);
+    handle_check_eligible_queue_count(rqm_checks_queue_set:check_eligible_queue_count(Opts), Nodes);
 handle_check_cluster_partitions({error, nodes_down}, _Opts) ->
     ?LOG_ERROR("rqm: nodes are down. Ensure all cluster nodes are up before migration."),
     {error, nodes_down};
@@ -770,8 +770,8 @@ run_created_migration(
 check_queues_within_quorum_length_limits(#migration_opts{
     vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
 }) ->
-    Queues = rqm_checks:exclude_skipped(
-        rqm_checks:migration_queues(VHost, QueueNames), UnsuitableQueues
+    Queues = rqm_checks_queue_set:exclude_skipped(
+        rqm_checks_queue_set:migration_queues(VHost, QueueNames), UnsuitableQueues
     ),
     {Issues, Unanswered} = rqm_checks:over_quorum_length_limit_issues(Queues),
     Over = [R || #unsuitable_queue{resource = R} <- Issues],
@@ -2123,12 +2123,12 @@ start_node_queues(
     % Only durable queues can be migrated, so read the durable queues, as
     % before: reading every queue would log a warning for each transient one.
     AllQueues = rabbit_db_queue:get_all_by_type_and_node(VHost, rabbit_classic_queue, node()),
-    SelectedQueues = rqm_checks:select_migration_queues(
+    SelectedQueues = rqm_checks_queue_set:select_migration_queues(
         AllQueues, QueueNames, fun log_ineligible_queue/2
     ),
-    UnskippedQueues = rqm_checks:exclude_skipped(SelectedQueues, UnsuitableQueues),
+    UnskippedQueues = rqm_checks_queue_set:exclude_skipped(SelectedQueues, UnsuitableQueues),
     QueuesToMigrate = sort_and_limit_queues(
-        UnskippedQueues, rqm_checks:batch_limit(NodeBatchSize, QueueNames), BatchOrder
+        UnskippedQueues, rqm_checks_queue_set:batch_limit(NodeBatchSize, QueueNames), BatchOrder
     ),
 
     QueueCount = length(QueuesToMigrate),
@@ -3527,12 +3527,14 @@ compute_node_allocations(
         unsuitable_queues = UnsuitableQueues
     }
 ) ->
-    case rqm_checks:batch_limit(BatchSize, QueueNames) of
+    case rqm_checks_queue_set:batch_limit(BatchSize, QueueNames) of
         all ->
             [{Node, all} || Node <- Nodes];
         Limit ->
-            AllQueues = rqm_checks:migration_queues(VHost, QueueNames),
-            Led = count_by_leader(rqm_checks:exclude_skipped(AllQueues, UnsuitableQueues)),
+            AllQueues = rqm_checks_queue_set:migration_queues(VHost, QueueNames),
+            Led = count_by_leader(
+                rqm_checks_queue_set:exclude_skipped(AllQueues, UnsuitableQueues)
+            ),
             Held = maps:merge(maps:from_keys(Nodes, 0), count_by_leader(AllQueues)),
             Shares0 = spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0)),
             Shares =
@@ -3627,7 +3629,7 @@ spread_batch(Nodes, Led, Left, Shares) ->
 %% check count it again, with one queue.
 keep_leaders_balanced(Nodes, Led, Held, Shares) ->
     Remaining = fun(N) -> maps:get(N, Held) - maps:get(N, Shares) end,
-    case rqm_checks:leaders_balanced(maps:from_list([{N, Remaining(N)} || N <- Nodes])) of
+    case rqm_checks_queue_set:leaders_balanced(maps:from_list([{N, Remaining(N)} || N <- Nodes])) of
         true ->
             {balanced, Shares};
         false ->

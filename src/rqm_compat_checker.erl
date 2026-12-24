@@ -42,8 +42,8 @@ check_vhost(VHost, FilterMode) ->
 %% and synchronization checks give for each queue. The queues are read once,
 %% so the rows and the checks' reasons agree (#278).
 check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
-    VHostQueues = rqm_checks:vhost_queues(VHost),
-    Queues = rqm_checks:select_migration_queues(
+    VHostQueues = rqm_checks_queue_set:vhost_queues(VHost),
+    Queues = rqm_checks_queue_set:select_migration_queues(
         VHostQueues, maps:get(queue_names, Opts, undefined)
     ),
     Records =
@@ -180,9 +180,9 @@ check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     % Read the queues once, and their synchronization and suitability once,
     % for the system checks and the per-queue results alike, so they agree on
     % the queues and on their reasons (#278).
-    VHostQueues = rqm_checks:vhost_queues(VHost),
+    VHostQueues = rqm_checks_queue_set:vhost_queues(VHost),
     QueueNames = maps:get(queue_names, OptsMap, undefined),
-    Queues = rqm_checks:select_migration_queues(VHostQueues, QueueNames),
+    Queues = rqm_checks_queue_set:select_migration_queues(VHostQueues, QueueNames),
     QueueCheckResults = rqm_checks:queue_check_results(VHost, OptsMap, VHostQueues),
     {Synchronization, Suitability, _TimedOut} = QueueCheckResults,
 

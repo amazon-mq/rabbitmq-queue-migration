@@ -84,7 +84,7 @@ has_policy_key(Q, Key) ->
 %% classic queue with an HA policy. Exclusive queues can match an HA policy
 %% but are never mirrored, and quorum queues must be durable. Every
 %% pre-migration check and the migration worker use this, through
-%% rqm_checks:select_migration_queues/3. Returns the reason a queue is not
+%% rqm_checks_queue_set:select_migration_queues/3. Returns the reason a queue is not
 %% migrated.
 -spec migration_eligibility(amqqueue:amqqueue()) ->
     ok | {error, not_classic | transient | exclusive | no_ha_policy}.
