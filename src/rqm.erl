@@ -1379,8 +1379,12 @@ do_migration_preparation(VHost, {_Coordinator, MigrationId} = Owner) ->
     {ok, ConnectionPreparationState} = prepare_node_connections(VHost, Owner),
     try
         {ok, _EbsPreparationState} = quiesce_and_flush_node(VHost),
+        %% Noted after the snapshot is taken, so that no snapshot holds a
+        %% note: one left by an earlier migration is removed first (#434).
+        ok = rqm_prep_snapshots:clear_pending(),
         case rqm_snapshot:create_snapshot(VHost) of
             {ok, EbsSnapshotState} ->
+                ok = rqm_prep_snapshots:save_pending(Owner, EbsSnapshotState),
                 %% So that this node deletes the snapshot if the migration is
                 %% lost before its queue work starts (#298, #335).
                 ok = rqm_listener_guard:snapshot_taken(

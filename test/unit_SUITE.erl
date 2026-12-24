@@ -108,6 +108,15 @@
     coordinator_cleanup_lists_kept_snapshots_test/1,
     queue_work_may_have_started_test/1,
     kept_prep_snapshots_not_restorable_test/1,
+    pending_verdict_test/1,
+    pending_snapshot_deleted_after_restart_test/1,
+    pending_snapshot_forgotten_when_recorded_test/1,
+    pending_snapshot_left_to_live_coordinator_test/1,
+    pending_snapshot_kept_without_record_test/1,
+    pending_snapshot_kept_by_setting_listed_test/1,
+    pending_note_cleared_by_delete_test/1,
+    pending_note_not_removed_fails_test/1,
+    pending_snapshot_of_other_mode_kept_test/1,
     kept_prep_snapshot_handed_to_cleanup_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
     classic_limit_covers_quorum_limit_test/1,
@@ -686,7 +695,16 @@ groups() ->
             coordinator_cleanup_lists_kept_snapshots_test,
             queue_work_may_have_started_test,
             kept_prep_snapshots_not_restorable_test,
-            kept_prep_snapshot_handed_to_cleanup_test
+            kept_prep_snapshot_handed_to_cleanup_test,
+            pending_verdict_test,
+            pending_snapshot_deleted_after_restart_test,
+            pending_snapshot_forgotten_when_recorded_test,
+            pending_snapshot_left_to_live_coordinator_test,
+            pending_snapshot_kept_without_record_test,
+            pending_snapshot_kept_by_setting_listed_test,
+            pending_note_cleared_by_delete_test,
+            pending_snapshot_of_other_mode_kept_test,
+            pending_note_not_removed_fails_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -11686,6 +11704,157 @@ queue_work_may_have_started_test(_Config) ->
     ok = prep_migration(3, [{node(), <<"none">>, <<"none">>, <<>>}]),
     ?assert(rqm_prep_snapshots:queue_work_may_have_started(migration_id(3))),
     ?assert(rqm_prep_snapshots:queue_work_may_have_started(migration_id(4))).
+
+%% What a restarted node does with the snapshot it noted (#434).
+pending_verdict_test(_Config) ->
+    lists:foreach(
+        fun(Alive) ->
+            ?assertEqual(forget, rqm_prep_snapshots:pending_verdict(started, Alive)),
+            ?assertEqual(forget, rqm_prep_snapshots:pending_verdict(listed, Alive)),
+            ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(not_found, Alive)),
+            ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(unknown, Alive))
+        end,
+        [true, false, unknown]
+    ),
+    ?assertEqual(delete, rqm_prep_snapshots:pending_verdict(not_started, false)),
+    ?assertEqual(wait, rqm_prep_snapshots:pending_verdict(not_started, true)),
+    ?assertMatch({keep, _}, rqm_prep_snapshots:pending_verdict(not_started, unknown)).
+
+%% Notes a snapshot taken in the mode configured now.
+save_note(File, Owner, SnapshotState) ->
+    rqm_prep_snapshots:save_pending(File, Owner, rqm_config:snapshot_mode(), SnapshotState).
+
+pending_file(Config) ->
+    filename:join(?config(priv_dir, Config), "rqm_preparation_snapshot").
+
+ended_coordinator() ->
+    Pid = coordinator(),
+    MRef = erlang:monitor(process, Pid),
+    Pid ! stop,
+    receive
+        {'DOWN', MRef, process, Pid, _} -> Pid
+    end.
+
+%% A node restarted after its coordinator ended the migration before any
+%% queue work deletes the snapshot it noted, and the note.
+pending_snapshot_deleted_after_restart_test(Config) ->
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, undefined),
+    ok = save_note(
+        File, {ended_coordinator(), migration_id(1)}, ?PREP_SNAPSHOT
+    ),
+    ?assert(filelib:is_regular(File)),
+    ok = rqm_prep_snapshots:recover_pending(File),
+    ?assertEqual([<<"snap-prep">>], cleaned_up_snapshots()),
+    ?assertNot(filelib:is_regular(File)),
+    %% Nothing is left to do at the next start.
+    ok = rqm_prep_snapshots:recover_pending(File),
+    ?assertEqual(1, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% A snapshot the migration's record lists, for a rollback or as kept, is
+%% left alone; only the note is removed.
+pending_snapshot_forgotten_when_recorded_test(Config) ->
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, [{node(), <<"snap-prep">>, <<"vol-1">>, <<"i-1">>}]),
+    ok = prep_migration(2, [prep_entry()]),
+    lists:foreach(
+        fun(N) ->
+            Owner = {ended_coordinator(), migration_id(N)},
+            ok = save_note(File, Owner, ?PREP_SNAPSHOT),
+            ok = rqm_prep_snapshots:recover_pending(File),
+            ?assertNot(filelib:is_regular(File))
+        end,
+        [1, 2]
+    ),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% A migration whose coordinator still runs is still in preparation, and its
+%% coordinator cleans up after it.
+pending_snapshot_left_to_live_coordinator_test(Config) ->
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, undefined),
+    Coordinator = coordinator(),
+    try
+        ok = save_note(File, {Coordinator, migration_id(1)}, ?PREP_SNAPSHOT),
+        ok = rqm_prep_snapshots:recover_pending(File),
+        ?assert(filelib:is_regular(File)),
+        ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_'))
+    after
+        Coordinator ! stop,
+        _ = file:delete(File)
+    end.
+
+%% A snapshot of a migration with no record is kept.
+pending_snapshot_kept_without_record_test(Config) ->
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = mnesia:dirty_delete(queue_migration, migration_id(434)),
+    Owner = {ended_coordinator(), migration_id(434)},
+    ok = save_note(File, Owner, ?PREP_SNAPSHOT),
+    ok = rqm_prep_snapshots:recover_pending(File),
+    ?assertNot(filelib:is_regular(File)),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% One that cleanup_snapshots_on_success keeps is listed in the status.
+pending_snapshot_kept_by_setting_listed_test(Config) ->
+    ok = application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, undefined),
+    Owner = {ended_coordinator(), migration_id(1)},
+    ok = save_note(File, Owner, ?PREP_SNAPSHOT),
+    ok = rqm_prep_snapshots:recover_pending(File),
+    ?assertEqual([prep_entry()], prep_snapshots_of(1)),
+    ?assertNot(filelib:is_regular(File)),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% A snapshot taken in another snapshot mode than the one configured now is
+%% kept, and listed: deleting it in this mode would delete nothing.
+pending_snapshot_of_other_mode_kept_test(Config) ->
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    ok = prep_migration(1, undefined),
+    Owner = {ended_coordinator(), migration_id(1)},
+    ok = rqm_prep_snapshots:save_pending(File, Owner, ebs, ?PREP_SNAPSHOT),
+    ok = application:set_env(rabbitmq_queue_migration, snapshot_mode, tar),
+    ok = rqm_prep_snapshots:recover_pending(File),
+    ?assertEqual([prep_entry()], prep_snapshots_of(1)),
+    ?assertNot(filelib:is_regular(File)),
+    ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
+
+%% A note preparation cannot remove fails the preparation.
+pending_note_not_removed_fails_test(Config) ->
+    Dir = filename:join(?config(priv_dir, Config), "note-dir"),
+    ok = filelib:ensure_dir(filename:join([Dir, "rqm_preparation_snapshot", "x"])),
+    ok = application:set_env(rabbit, data_dir, Dir),
+    try
+        ?assertMatch(
+            {error, {preparation_note_not_removed, _, _}}, rqm_prep_snapshots:clear_pending()
+        )
+    after
+        application:unset_env(rabbit, data_dir)
+    end.
+
+%% Deleting a snapshot removes its note, but not another snapshot's.
+pending_note_cleared_by_delete_test(Config) ->
+    ok = application:set_env(rabbit, data_dir, ?config(priv_dir, Config)),
+    File = pending_file(Config),
+    mock_snapshot_cleanup(),
+    Owner = {ended_coordinator(), migration_id(1)},
+    try
+        ok = rqm_prep_snapshots:save_pending(Owner, {<<"snap-other">>, <<"v">>, <<"i">>}),
+        ok = rqm_prep_snapshots:delete(?PREP_SNAPSHOT),
+        ?assert(filelib:is_regular(File)),
+        ok = rqm_prep_snapshots:save_pending(Owner, ?PREP_SNAPSHOT),
+        ok = rqm_prep_snapshots:delete(?PREP_SNAPSHOT),
+        ?assertNot(filelib:is_regular(File))
+    after
+        ok = rqm_prep_snapshots:clear_pending(),
+        application:unset_env(rabbit, data_dir)
+    end.
 
 %% A snapshot kept after preparation is shown as such, and is not one a
 %% rollback restores from.
