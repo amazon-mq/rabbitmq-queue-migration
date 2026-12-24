@@ -17,6 +17,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 |--------|---------|---------------------|
 | `rqm_app.erl` | Application entry point | Worker pool setup, schema initialization, configuration validation |
 | `rqm.erl` | Core migration engine | Two-phase migration logic, distributed coordination, rollback handling |
+| `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
@@ -245,7 +246,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 ### Distributed Coordination
 
-- **Global Locks**: Prevents concurrent migrations using the `rqm` lock: `{rqm, reference()}`, shared by a `POST /start` and the migration it hands the lock to, `{rqm, status}`, shared by every status read so that overlapping reads do not see each other as a migration, and `{rqm, pid()}` for `rqm:start/1`
+- **Global Locks**: Prevents concurrent migrations using the `rqm` lock (`rqm_lock`): `{rqm, reference()}`, shared by a `POST /start` and the migration it hands the lock to, `{rqm, status}`, shared by every status read so that overlapping reads do not see each other as a migration, and `{rqm, reference()}` for `rqm:start/1`, a fresh one for each start
 - **Node-Specific Processing**: Each node processes queues local to it
 - **Gatherer Pattern**: Coordinates completion across all cluster nodes
 - **ERPC Communication**: Uses `erpc:call/4` for inter-node communication
@@ -280,7 +281,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `start/1` - Start migration with options map
 - `validate_migration/1` - Pre-migration validation without starting
 - `validate_and_start/1` - What `POST /start` calls: takes the migration lock (refusing while a migration or another start holds it), validates once, returns the migration id and starts it in the background, handing it the lock; a migration that cannot take the lock records a failed migration under that id
-- `status/0` - Get overall migration system status
 - `get_migration_status/0` - Get list of all migrations
 - `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
@@ -296,6 +296,12 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `tmp_qq_to_qq/3` - Phase 2: Temporary → Final quorum
 - `migrate_empty_queue_fast_path/4` - Optimized path for empty queues
 - `verify_message_counts/5` - Message count verification with tolerances
+
+### `rqm_lock.erl` (Migration Lock)
+
+- `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
+- `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
+- `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
 
 ### `rqm_db.erl` (State Management)
 

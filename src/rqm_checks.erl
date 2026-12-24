@@ -336,7 +336,7 @@ is_temp_name(_, _Queue) ->
 %% check_cluster_partitions/0.
 -spec orphans_detectable(boolean()) -> boolean().
 orphans_detectable(LockHeld) ->
-    (LockHeld orelse rqm:status() =:= {ok, not_running}) andalso
+    (LockHeld orelse rqm_lock:status() =:= {ok, not_running}) andalso
         element(1, ?MODULE:check_cluster_partitions()) =:= ok.
 
 unresolved_migrations(Migrations) ->
@@ -2019,7 +2019,7 @@ check_system_migration_readiness(
 %% A start is refused while a migration runs or another start is being
 %% checked, before any other check runs.
 check_migration_not_running_result() ->
-    case rqm:migration_running() of
+    case rqm_lock:migration_running() of
         false ->
             #{
                 check_type => migration_not_running,

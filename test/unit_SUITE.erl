@@ -4894,8 +4894,8 @@ check_and_status_read_overlap_test(_Config) ->
     after 5000 -> ct:fail(lock_not_taken)
     end,
     try
-        ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
-        ?assertEqual(false, from_other_process(fun rqm:migration_running/0))
+        ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
+        ?assertEqual(false, from_other_process(fun rqm_lock:migration_running/0))
     after
         exit(Probe, kill)
     end,
@@ -4910,8 +4910,8 @@ check_and_status_read_overlap_test(_Config) ->
     after 5000 -> ct:fail(lock_not_taken)
     end,
     try
-        ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
-        ?assertEqual(true, from_other_process(fun rqm:migration_running/0))
+        ?assertEqual({ok, in_progress}, from_other_process(fun rqm_lock:status/0)),
+        ?assertEqual(true, from_other_process(fun rqm_lock:migration_running/0))
     after
         exit(Start, kill)
     end.
@@ -4922,8 +4922,8 @@ check_and_status_read_overlap_test(_Config) ->
 status_waits_out_a_moments_hold_test(_Config) ->
     cluster_healthy(true),
     Probes = [
-        fun rqm:status/0,
-        fun rqm:migration_running/0,
+        fun rqm_lock:status/0,
+        fun rqm_lock:migration_running/0,
         fun() -> rqm_checks:orphans_detectable(false) end
     ],
     ?assertEqual(
@@ -6610,7 +6610,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
     Self = self(),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
         Self !
-            {during_checks, from_other_process(fun rqm:status/0),
+            {during_checks, from_other_process(fun rqm_lock:status/0),
                 from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
         {ok, Opts}
     end),
@@ -6631,7 +6631,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
         after 10000 -> ct:fail(migration_not_started)
         end,
     try
-        ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+        ?assertEqual({ok, in_progress}, from_other_process(fun rqm_lock:status/0)),
         receive
             {during_checks, Status, Start} ->
                 ?assertEqual({ok, in_progress}, Status),
@@ -6662,7 +6662,7 @@ start_refused_when_migration_fails_before_record_test(_Config) ->
         rqm_checks:format_validation_error(Result)
     ),
     %% The lock was released.
-    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)).
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)).
 
 %% A status read holds the migration lock for a moment. A start whose first
 %% attempt meets one still starts, rather than being refused.
@@ -6763,7 +6763,7 @@ migration_lets_start_go_holding_lock_test(_Config) ->
     ?assertMatch(
         {error, {migration_failed, {error, stop_test_migration}}},
         rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
-            {Pid, MRef} = spawn_monitor(fun() -> exit({status, rqm:status()}) end),
+            {Pid, MRef} = spawn_monitor(fun() -> exit({status, rqm_lock:status()}) end),
             receive
                 {'DOWN', MRef, process, Pid, Reason} ->
                     Self !
@@ -6805,7 +6805,7 @@ migration_with_taken_id_refused_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rqm_gatherer, start_link, 0)),
     ?assertEqual(0, meck:num_calls(rqm_db, update_migration_failed, '_')),
     %% The lock was released.
-    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
     ?assertEqual(
         <<"Another migration already has this start's migration ID. Start the migration again.">>,
         rqm_checks:format_validation_error({error, {migration_exists, MigrationId}})
@@ -6816,7 +6816,7 @@ migration_with_taken_id_refused_test(_Config) ->
 overlapping_status_reads_test(_Config) ->
     Holder = hold_status_lock(),
     try
-        ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+        ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
         %% The holder's read still holds the lock.
         ?assertEqual(
             false,
@@ -6856,7 +6856,7 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
     Self = self(),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
         Self !
-            {during_checks, from_other_process(fun rqm:status/0),
+            {during_checks, from_other_process(fun rqm_lock:status/0),
                 from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
         {ok, Opts}
     end),
@@ -6874,7 +6874,7 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
     end,
     %% It checks for left-over migrations knowing it holds the lock (#246).
     ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
-    ?assertEqual({ok, not_running}, from_other_process(fun rqm:status/0)),
+    ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
     Holder = hold_migration_lock(),
     try
         ?assertEqual({error, in_progress}, rqm:start(#{vhost => <<"/">>})),
@@ -7762,8 +7762,8 @@ orphaned_in_progress_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
     ok = mock_migration_shovels([]),
     {atomic, ok} = mnesia:clear_table(queue_migration),
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(true),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
     %% An interrupt the coordinator finished is not left over.
@@ -7784,7 +7784,7 @@ orphaned_in_progress_blocks_start_test(_Config) ->
     ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
     {ok, _} = rqm_db:update_migration_status(Orphaned, in_progress),
     %% While a migration runs, /check cannot tell its record from a left-over one.
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
     ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
     Pending = new_migration(pending_too),
@@ -7822,8 +7822,8 @@ orphaned_in_progress_blocks_start_test(_Config) ->
 earlier_migration_work_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
     {atomic, ok} = mnesia:clear_table(queue_migration),
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(true),
     ok = mock_migration_shovels([
         {<<"orders">>, <<"migration_q1_p1">>},
@@ -7877,7 +7877,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
     cluster_healthy(true),
     %% While a migration runs, /check cannot tell its work from a left-over one.
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
     ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
     %% An unmarked orphan is reported first.
@@ -7913,7 +7913,7 @@ orphans_refuse_start_through_chain_test(_Config) ->
         {error, {orphaned_in_progress, [{Newer, <<"/">>, false}, {Older, <<"/">>, false}]}},
         rqm:validate_and_start(#{vhost => <<"/">>})
     ),
-    ?assertNot(rqm:migration_running()),
+    ?assertNot(rqm_lock:migration_running()),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, Req) -> Req#{test_code => Code} end),
     {stop, Req, {start, context}} =
@@ -7927,14 +7927,14 @@ orphans_refuse_start_through_chain_test(_Config) ->
 %% migration that ends in between is not shown orphaned, and the list shows
 %% which are (#294).
 orphaned_detail_reads_status_first_test(_Config) ->
-    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
     Id = real_id_migration('ends@host'),
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
     cluster_healthy(true),
     ok = meck:new(rqm_db, [passthrough, no_link]),
     ok = meck:expect(rqm_db, get_queue_migration_status, fun(MigrationId) ->
         %% The migration ends just after the status is read.
-        ok = meck:expect(rqm, status, 0, {ok, not_running}),
+        ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
         meck:passthrough([MigrationId])
     end),
     Context = #context{impl = {migration_id, Id}},
@@ -7942,7 +7942,7 @@ orphaned_detail_reads_status_first_test(_Config) ->
     ?assertMatch(
         #{<<"migration">> := #{<<"orphaned">> := false}}, rabbit_json:decode(Json)
     ),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     {ListJson, _, _} = rqm_mgmt:to_json(req, {status_list, #context{}}),
     #{<<"migrations">> := Listed} = rabbit_json:decode(ListJson),
     ?assertMatch(
@@ -7953,19 +7953,19 @@ orphaned_detail_reads_status_first_test(_Config) ->
 %% A migration's details say whether it is left in_progress with no
 %% migration running, so the page offers Skip rather than waiting (#246).
 orphaned_migration_detail_test(_Config) ->
-    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
     Id = real_id_migration('detail@host'),
     Detail = fun() ->
         Context = #context{impl = {migration_id, Id}},
         {Json, _, _} = rqm_mgmt:to_json(req, {status_detail, Context}),
         maps:get(<<"migration">>, rabbit_json:decode(Json))
     end,
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(true),
     ?assertMatch(#{<<"status">> := <<"in_progress">>, <<"orphaned">> := true}, Detail()),
-    ok = meck:expect(rqm, status, 0, {ok, in_progress}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
     ?assertMatch(#{<<"orphaned">> := false}, Detail()),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(false),
     ?assertMatch(#{<<"orphaned">> := false}, Detail()),
     cluster_healthy(true),
@@ -7982,8 +7982,8 @@ status_endpoint_marks_rollback_test(_Config) ->
     ok = meck:expect(cowboy_req, read_body, fun(#{body := B} = R) -> {ok, B, R} end),
     ok = meck:expect(cowboy_req, set_resp_body, fun(B, R) -> R#{resp => B} end),
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, migration_running, 0, false),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, migration_running, 0, false),
     cluster_healthy(true),
     Post = fun(Id, Status) ->
         Req = #{body => rabbit_json:encode(#{status => Status})},
@@ -8057,7 +8057,7 @@ status_endpoint_marks_rollback_test(_Config) ->
         CompletedReason
     ),
     %% While a migration runs, nothing is marked.
-    ok = meck:expect(rqm, migration_running, 0, true),
+    ok = meck:expect(rqm_lock, migration_running, 0, true),
     Running = Pending("running"),
     {409, #{<<"reason">> := Reason}} = Post(Running, <<"rollback_skipped">>),
     ?assertNotEqual(nomatch, binary:match(Reason, <<"A migration is running">>)),
@@ -8069,8 +8069,8 @@ status_endpoint_marks_rollback_test(_Config) ->
 %% as the status endpoint and takes the id as the HTTP API returns it.
 mark_rollback_completed_test(_Config) ->
     ok = mock_local_plugin_status(ready),
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, migration_running, 0, false),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, migration_running, 0, false),
     Mark = fun(Id) -> rqm:mark_rollback_completed(rqm_util:format_migration_id(Id)) end,
     Pending = real_id_migration('mark_pending@host'),
     {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
@@ -8098,7 +8098,7 @@ mark_rollback_completed_test(_Config) ->
     ?assertEqual({error, not_found}, Mark(Unknown)),
     ?assertEqual({error, invalid_migration_id}, rqm:mark_rollback_completed(<<"not-an-id">>)),
     %% While a migration runs, nothing is marked.
-    ok = meck:expect(rqm, migration_running, 0, true),
+    ok = meck:expect(rqm_lock, migration_running, 0, true),
     Running = real_id_migration('mark_running@host'),
     {ok, _} = rqm_db:update_migration_rollback_pending(Running, <<"q1 failed">>),
     ?assertEqual({error, {conflict, rollback_pending}}, Mark(Running)),
@@ -8715,7 +8715,7 @@ late_preparation_listeners_resumed_under_lock_test(_Config) ->
     Self = self(),
     ok = meck:new(rqm_util, [passthrough, no_link]),
     ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
-        Self ! {resumed, Listeners, from_other_process(fun rqm:status/0)},
+        Self ! {resumed, Listeners, from_other_process(fun rqm_lock:status/0)},
         {ok, Listeners}
     end),
     {ok, Gatherer} = rqm_gatherer:start_link(),
@@ -8735,7 +8735,7 @@ late_preparation_listeners_resumed_under_lock_test(_Config) ->
         end)
     ),
     %% The cleanup still holds it while the other node prepares.
-    ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+    ?assertEqual({ok, in_progress}, from_other_process(fun rqm_lock:status/0)),
     Late = #{
         node() => #{
             ebs_snapshot_state => {<<"snap-late">>, <<"vol-1">>, <<"i-1">>},
@@ -8758,7 +8758,7 @@ late_preparation_listeners_resumed_under_lock_test(_Config) ->
 %% A start retried from the same process, as from a shell, is refused while a
 %% failed preparation's cleanup holds the last start's lock (#258).
 start_retry_refused_while_cleanup_holds_lock_test(_Config) ->
-    {true, LockId} = rqm:get_queue_migrate_lock([node()]),
+    {true, LockId} = rqm_lock:get_queue_migrate_lock([node()]),
     Self = self(),
     Cleanup = spawn(fun() ->
         true = global:set_lock(LockId, [node()], 0),
@@ -8773,7 +8773,7 @@ start_retry_refused_while_cleanup_holds_lock_test(_Config) ->
     end,
     true = global:del_lock(LockId, [node()]),
     try
-        ?assertEqual(false, rqm:get_queue_migrate_lock([node()]))
+        ?assertEqual(false, rqm_lock:get_queue_migrate_lock([node()]))
     after
         Cleanup ! stop
     end,
@@ -8782,7 +8782,7 @@ start_retry_refused_while_cleanup_holds_lock_test(_Config) ->
 wait_until_status(Expected, 0) ->
     ct:fail({status_not, Expected});
 wait_until_status(Expected, N) ->
-    case from_other_process(fun rqm:status/0) of
+    case from_other_process(fun rqm_lock:status/0) of
         {ok, Expected} ->
             ok;
         _ ->
@@ -9008,7 +9008,7 @@ late_node_resumed_before_others_report_test(_Config) ->
     after 5000 -> ct:fail(late_listeners_not_resumed)
     end,
     %% The other node has not reported, so the cleanup still holds the lock.
-    ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+    ?assertEqual({ok, in_progress}, from_other_process(fun rqm_lock:status/0)),
     ok = rqm_gatherer:finish(Gatherer),
     ok = wait_until_status(not_running, 50).
 
@@ -9054,7 +9054,7 @@ blocked_late_resume_does_not_hold_up_others_test(_Config) ->
     end,
     %% The blocked resume has not ended, so the cleanup still holds the lock.
     timer:sleep(200),
-    ?assertEqual({ok, in_progress}, from_other_process(fun rqm:status/0)),
+    ?assertEqual({ok, in_progress}, from_other_process(fun rqm_lock:status/0)),
     Blocked ! release,
     ok = wait_until_status(not_running, 50).
 
@@ -11397,9 +11397,9 @@ earlier_version_fix_failed_can_end_rollback_test(_Config) ->
     ok = meck:expect(cowboy_req, read_body, fun(#{body := B} = R) -> {ok, B, R} end),
     ok = meck:expect(cowboy_req, set_resp_body, fun(B, R) -> R#{resp => B} end),
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, R) -> R#{code => Code} end),
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, migration_running, 0, false),
-    ok = meck:expect(rqm, status, 0, {ok, not_running}),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, migration_running, 0, false),
+    ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(true),
     Post = fun(Id, Status) ->
         Req = #{body => rabbit_json:encode(#{status => Status})},
@@ -11466,7 +11466,7 @@ earlier_version_fix_failed_can_end_rollback_test(_Config) ->
         value = Marker#{failed => [Again#queue_migration.id | maps:get(failed, Marker)]}
     }),
     ok = mnesia:dirty_write(Again#queue_migration{status = failed}),
-    ok = meck:expect(rqm, migration_running, 0, true),
+    ok = meck:expect(rqm_lock, migration_running, 0, true),
     ?assertMatch({409, _}, Post(Again#queue_migration.id, <<"rollback_completed">>)),
     ?assertEqual(failed, migration_status(Again#queue_migration.id)).
 
