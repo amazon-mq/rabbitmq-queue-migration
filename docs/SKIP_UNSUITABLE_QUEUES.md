@@ -181,7 +181,23 @@ curl -u guest:guest -X POST \
 
 **Option B:** Skip the queue, and migrate it once the policies allow it.
 
-### 6. `name_too_long`
+### 6. `over_quorum_length_limit`
+
+**Cause:** The queue holds more messages than the `max-length` limit its quorum queue would get, or more message bytes than its `max-length-bytes` limit. The limit is the lower of the queue argument and the policy or operator policy, for the quorum queue with the queue's own name and for the temporary one. Unacknowledged messages count too: closing their connections returns them to the queue. A classic queue with `x-overflow=reject-publish` can hold more than its own limit, because it drops none of the messages that are requeued, or that a lower limit leaves beyond it.
+
+**Why Unsuitable:** Whatever its overflow, the quorum queue drops or refuses the messages beyond its limit, so they would be lost.
+
+A queue with a limit that does not report its count in time is not given this reason; the disk space check refuses the start for it instead, without asking it a second time.
+
+The check runs again once the migration has closed client connections, when the counts no longer change. If a queue is then over its limit, or a queue with a limit does not report its count, the migration fails before any queue is migrated, in skip mode too, and its snapshots are deleted. The check covers every queue the migration could move, so with `batch_size` it can fail for a queue outside the run's batch. Start again: a queue over its limit is then unsuitable, or skipped in skip mode; a queue that still does not report its count refuses the start, in skip mode too, as above.
+
+**Resolution:**
+
+**Option A:** Consume messages until the queue holds no more than the limit, or raise the limit, then check again.
+
+**Option B:** Skip the queue.
+
+### 7. `name_too_long`
 
 **Cause:** The queue's name is longer than 237 bytes.
 
@@ -195,7 +211,7 @@ curl -u guest:guest -X POST \
 
 ---
 
-### 7. `interrupted`
+### 8. `interrupted`
 
 **Cause:** Migration was manually interrupted
 

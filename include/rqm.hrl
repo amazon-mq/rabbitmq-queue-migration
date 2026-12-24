@@ -201,5 +201,9 @@
     %% Whether the caller holds the migration lock while it validates, so
     %% that a migration record left in_progress cannot belong to a running
     %% migration (#246).
-    lock_held = false :: boolean()
+    lock_held = false :: boolean(),
+    %% The queues the suitability check found not answering in time, which
+    %% the disk check takes as not reporting their size without asking them
+    %% again (#436).
+    timed_out_queues = [] :: [rabbit_types:r(queue)]
 }).
