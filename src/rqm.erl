@@ -1176,7 +1176,8 @@ start_late_resume(false, _Result, Resumes) ->
 %% so that none can resume listeners a later migration suspended (#258). The
 %% wait is bounded by a resume's own timeout, and a margin, from the last one
 %% started. A local resume process still running then is killed; a remote call
-%% it already sent is not stopped, and may still run.
+%% it already sent is not stopped, and may still run, but the node's listener
+%% guard refuses it once a newer migration has suspended the node (#462).
 await_late_resumes([]) ->
     ok;
 await_late_resumes([{_Pid, _MRef, LastStarted} | _] = Resumes) ->
@@ -3897,7 +3898,11 @@ restore_connection_listeners(
     % guard resumes them and stops watching them in one step, so that it does
     % not resume them again if this coordinator exits afterwards (#297).
     ?LOG_DEBUG("rqm: resuming suspended listeners"),
-    case rqm_listener_guard:resume(maps:get(guard_token, ConnectionPreparationState, undefined)) of
+    case
+        rqm_listener_guard:resume(
+            maps:get(guard_token, ConnectionPreparationState, undefined), SuspendedListeners
+        )
+    of
         {ok, _ResumedByGuard} ->
             ok;
         {error, ResumeError} ->
@@ -3905,6 +3910,11 @@ restore_connection_listeners(
             error({listeners_not_resumed, ResumeError});
         guard_resumes ->
             ?LOG_DEBUG("rqm: the listener guard resumes the listeners for vhost ~ts", [VHost]);
+        {superseded, NewerMigrationId} ->
+            ?LOG_WARNING(
+                "rqm: not resuming listeners for vhost ~ts: migration ~tp has suspended them since",
+                [VHost, NewerMigrationId]
+            );
         not_held ->
             {ok, _ResumedListeners} = rqm_util:resume_non_http_listeners(SuspendedListeners)
     end,
