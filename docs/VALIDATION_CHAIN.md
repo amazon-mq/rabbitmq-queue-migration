@@ -65,7 +65,7 @@ The mode only decides whether `check_eligible_queue_count` warns about `queue_na
 ```erlang
 % Entry point
 pre_migration_validation(shovel_plugin, Opts) ->
-    handle_check_shovel_plugin(rqm_checks:check_shovel_plugin(), Opts).
+    handle_check_shovel_plugin(rqm_checks_cluster:check_shovel_plugin(), Opts).
 
 % Each handler calls next step on success
 handle_check_shovel_plugin(ok, Opts) ->
@@ -79,14 +79,14 @@ handle_check_cluster_partitions({ok, Nodes}, Opts) ->
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
     handle_check_snapshot_not_in_progress(
-        rqm_checks:check_snapshot_not_in_progress(), Nodes, Opts
+        rqm_checks_cluster:check_snapshot_not_in_progress(), Nodes, Opts
     );
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
 
 handle_check_snapshot_not_in_progress(ok, Nodes, Opts) ->
     handle_check_snapshot_permitted(
-        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
     );
 handle_check_snapshot_not_in_progress({error, _} = Error, _Nodes, _Opts) ->
     Error.
@@ -95,7 +95,7 @@ handle_check_snapshot_not_in_progress({error, _} = Error, _Nodes, _Opts) ->
 % to 30 s each, so cluster_partitions runs again, then plugin_ready_on_all_nodes
 % (#386), and the nodes are returned.
 handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
-    handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
+    handle_recheck_cluster_partitions(rqm_checks_cluster:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted({error, _} = Error, _Nodes, _Opts) ->
     Error.
 ```
@@ -135,7 +135,7 @@ cluster_partitions -> eligible_queue_count -> queue_suitability -> ... -> cluste
 ## Modifying the Validation Chain
 
 ### Adding a New Check (Non-Terminal)
-
+1. Add the check function to `rqm_checks`, or to `rqm_checks_cluster` for a check of the cluster or node state
 1. Add check function to `rqm_checks` module
 2. Add `pre_migration_validation(your_check, Opts)` clause
 3. Add `handle_check_your_check` function
@@ -185,11 +185,11 @@ The current pattern is error-prone. A better approach:
 ```erlang
 validation_checks() ->
     [
-        {shovel_plugin, fun rqm_checks:check_shovel_plugin/0},
-        {khepri_disabled, fun rqm_checks:check_khepri_disabled/0},
+        {shovel_plugin, fun rqm_checks_cluster:check_shovel_plugin/0},
+        {khepri_disabled, fun rqm_checks_cluster:check_khepri_disabled/0},
         {no_rollback_pending, fun(Opts) ->
             rqm_checks:check_no_rollback_pending(Opts#migration_opts.lock_held) end},
-        {relaxed_checks, fun rqm_checks:check_relaxed_checks_setting/0},
+        {relaxed_checks, fun rqm_checks_cluster:check_relaxed_checks_setting/0},
         {leader_balance, fun(Opts) ->
             rqm_checks:check_leader_balance(Opts#migration_opts.vhost,
                                             Opts#migration_opts.queue_names) end},
@@ -207,10 +207,10 @@ validation_checks() ->
         {active_alarms, fun rqm_checks:check_active_alarms/0},
         {memory_usage, fun rqm_checks:check_memory_usage/0},
         {plugin_ready, fun rqm_checks:check_plugin_ready_on_all_nodes/0},
-        {cluster_partitions, fun rqm_checks:check_cluster_partitions/0},
+        {cluster_partitions, fun rqm_checks_cluster:check_cluster_partitions/0},
         {eligible_queue_count, fun rqm_checks:check_eligible_queue_count/1},
-        {snapshot, fun rqm_checks:check_snapshot_not_in_progress/0},
-        {snapshot_permitted, fun rqm_checks:check_snapshot_permitted_on_all_nodes/0}
+        {snapshot, fun rqm_checks_cluster:check_snapshot_not_in_progress/0},
+        {snapshot_permitted, fun rqm_checks_cluster:check_snapshot_permitted_on_all_nodes/0}
     ].
 
 run_validation_chain(Opts) ->

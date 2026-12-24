@@ -2383,7 +2383,7 @@ snapshot_not_permitted_on_all_nodes_message_test(_Config) ->
     ok = meck:new(rabbit_nodes, [no_link]),
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
     {error, {snapshot_not_permitted_on_nodes, BadNodes}} =
-        rqm_checks:check_snapshot_permitted_on_all_nodes(),
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(),
     ?assertEqual([node()], BadNodes),
     ?assertEqual(
         rqm_util:unicode_format(
@@ -2430,7 +2430,7 @@ unchecked_node_passes_snapshot_check_test(_Config) ->
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
     ok = meck:new(rqm_snapshot, [passthrough, no_link]),
     ok = meck:expect(rqm_snapshot, check_snapshot_permitted, fun() -> error(boom) end),
-    ?assertEqual(ok, rqm_checks:check_snapshot_permitted_on_all_nodes()),
+    ?assertEqual(ok, rqm_checks_cluster:check_snapshot_permitted_on_all_nodes()),
     ?assertEqual(1, meck:num_calls(rqm_snapshot, check_snapshot_permitted, [])).
 
 %% A queue named outside Latin-1 must not stop the migration error from being
@@ -2667,7 +2667,7 @@ snapshot_check_failure_precedence_test(_Config) ->
     Check = fun(NodeResults) ->
         ok = meck:expect(rabbit_nodes, list_running, fun() -> [node() || _ <- NodeResults] end),
         ok = meck:expect(rqm_snapshot, check_snapshot_permitted, 0, meck:seq(NodeResults)),
-        rqm_checks:check_snapshot_permitted_on_all_nodes()
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes()
     end,
     ?assertEqual(
         {error, {snapshot_not_permitted_on_nodes, [node()]}},
@@ -2698,7 +2698,7 @@ data_volume_not_found_on_all_nodes_message_test(_Config) ->
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
     {error, {data_volume_not_found_on_nodes, NotFound}} =
         Error =
-        rqm_checks:check_snapshot_permitted_on_all_nodes(),
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(),
     ?assertEqual(
         [{node(), #{reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdh"}}],
         NotFound
@@ -2755,7 +2755,7 @@ snapshot_refusal_reported_before_missing_volume_test(_Config) ->
     ]),
     ?assertEqual(
         {error, {snapshot_not_permitted_on_nodes, [node()]}},
-        rqm_checks:check_snapshot_permitted_on_all_nodes()
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes()
     ).
 
 %% The in-progress check must look up the snapshots of the data volume, not
@@ -4801,13 +4801,69 @@ check_lists_checks_in_start_order_test(_Config) ->
         check_snapshot_permitted_on_all_nodes => snapshot_permitted
     },
     mock_validation_chain(),
+    %% The checks are in two modules, and meck keeps a history per module,
+    %% so each check reports its call to this process, in the order of the
+    %% calls. The results are mock_validation_chain/0's.
+    Self = self(),
+    Report = fun(F, Result) ->
+        Self ! {validation_check, F},
+        Result
+    end,
+    ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, fun() ->
+        Report(check_shovel_plugin, ok)
+    end),
+    ok = meck:expect(rqm_checks_cluster, check_khepri_disabled, fun() ->
+        Report(check_khepri_disabled, ok)
+    end),
+    ok = meck:expect(rqm_checks, check_no_rollback_pending, fun(_) ->
+        Report(check_no_rollback_pending, ok)
+    end),
+    ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, fun() ->
+        Report(check_relaxed_checks_setting, {ok, enabled})
+    end),
+    ok = meck:expect(rqm_checks, check_leader_balance, fun(_, _) ->
+        Report(check_leader_balance, {ok, balanced})
+    end),
+    ok = meck:expect(rqm_checks, check_queue_synchronization, fun(_, _) ->
+        Report(check_queue_synchronization, ok)
+    end),
+    ok = meck:expect(rqm_checks, queue_suitability, fun(_, _, _) ->
+        Report(queue_suitability, {ok, []})
+    end),
+    ok = meck:expect(rqm_checks, check_disk_space, fun(_, _, _, _, _) ->
+        Report(check_disk_space, {ok, sufficient})
+    end),
+    ok = meck:expect(rqm_checks, check_active_alarms, fun() ->
+        Report(check_active_alarms, ok)
+    end),
+    ok = meck:expect(rqm_checks, check_memory_usage, fun() ->
+        Report(check_memory_usage, {ok, sufficient})
+    end),
+    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, fun() ->
+        Report(check_plugin_ready_on_all_nodes, ok)
+    end),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, fun() ->
+        Report(check_cluster_partitions, {ok, [node()]})
+    end),
+    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
+        Report(check_eligible_queue_count, {ok, Opts})
+    end),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, fun() ->
+        Report(check_snapshot_not_in_progress, ok)
+    end),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, fun() ->
+        Report(check_snapshot_permitted_on_all_nodes, ok)
+    end),
     ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
-    Called = [
-        maps:get(F, CheckTypes)
-     || {_Pid, {rqm_checks, F, _Args}, _Result} <- meck:history(rqm_checks),
-        is_map_key(F, CheckTypes)
-    ],
+    Called = [maps:get(F, CheckTypes) || F <- reported_validation_checks()],
     ?assertEqual(Documented, [migration_not_running | lists:uniq(Called)]).
+
+%% The checks reported to this process, in the order they were called.
+reported_validation_checks() ->
+    receive
+        {validation_check, F} -> [F | reported_validation_checks()]
+    after 0 -> []
+    end.
 
 %% The first read of the vhost's queues finds m.a suitable; every later read
 %% finds it with x-expires, and m.b declared.
@@ -5034,33 +5090,34 @@ shovel_supervisor_not_running_test(_Config) ->
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), 'nohost@nohost'] end),
     NoAnswer = {'nohost@nohost', {rpc_error, noconnection}},
     try
-        ?assertEqual(not_enabled, rqm_checks:shovel_supervisor_status()),
+        ?assertEqual(not_enabled, rqm_checks_cluster:shovel_supervisor_status()),
         ?assertEqual(
-            {error, {shovel_supervisor_not_running, [NoAnswer]}}, rqm_checks:check_shovel_plugin()
+            {error, {shovel_supervisor_not_running, [NoAnswer]}},
+            rqm_checks_cluster:check_shovel_plugin()
         ),
         with_registered(rabbit_shovel_sup, fun idle_process/0, fun() ->
-            ?assertEqual(stopped, rqm_checks:shovel_supervisor_status()),
+            ?assertEqual(stopped, rqm_checks_cluster:shovel_supervisor_status()),
             ?assertEqual(
                 {error, {shovel_supervisor_not_running, [{node(), stopped}, NoAnswer]}},
-                rqm_checks:check_shovel_plugin()
+                rqm_checks_cluster:check_shovel_plugin()
             ),
             %% A supervisor that has lost its mirroring process, or does
             %% not answer, is stopped too.
             with_registered(
                 rabbit_shovel_dyn_worker_sup_sup,
                 fun() -> fake_supervisor([delegate]) end,
-                fun() -> ?assertEqual(stopped, rqm_checks:shovel_supervisor_status()) end
+                fun() -> ?assertEqual(stopped, rqm_checks_cluster:shovel_supervisor_status()) end
             ),
             with_registered(rabbit_shovel_dyn_worker_sup_sup, fun idle_process/0, fun() ->
-                ?assertEqual(stopped, rqm_checks:shovel_supervisor_status())
+                ?assertEqual(stopped, rqm_checks_cluster:shovel_supervisor_status())
             end),
             with_registered(
                 rabbit_shovel_dyn_worker_sup_sup,
                 fun() -> fake_supervisor([delegate, mirroring]) end,
                 fun() ->
-                    ?assertEqual(running, rqm_checks:shovel_supervisor_status()),
+                    ?assertEqual(running, rqm_checks_cluster:shovel_supervisor_status()),
                     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
-                    ?assertEqual(ok, rqm_checks:check_shovel_plugin())
+                    ?assertEqual(ok, rqm_checks_cluster:check_shovel_plugin())
                 end
             )
         end),
@@ -6590,7 +6647,7 @@ start_refused_while_migration_runs_test(_Config) ->
             #{status := failed, message := Reason},
             rqm_checks:check_migration_not_running_result()
         ),
-        ?assertEqual(0, meck:num_calls(rqm_checks, check_shovel_plugin, 0))
+        ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_shovel_plugin, 0))
     after
         exit(Holder, kill)
     end.
@@ -6600,9 +6657,9 @@ start_refused_while_migration_runs_test(_Config) ->
 start_refused_while_shovel_supervisor_stopped_test(_Config) ->
     mock_validation_chain(),
     Error = {error, {shovel_supervisor_not_running, [{node(), stopped}]}},
-    ok = meck:expect(rqm_checks, check_shovel_plugin, 0, Error),
+    ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, Error),
     ?assertEqual(Error, rqm:validate_and_start(#{vhost => <<"/">>})),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_khepri_disabled, 0)).
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_khepri_disabled, 0)).
 
 %% The checks run once per start. The start holds the migration lock while it
 %% is checked, so no other migration or start can run meanwhile, and the
@@ -6645,7 +6702,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
     after
         stop_parked_migration(Migration)
     end,
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_shovel_plugin, 0)),
+    ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_shovel_plugin, 0)),
     ?assertEqual(1, meck:num_calls(rqm_checks, check_eligible_queue_count, 1)),
     ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_')).
 
@@ -6882,7 +6939,7 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
     Holder = hold_migration_lock(),
     try
         ?assertEqual({error, in_progress}, rqm:start(#{vhost => <<"/">>})),
-        ?assertEqual(1, meck:num_calls(rqm_checks, check_shovel_plugin, 0))
+        ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_shovel_plugin, 0))
     after
         exit(Holder, kill)
     end.
@@ -7235,18 +7292,18 @@ snapshot_dry_run_is_last_validation_step_test(_Config) ->
     NoQueues = {error, {no_eligible_queues, #{total => 0, unsuitable => 0}}},
     ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
     ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {error, nodes_down}),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {error, nodes_down}),
     ?assertEqual({error, nodes_down}, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
     %% Once every other step passes, the dry run decides.
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
     Refused = {error, {snapshot_not_permitted_on_nodes, [node()]}},
-    ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, Refused),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, Refused),
     ?assertEqual(Refused, rqm:validate_migration(#{vhost => <<"/">>})),
-    ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, ok),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, ok),
     ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(2, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)).
+    ?assertEqual(2, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)).
 
 %% The snapshot-in-progress check also sends EC2 requests, so it runs with the
 %% dry run, after every cheaper step (#235). A snapshot in progress refuses
@@ -7257,21 +7314,21 @@ snapshot_in_progress_check_runs_after_cheap_steps_test(_Config) ->
     ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
     ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {error, partitions_detected}),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {error, partitions_detected}),
     ?assertEqual({error, partitions_detected}, rqm:validate_migration(#{vhost => <<"/">>})),
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), starting}]}},
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, NotReady),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_not_in_progress, 0)),
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_snapshot_not_in_progress, 0)),
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
     InProgress = {error, {snapshot_in_progress, #{snapshot_id => "snap-1"}}},
-    ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, InProgress),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, InProgress),
     ?assertEqual(InProgress, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
-    ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, ok),
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, ok),
     ?assertEqual(ok, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)).
+    ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)).
 
 %% A snapshot in progress on another node's data volume refuses the start,
 %% naming that node, and a node that cannot be asked passes (#227). The other
@@ -7319,12 +7376,12 @@ snapshot_in_progress_checked_on_every_node_test(_Config) ->
                     state => "pending",
                     node => Other
                 }}},
-            rqm_checks:check_snapshot_not_in_progress()
+            rqm_checks_cluster:check_snapshot_not_in_progress()
         ),
         %% This node is checked in the calling process, with no deadline.
         ?assertEqual({checked_locally, Self}, receive_checked_locally()),
         ok = meck:expect(rabbit_nodes, list_running, fun() -> [node(), Absent] end),
-        ?assertEqual(ok, rqm_checks:check_snapshot_not_in_progress()),
+        ?assertEqual(ok, rqm_checks_cluster:check_snapshot_not_in_progress()),
         ?assertEqual({checked_locally, Self}, receive_checked_locally()),
         %% A snapshot in progress on this node's own volume refuses the start.
         ok = meck:expect(rqm_snapshot, check_no_snapshots_in_progress, 0, {
@@ -7332,7 +7389,7 @@ snapshot_in_progress_checked_on_every_node_test(_Config) ->
         }),
         ?assertEqual(
             {error, {snapshot_in_progress, #{volume_id => "vol-1", node => node()}}},
-            rqm_checks:check_snapshot_not_in_progress()
+            rqm_checks_cluster:check_snapshot_not_in_progress()
         )
     after
         catch peer:stop(Peer)
@@ -7350,11 +7407,14 @@ receive_checked_locally() ->
 node_lost_during_dry_run_refuses_start_test(_Config) ->
     mock_validation_chain(),
     ok = meck:expect(
-        rqm_checks, check_cluster_partitions, 0, meck:seq([{ok, [node()]}, {error, nodes_down}])
+        rqm_checks_cluster,
+        check_cluster_partitions,
+        0,
+        meck:seq([{ok, [node()]}, {error, nodes_down}])
     ),
     ?assertEqual({error, nodes_down}, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
-    ?assertEqual(2, meck:num_calls(rqm_checks, check_cluster_partitions, 0)).
+    ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
+    ?assertEqual(2, meck:num_calls(rqm_checks_cluster, check_cluster_partitions, 0)).
 
 %% A node restarted during the dry run can be up and connected with its
 %% plugin not ready, so readiness is checked again with the cluster after it,
@@ -7366,7 +7426,7 @@ plugin_not_ready_after_dry_run_refuses_start_test(_Config) ->
         rqm_checks, check_plugin_ready_on_all_nodes, 0, meck:seq([ok, NotReady])
     ),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_snapshot_permitted_on_all_nodes, 0)),
+    ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
     ?assertEqual(2, meck:num_calls(rqm_checks, check_plugin_ready_on_all_nodes, 0)).
 
 %% While the plugin on this node is not ready, the rollback check, which
@@ -7377,15 +7437,16 @@ start_refused_while_local_plugin_not_ready_test(_Config) ->
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, NotReady),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_relaxed_checks_setting, 0)).
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_relaxed_checks_setting, 0)).
 
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
-    ok = meck:expect(rqm_checks, check_shovel_plugin, 0, ok),
-    ok = meck:expect(rqm_checks, check_khepri_disabled, 0, ok),
+    ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
+    ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, ok),
+    ok = meck:expect(rqm_checks_cluster, check_khepri_disabled, 0, ok),
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, ok),
-    ok = meck:expect(rqm_checks, check_relaxed_checks_setting, 0, {ok, enabled}),
+    ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
     ok = meck:expect(rqm_checks, vhost_queues, 1, []),
@@ -7393,10 +7454,10 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
     ok = meck:expect(rqm_checks, check_active_alarms, 0, ok),
     ok = meck:expect(rqm_checks, check_memory_usage, 0, {ok, sufficient}),
-    ok = meck:expect(rqm_checks, check_snapshot_not_in_progress, 0, ok),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, ok),
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
-    ok = meck:expect(rqm_checks, check_snapshot_permitted_on_all_nodes, 0, ok),
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, {ok, [node()]}),
+    ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, ok),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
     ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end).
 
 %% The plugin's state on this node, as rqm_checks:local_plugin_status/0
@@ -7551,7 +7612,7 @@ cluster_healthy(Healthy) ->
             true -> {ok, [node()]};
             false -> {error, nodes_down}
         end,
-    ok = meck:expect(rqm_checks, check_cluster_partitions, 0, Result).
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, Result).
 
 new_migration(Name) ->
     Id = {Name, erlang:unique_integer([positive])},
@@ -8191,10 +8252,10 @@ start_refused_while_rollback_pending_test(_Config) ->
     Pending = {rollback_pending, [{{1, node()}, <<"/">>, true}]},
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, {error, Pending}),
     ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_khepri_disabled, 0)),
+    ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_khepri_disabled, 0)),
     %% The start holds the migration lock while it is checked.
     ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
-    ?assertEqual(0, meck:num_calls(rqm_checks, check_relaxed_checks_setting, 0)).
+    ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_relaxed_checks_setting, 0)).
 
 rollback_completed_after_pending_test(_Config) ->
     Id = new_migration(rollback_completed),
@@ -11428,7 +11489,10 @@ init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
     ok = meck:new(rabbit_mnesia, [no_link]),
     ok = meck:expect(rabbit_mnesia, cluster_nodes, fun(disc) -> [node()] end),
     ok = meck:new(rqm_checks, [passthrough, no_link]),
-    ok = meck:expect(rqm_checks, check_cluster_partitions, fun() -> {error, partitions_detected} end),
+    ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
+    ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, fun() ->
+        {error, partitions_detected}
+    end),
     ok = meck:new(rqm_db, [passthrough, no_link]),
     ok = meck:expect(rqm_db, fail_unfinished_from_earlier_version, fun() -> {ok, already_done} end),
     {ok, Pid} = rqm_init_state:start_link(),
@@ -11436,7 +11500,7 @@ init_state_creates_marker_table_when_cluster_whole_test(_Config) ->
         ?assertEqual(initializing, rqm_init_state:status()),
         ?assertNot(meck:called(rabbit_table, create, '_')),
         ?assertNot(meck:called(rqm_db, fail_unfinished_from_earlier_version, [])),
-        ok = meck:expect(rqm_checks, check_cluster_partitions, fun() -> {ok, [node()]} end),
+        ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, fun() -> {ok, [node()]} end),
         rqm_init_state ! attempt,
         ?assertEqual(ready, rqm_init_state:status()),
         ?assert(meck:called(rabbit_table, create, [queue_migration_meta, '_']))
@@ -11963,7 +12027,7 @@ failed_boot_answer_counts_as_not_booted_test(_Config) ->
     ok = meck:expect(rabbit_node_monitor, partitions, fun() -> [] end),
     ok = meck:new(rabbit, [no_link, passthrough]),
     ok = meck:expect(rabbit, is_booted, fun() -> erlang:error(boom) end),
-    ?assertEqual({error, nodes_not_booted}, rqm_checks:check_cluster_partitions()).
+    ?assertEqual({error, nodes_not_booted}, rqm_checks_cluster:check_cluster_partitions()).
 
 %% =============================================================================
 %% Preparation snapshots (#298, #335)

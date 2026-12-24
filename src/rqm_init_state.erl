@@ -229,7 +229,7 @@ marker_table_creatable() ->
         true ->
             ok;
         false ->
-            case rqm_checks:check_cluster_partitions() of
+            case rqm_checks_cluster:check_cluster_partitions() of
                 {ok, _} -> ok;
                 {error, Reason} -> {error, {marker_table_not_created, Reason}}
             end
