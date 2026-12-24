@@ -50,7 +50,6 @@
     init_migration_id_clock/0,
     format_migration_id/1,
     format_display_id/2,
-    has_restorable_snapshots/1,
     parse_migration_id/1,
     to_unicode/1,
     unicode_format/2,
@@ -176,22 +175,6 @@ format_display_id({Timestamp, Node}, VHost) ->
             "~s (~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w) on ~s",
             [VHost, Year, Month, Day, Hour, Minute, Second, NodeStr]
         )
-    ).
-
-%% @doc Whether a migration's recorded snapshots can be restored from. In
-%% snapshot mode none, each node's entry is a <<"none">> placeholder. A
-%% snapshot kept after a preparation that never reached queue work is not
-%% one to restore from (#298).
--spec has_restorable_snapshots(undefined | [tuple()]) -> boolean().
-has_restorable_snapshots(undefined) ->
-    false;
-has_restorable_snapshots(Snapshots) ->
-    lists:any(
-        fun(Snapshot) ->
-            element(2, Snapshot) =/= <<"none">> andalso
-                not rqm_prep_snapshots:is_preparation_entry(Snapshot)
-        end,
-        Snapshots
     ).
 
 %% @doc Return a new migration id: a millisecond timestamp and this node.
