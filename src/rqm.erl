@@ -3805,13 +3805,14 @@ format_error_reason(Reason) ->
     closed_connections := integer(),
     preparation_timestamp := integer(),
     suspended_listeners := list(rabbit_types:listener()),
-    guard_token => reference() | undefined
+    guard_token => reference() | undefined,
+    migration_id => term()
 }.
 
 -spec prepare_node_connections(rabbit_types:vhost(), {pid(), term()}) ->
     {ok, connection_preparation_state()}.
 
-prepare_node_connections(VHost, Owner) ->
+prepare_node_connections(VHost, {_Coordinator, MigrationId} = Owner) ->
     ?LOG_DEBUG("rqm: connection preparation: starting for vhost ~ts", [VHost]),
 
     % Step 1: Suspend non-HTTP listeners to block new AMQP connections
@@ -3848,7 +3849,8 @@ prepare_node_connections(VHost, Owner) ->
                     node => node(),
                     vhost => VHost,
                     suspended_listeners => SuspendedListeners,
-                    guard_token => GuardToken
+                    guard_token => GuardToken,
+                    migration_id => MigrationId
                 },
                 ok = restore_connection_listeners_after_failure(SuspendedState),
                 erlang:raise(Class, Reason, Stack)
@@ -3866,6 +3868,7 @@ prepare_node_connections(VHost, Owner) ->
         closed_connections => NConnections,
         suspended_listeners => SuspendedListeners,
         guard_token => GuardToken,
+        migration_id => MigrationId,
         preparation_timestamp => erlang:system_time(millisecond)
     },
 
@@ -3900,7 +3903,9 @@ restore_connection_listeners(
     ?LOG_DEBUG("rqm: resuming suspended listeners"),
     case
         rqm_listener_guard:resume(
-            maps:get(guard_token, ConnectionPreparationState, undefined), SuspendedListeners
+            maps:get(guard_token, ConnectionPreparationState, undefined),
+            maps:get(migration_id, ConnectionPreparationState, undefined),
+            SuspendedListeners
         )
     of
         {ok, _ResumedByGuard} ->

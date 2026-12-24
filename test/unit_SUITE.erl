@@ -8511,24 +8511,33 @@ failed_preparation_leaves_superseded_listeners_test(_Config) ->
         ok
     end.
 
-%% resume/2 resumes the suspension the guard watches and stops watching it in
+%% resume/3 resumes the suspension the guard watches and stops watching it in
 %% the same step, so a coordinator that exits afterwards has nothing resumed
 %% again; one whose coordinator is lost is left to the guard (#297). While it
-%% watches another suspension it resumes nothing (#462); while it watches
-%% none, it resumes the listeners it is given.
+%% watches a newer migration's suspension it resumes nothing (#462); while it
+%% watches none, or an older one's, as it can after a restart, it resumes the
+%% listeners it is given.
 guard_resume_test(_Config) ->
     Guard = start_listener_guard(),
     try
         First = coordinator(),
         {ok, [l1], Token} = rqm_listener_guard:suspend({First, migration_id(1)}),
         ?assertEqual(
-            {superseded, migration_id(1)}, rqm_listener_guard:resume(make_ref(), [l2])
+            {superseded, migration_id(1)},
+            rqm_listener_guard:resume(make_ref(), migration_id(0), [l2])
+        ),
+        ?assertEqual(
+            {superseded, migration_id(1)}, rqm_listener_guard:resume(make_ref(), undefined, [l2])
         ),
         assert_not_resumed(),
-        ?assertEqual(not_held, rqm_listener_guard:resume(undefined, [l2])),
-        ?assertEqual({ok, [l1]}, rqm_listener_guard:resume(Token, [l1])),
+        ?assertEqual(
+            {ok, [l2]}, rqm_listener_guard:resume(make_ref(), migration_id(2), [l2])
+        ),
+        assert_resumed([l2]),
+        ?assertEqual(not_held, rqm_listener_guard:resume(undefined, migration_id(1), [l2])),
+        ?assertEqual({ok, [l1]}, rqm_listener_guard:resume(Token, migration_id(1), [l1])),
         assert_resumed([l1]),
-        ?assertEqual({ok, [l2]}, rqm_listener_guard:resume(Token, [l2])),
+        ?assertEqual({ok, [l2]}, rqm_listener_guard:resume(Token, migration_id(1), [l2])),
         assert_resumed([l2]),
         ok = stop_coordinator(First),
         assert_not_resumed(),
@@ -8537,14 +8546,16 @@ guard_resume_test(_Config) ->
         {ok, [l1], Lost} = rqm_listener_guard:suspend({Second, migration_id(2)}),
         ok = stop_coordinator(Second),
         assert_resumed([l1]),
-        ?assertEqual(guard_resumes, rqm_listener_guard:resume(Lost, [l1])),
+        ?assertEqual(guard_resumes, rqm_listener_guard:resume(Lost, migration_id(2), [l1])),
         assert_not_resumed(),
         %% A resume that fails leaves the suspension watched, so the guard
         %% resumes it once the coordinator is lost.
         Third = coordinator(),
         {ok, [l1], Failing} = rqm_listener_guard:suspend({Third, migration_id(3)}),
         ok = meck:expect(rqm_util, resume_non_http_listeners, 1, {error, boom}),
-        ?assertEqual({error, {error, boom}}, rqm_listener_guard:resume(Failing, [l1])),
+        ?assertEqual(
+            {error, {error, boom}}, rqm_listener_guard:resume(Failing, migration_id(3), [l1])
+        ),
         Self = self(),
         ok = meck:expect(rqm_util, resume_non_http_listeners, fun(Listeners) ->
             Self ! {resumed, Listeners},
@@ -8569,26 +8580,30 @@ restore_resumes_through_guard_test(_Config) ->
     end),
     Token = make_ref(),
     ConnectionState = #{
-        node => node(), vhost => <<"/">>, suspended_listeners => [l1], guard_token => Token
+        node => node(),
+        vhost => <<"/">>,
+        suspended_listeners => [l1],
+        guard_token => Token,
+        migration_id => migration_id(1)
     },
-    ok = meck:expect(rqm_listener_guard, resume, 2, guard_resumes),
+    ok = meck:expect(rqm_listener_guard, resume, 3, guard_resumes),
     {ok, _} = rqm:restore_connection_listeners(ConnectionState),
-    ?assert(meck:called(rqm_listener_guard, resume, [Token, [l1]])),
+    ?assert(meck:called(rqm_listener_guard, resume, [Token, migration_id(1), [l1]])),
     receive
         {resumed, Resumed} -> ct:fail({resumed, Resumed})
     after 0 -> ok
     end,
-    ok = meck:expect(rqm_listener_guard, resume, 2, {superseded, migration_id(2)}),
+    ok = meck:expect(rqm_listener_guard, resume, 3, {superseded, migration_id(2)}),
     {ok, _} = rqm:restore_connection_listeners(ConnectionState),
     receive
         {resumed, Superseded} -> ct:fail({resumed, Superseded})
     after 0 -> ok
     end,
-    ok = meck:expect(rqm_listener_guard, resume, 2, {error, boom}),
+    ok = meck:expect(rqm_listener_guard, resume, 3, {error, boom}),
     ?assertError(
         {listeners_not_resumed, boom}, rqm:restore_connection_listeners(ConnectionState)
     ),
-    ok = meck:expect(rqm_listener_guard, resume, 2, not_held),
+    ok = meck:expect(rqm_listener_guard, resume, 3, not_held),
     {ok, _} = rqm:restore_connection_listeners(ConnectionState),
     receive
         {resumed, [l1]} -> ok
@@ -9894,7 +9909,8 @@ late_state(Token) ->
                 node => node(),
                 vhost => <<"/">>,
                 suspended_listeners => [l1],
-                guard_token => Token
+                guard_token => Token,
+                migration_id => migration_id(1)
             }
         }
     }.
