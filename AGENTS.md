@@ -21,6 +21,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
+| `rqm_mgmt_options.erl` | HTTP API options | The request body of a start or check, and the migration options it gives |
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
@@ -195,7 +196,7 @@ POST /api/queue-migration/interrupt/:migration_id  # Interrupt running migration
 }
 ```
 
-The full option list is in [HTTP_API.md](docs/HTTP_API.md#start-migration). `rqm_mgmt:parse_all_options/2` parses the body for both start and check. An empty body means the defaults. Invalid JSON, a body that isn't an object, an unknown key, an invalid value, or a `queue_names` item that isn't a string returns 400. A `vhost` key is accepted and ignored, as HTTP_API.md documents: the vhost always comes from the URL path. Keep that contract.
+The full option list is in [HTTP_API.md](docs/HTTP_API.md#start-migration). `rqm_mgmt_options:parse_all_options/2` parses the body for both start and check. An empty body means the defaults. Invalid JSON, a body that isn't an object, an unknown key, an invalid value, or a `queue_names` item that isn't a string returns 400. A `vhost` key is accepted and ignored, as HTTP_API.md documents: the vhost always comes from the URL path. Keep that contract.
 
 **Start Response:**
 ```json
@@ -334,6 +335,12 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `migration_to_json/1`, `migration_to_json_detail/1` - A migration record as JSON, for the status list and for one migration (with its snapshots); `rqm:get_rollback_pending_migration_json/0` uses the detail form
 - `queue_status_to_json/1` - A queue status record as JSON, with `skip_reasons` for a skipped queue
 - `json_text/1` - A binary that is valid UTF-8 as it is, any other as Latin-1, so that `rabbit_json` can encode it
+
+### `rqm_mgmt_options.erl` (HTTP API Options)
+
+- `parse_migration_options/2` - The start endpoints' options: the vhost from the URL path, and the request body's options
+- `parse_options_from_body/1` - The compatibility check's options: the request body's only, with the same parser
+- `parse_all_options/2` - Checks the body's keys, then validates and applies each option in turn, stopping at the first invalid one (exported for testing)
 
 ### `rqm_checks.erl` (Validation)
 
