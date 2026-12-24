@@ -1613,12 +1613,7 @@ collect_queue_expires_issues(Queues) ->
 %% @doc Check if queue has expires policy
 -spec has_expires_policy(amqqueue:amqqueue()) -> boolean().
 has_expires_policy(Queue) ->
-    case rabbit_policy:effective_definition(Queue) of
-        Policies when is_list(Policies) ->
-            proplists:lookup(<<"expires">>, Policies) =/= none;
-        _ ->
-            false
-    end.
+    rqm_util:has_policy_key(Queue, <<"expires">>).
 
 %% @doc Collect message TTL issues from queues
 %% Queues with x-message-ttl argument or message-ttl policy are unsuitable because
@@ -1675,12 +1670,7 @@ collect_name_length_issues(Queues) ->
 %% @doc Check if queue has message-ttl policy
 -spec has_message_ttl_policy(amqqueue:amqqueue()) -> boolean().
 has_message_ttl_policy(Queue) ->
-    case rabbit_policy:effective_definition(Queue) of
-        Policies when is_list(Policies) ->
-            proplists:lookup(<<"message-ttl">>, Policies) =/= none;
-        _ ->
-            false
-    end.
+    rqm_util:has_policy_key(Queue, <<"message-ttl">>).
 
 %% @doc Collect queues whose quorum queue would get a length limit that the
 %% classic queue does not have, at the same or a lower value (#427). A policy

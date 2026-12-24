@@ -28,6 +28,10 @@
     running_dynamic_shovels/0
 ]).
 
+-ifdef(TEST).
+-export([create_with_retry/4]).
+-endif.
+
 %% @doc Create shovel and verify it starts, with retry logic
 -spec create_and_verify(binary(), binary(), list()) -> ok.
 create_and_verify(VHost, ShovelName, ShovelDef) ->
@@ -70,7 +74,9 @@ create_with_retry(_VHost, ShovelName, _ShovelDef, 0) ->
 create_with_retry(VHost, ShovelName, ShovelDef, Retries) ->
     case
         in_own_process(fun() ->
-            rabbit_runtime_parameters:set(VHost, <<"shovel">>, ShovelName, ShovelDef, none)
+            rabbit_runtime_parameters:set(
+                VHost, <<"shovel">>, ShovelName, ShovelDef, ?RQM_ACTING_USER
+            )
         end)
     of
         ok ->
@@ -101,7 +107,7 @@ maybe_clear_after_failed_start(_VHost, _ShovelName, 0) ->
 maybe_clear_after_failed_start(VHost, ShovelName, _RetriesLeft) ->
     case
         in_own_process(fun() ->
-            rabbit_runtime_parameters:clear(VHost, <<"shovel">>, ShovelName, <<"rmq-shovel">>)
+            rabbit_runtime_parameters:clear(VHost, <<"shovel">>, ShovelName, ?RQM_ACTING_USER)
         end)
     of
         ok ->
@@ -227,7 +233,7 @@ cleanup(ShovelName, VHost) ->
             case
                 in_own_process(fun() ->
                     rabbit_runtime_parameters:clear(
-                        VHost, <<"shovel">>, ShovelName, <<"rmq-shovel">>
+                        VHost, <<"shovel">>, ShovelName, ?RQM_ACTING_USER
                     )
                 end)
             of
