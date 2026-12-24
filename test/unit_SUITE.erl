@@ -5557,10 +5557,10 @@ default_queue_type_set_only_when_completed_test(_Config) ->
         )
     ).
 
-%% Every change the migration makes names one acting user, rmq-queue-migration,
-%% in RabbitMQ's events, as rabbitmq_shovel names rmq-shovel (#166): setting
-%% the default queue type, copying a binding and deleting the source queue.
-%% The queue declarations pass the same macro.
+%% The migration's changes to queues, bindings and the vhost name one acting
+%% user, rmq-queue-migration, in RabbitMQ's events, as rabbitmq_shovel names
+%% rmq-shovel (#166): setting the default queue type, copying a binding and
+%% deleting the source queue. The queue declarations pass the same macro.
 migration_acts_as_one_user_test(_Config) ->
     User = <<"rmq-queue-migration">>,
     ?assertEqual(User, ?RQM_ACTING_USER),
