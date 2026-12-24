@@ -194,10 +194,10 @@ validation_checks() ->
             rqm_checks_queue_set:check_leader_balance(Opts#migration_opts.vhost,
                                                       Opts#migration_opts.queue_names) end},
         {queue_sync, fun(Opts) ->
-            rqm_checks:check_queue_synchronization(Opts#migration_opts.vhost,
-                                                   Opts#migration_opts.queue_names) end},
+            rqm_checks_suitability:check_queue_synchronization(Opts#migration_opts.vhost,
+                                                               Opts#migration_opts.queue_names) end},
         {queue_suitability, fun(Opts) ->
-            rqm_checks:check_queue_suitability(
+            rqm_checks_suitability:check_queue_suitability(
                 Opts#migration_opts.vhost,
                 #{queue_names => Opts#migration_opts.queue_names}) end},
         {disk_space, fun(Opts) ->
