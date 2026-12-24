@@ -78,6 +78,7 @@
 -ifdef(TEST).
 -export([
     declare_quorum_queue/2,
+    start_post_migration_restore_on_each_node/5,
     message_ttl_opts/1,
     format_migration_error/2,
     start_with_lock/3,
@@ -1540,7 +1541,7 @@ post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
     Restored =
         try
             ok = start_post_migration_restore_on_each_node(
-                Nodes, RestoreGatherer, PreparationState, VHost
+                Nodes, Watch, RestoreGatherer, PreparationState, VHost
             ),
             ?LOG_DEBUG("rqm: waiting for all workers to complete for post-migration restore"),
             Deadline = erlang:monotonic_time(millisecond) + ?RESTORE_WAIT_MS,
@@ -1570,8 +1571,8 @@ post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
     ok.
 
 %% Collects each node's restore result, bounded: a node lost before it
-%% reported, or not done by Deadline, leaves the restore incomplete rather
-%% than waiting forever (#234). A node lost after it reported does not. The
+%% reported, a node whose dispatch failed (#480), or one not done by Deadline,
+%% leaves the restore incomplete rather than waiting forever (#234). A node lost after it reported does not. The
 %% other nodes' results are still collected until Deadline, and an error
 %% that a node reports fails the restore, as before. The gatherer is stopped
 %% on every path.
@@ -1602,6 +1603,9 @@ collect_restore_results(Gatherer, Count, Acc, Lost, Deadline) ->
             collect_restore_results(Gatherer, Count, Acc, Lost, Deadline);
         {value, {error, {node_down, _} = Down}} ->
             collect_restore_results(Gatherer, Count - 1, Acc, Lost ++ [Down], Deadline);
+        {value, {error, {dispatch_failed, _, _} = Failed}} ->
+            %% Reported by the node watch: the node's restore never started.
+            collect_restore_results(Gatherer, Count - 1, Acc, Lost ++ [Failed], Deadline);
         {value, {error, Error}} ->
             throw({error, {post_migration_restore, Error}})
     catch
@@ -1609,25 +1613,28 @@ collect_restore_results(Gatherer, Count, Acc, Lost, Deadline) ->
             {incomplete, Acc, timeout}
     end.
 
-start_post_migration_restore_on_each_node(Nodes, RestoreGatherer, PreparationState, VHost) ->
-    {ok, PidsAndRefs} = start_post_migration_restore_on_each_node(
-        Nodes, RestoreGatherer, PreparationState, VHost, []
-    ),
-    ok = wait_for_monitored_processes(PidsAndRefs).
-
-start_post_migration_restore_on_each_node([], _RestoreGatherer, _PreparationState, _VHost, Acc) ->
-    {ok, Acc};
+%% Each node's restore is counted on the gatherer here, before its dispatch
+%% starts, so that collecting the results waits for every node until the
+%% deadline, and the dispatch makes no call back to this node, which could
+%% stall while a node is being lost (#480). The dispatch is started through the
+%% node watch, which reports it if it fails; nothing waits for it to end.
+start_post_migration_restore_on_each_node([], _Watch, _RestoreGatherer, _PreparationState, _VHost) ->
+    ok;
 start_post_migration_restore_on_each_node(
-    [Node | Rest], RestoreGatherer, PreparationState, VHost, Acc0
+    [Node | Rest], Watch, RestoreGatherer, PreparationState, VHost
 ) when
     is_map(PreparationState)
 ->
     NodePreparationState = maps:get(Node, PreparationState),
+    ok = rqm_gatherer:fork(RestoreGatherer),
     Args = [RestoreGatherer, NodePreparationState, VHost],
-    % elp:ignore W0014
-    PidAndRef = spawn_monitor(Node, ?MODULE, start_post_migration_restore_on_node, Args),
-    Acc1 = [PidAndRef | Acc0],
-    start_post_migration_restore_on_each_node(Rest, RestoreGatherer, PreparationState, VHost, Acc1).
+    {_Pid, MRef} = spawn_dispatch(
+        Watch, Node, {?MODULE, start_post_migration_restore_on_node, Args}
+    ),
+    true = erlang:demonitor(MRef, [flush]),
+    start_post_migration_restore_on_each_node(
+        Rest, Watch, RestoreGatherer, PreparationState, VHost
+    ).
 
 start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHost) when
     is_map(NodePreparationState)
@@ -1636,7 +1643,8 @@ start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHos
     %% 1 - restore connection listeners
     %% 2 - cleanup snapshots (if enabled)
     ?LOG_DEBUG("rqm: post-migration restore: node ~tp starting for vhost ~tp", [node(), VHost]),
-    ok = rqm_gatherer:fork(RestoreGatherer),
+    %% The coordinator counted this node's restore on the gatherer before it
+    %% started this dispatch.
     RestoreFun = fun() ->
         try
             ConnectionPreparationState = maps:get(
@@ -4057,9 +4065,6 @@ extract_node_snapshots(Node, NodeState, Acc) ->
         {SnapshotId, VolumeId, InstanceId} ->
             [{Node, SnapshotId, VolumeId, InstanceId} | Acc]
     end.
-
-wait_for_monitored_processes(PidsAndRefs) ->
-    wait_for_monitored_processes(PidsAndRefs, ?THIRTY_SECONDS_MS).
 
 wait_for_monitored_processes(PidsAndRefs, TimeoutMs) when
     is_integer(TimeoutMs) andalso TimeoutMs > 0

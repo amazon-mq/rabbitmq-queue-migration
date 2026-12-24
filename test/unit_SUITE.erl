@@ -52,6 +52,8 @@
     restore_wait_reports_missing_results_test/1,
     restore_wait_stops_gatherer_on_error_test/1,
     restore_task_reports_exit_test/1,
+    restore_counts_nodes_before_dispatch_test/1,
+    restore_wait_ends_on_failed_dispatch_test/1,
     dispatch_failed_error_text_test/1,
     guard_resumes_raised_suspend_on_done_test/1,
     guard_done_leaves_other_suspension_test/1,
@@ -657,6 +659,8 @@ groups() ->
             restore_wait_reports_missing_results_test,
             restore_wait_stops_gatherer_on_error_test,
             restore_task_reports_exit_test,
+            restore_counts_nodes_before_dispatch_test,
+            restore_wait_ends_on_failed_dispatch_test,
             dispatch_failed_error_text_test
         ]},
         {worker_pool, [], [
@@ -10680,6 +10684,8 @@ restore_task_reports_exit_test(_Config) ->
     ok = meck:new(rqm_util, [passthrough, no_link]),
     ok = meck:expect(rqm_util, resume_non_http_listeners, fun(_) -> exit(gone) end),
     {ok, G} = rqm_gatherer:start_link(),
+    %% The coordinator counts the node's restore before it dispatches it.
+    ok = rqm_gatherer:fork(G),
     State = #{
         connection_preparation_state => #{
             node => node(), vhost => <<"/">>, suspended_listeners => [l1]
@@ -10690,6 +10696,59 @@ restore_task_reports_exit_test(_Config) ->
     ok = Task(),
     ?assertEqual({value, {error, {exit, gone}}}, rqm_gatherer:out(G)),
     stop_gatherers([G]).
+
+%% The coordinator counts each node's restore on the gatherer before it
+%% dispatches it, so the dispatch makes no call back to the coordinator, and
+%% the wait for results blocks for a node whose task has not run yet rather
+%% than finding nothing to wait for (#480).
+restore_counts_nodes_before_dispatch_test(_Config) ->
+    Pool = fake_pool(rqm_config:worker_pool_name()),
+    ok = meck:new(rqm_gatherer, [passthrough, no_link]),
+    {ok, G} = rqm_gatherer:start_link(),
+    Watch = rqm:start_node_watch([G], [node()]),
+    State = #{
+        node() => #{
+            connection_preparation_state => #{
+                node => node(), vhost => <<"/">>, suspended_listeners => []
+            }
+        }
+    },
+    try
+        ok = rqm:start_post_migration_restore_on_each_node(
+            [node()], Watch, G, State, <<"/">>
+        ),
+        _Task = next_task(),
+        Self = self(),
+        ?assertEqual(
+            [Self], [P || {P, {rqm_gatherer, fork, _}, _} <- meck:history(rqm_gatherer)]
+        ),
+        _ = spawn(fun() ->
+            timer:sleep(300),
+            ok = rqm_gatherer:in(G, {ok, #{node() => restored}}),
+            ok = rqm_gatherer:finish(G)
+        end),
+        Deadline = erlang:monotonic_time(millisecond) + 5000,
+        ?assertEqual(
+            {ok, #{node() => restored}}, rqm:collect_restore_results(G, 1, #{}, Deadline)
+        )
+    after
+        rqm:stop_node_watch(Watch),
+        stop_gatherers([G]),
+        stop_fake_pool(Pool)
+    end.
+
+%% A node whose restore dispatch failed, as the node watch reports it, leaves
+%% the restore incomplete; the other nodes' results are still collected (#480).
+restore_wait_ends_on_failed_dispatch_test(_Config) ->
+    G = gatherer_with(
+        2, [{ok, #{a => restored}}, {error, {dispatch_failed, b, boom}}]
+    ),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    ?assertEqual(
+        {incomplete, #{a => restored}, {dispatch_failed, b, boom}},
+        rqm:collect_restore_results(G, 2, #{}, Deadline)
+    ),
+    ?assertNot(is_process_alive(G)).
 
 %% A restore that failed on a node still fails the migration, as before.
 restore_wait_raises_on_error_test(_Config) ->
