@@ -310,7 +310,7 @@ pre_migration_validation(memory_usage, Opts) ->
     handle_check_memory_usage(rqm_checks_resources:check_memory_usage(), Opts);
 pre_migration_validation(plugin_ready_on_all_nodes, Opts) ->
     handle_check_plugin_ready_on_all_nodes(
-        rqm_checks:check_plugin_ready_on_all_nodes(), Opts
+        rqm_checks_plugin:check_plugin_ready_on_all_nodes(), Opts
     );
 pre_migration_validation(cluster_partitions, Opts) ->
     handle_check_cluster_partitions(rqm_checks_cluster:check_cluster_partitions(), Opts).
@@ -495,7 +495,7 @@ handle_check_snapshot_permitted(
 %% cannot reach, so check again that every node is still up: the migration
 %% needs each node it is given.
 handle_recheck_cluster_partitions({ok, Nodes}, Opts) ->
-    handle_recheck_plugin_ready(rqm_checks:check_plugin_ready_on_all_nodes(), Nodes, Opts);
+    handle_recheck_plugin_ready(rqm_checks_plugin:check_plugin_ready_on_all_nodes(), Nodes, Opts);
 handle_recheck_cluster_partitions({error, _} = Error, Opts) ->
     handle_check_cluster_partitions(Error, Opts).
 
@@ -3318,7 +3318,9 @@ get_rollback_pending_migration_json() ->
 mark_rollback_completed(MigrationIdUrlEncoded) ->
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
-            mark_rollback_completed_when_ready(MigrationId, rqm_checks:local_plugin_status());
+            mark_rollback_completed_when_ready(
+                MigrationId, rqm_checks_plugin:local_plugin_status()
+            );
         error ->
             {error, invalid_migration_id}
     end.

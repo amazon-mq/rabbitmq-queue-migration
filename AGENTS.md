@@ -32,6 +32,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_checks_queue_set.erl` | Queue set | The queues a migration moves, how a run narrows them, leader balance and the queue count check |
 | `rqm_checks_suitability.erl` | Queue suitability | Mirror synchronization, and whether each queue's arguments, policies, name and length suit a quorum queue |
 | `rqm_checks_resources.erl` | Resource checks | Free disk space for the queues a migration would move, active alarms and memory use |
+| `rqm_checks_plugin.erl` | Plugin readiness | Whether the queue migration plugin is ready on this node and on every running node |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -359,7 +360,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 **System Checks:**
 - `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
-- `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
 
 ### `rqm_shovel.erl` (Shovel Management)
 
@@ -420,7 +420,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `create_snapshot/1` - Create snapshot using configured mode (tar or ebs)
 - `create_snapshot/2` - Create snapshot with specific mode
 - `check_no_snapshots_in_progress/0` - Validate no concurrent EBS snapshots (used by validation chain); its `DescribeVolumes` and `DescribeSnapshots` go through `rqm_ebs` with a 25-second deadline, so a refused request is not retried and no request or retry starts that could not end by the deadline (#326)
-- `check_snapshot_permitted/0` - Find this node's data volume with `rqm_ebs:checked_instance_volumes/0`, then DryRun its tagged `CreateSnapshot` request; errors on `UnauthorizedOperation` from either, when no AWS credentials load, and when no attached volume, or more than one, has the configured device (used by validation chain via `rqm_checks`)
+- `check_snapshot_permitted/0` - Find this node's data volume with `rqm_ebs:checked_instance_volumes/0`, then DryRun its tagged `CreateSnapshot` request; errors on `UnauthorizedOperation` from either, when no AWS credentials load, and when no attached volume, or more than one, has the configured device (used by validation chain via `rqm_checks_cluster`)
 - `check_no_snapshots_in_progress/1` - Pattern match on snapshot mode (tar skips, ebs checks)
 - `find_rabbitmq_volume/1` - Discover EBS volume for RabbitMQ data
 - `create_ebs_snapshot/3` - Create EBS snapshot for discovered volume, tagged from the volume
@@ -464,7 +464,6 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_checks.erl`
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `queue_check_results/3` - The synchronization and suitability checks' results over `VHostQueues`, computed once by `/check` for its system checks and its per-queue results
-- `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
 - `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
 
 ### `rqm_checks_cluster.erl` (Cluster Checks)
@@ -503,6 +502,11 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_disk_space/5` - The same over a given `VHostQueues` list, taking the queues that did not answer the suitability check (`rqm_checks_suitability:queue_suitability/3`) as not reporting their size, without asking them again
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
 - `check_memory_usage/0` - Validate memory usage is within limits
+
+### `rqm_checks_plugin.erl` (Plugin Readiness)
+
+- `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node: this node's state directly, every other node's with a 5-second RPC, and any RPC error as not ready
+- `local_plugin_status/0` - The plugin's state on this node, without raising; when the init-state server does not answer, `failed` after a failed start and `unavailable` otherwise
 
 ### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`

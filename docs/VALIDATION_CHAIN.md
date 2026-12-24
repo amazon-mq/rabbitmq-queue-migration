@@ -206,7 +206,7 @@ validation_checks() ->
                                                   Opts#migration_opts.unsuitable_queues) end},
         {active_alarms, fun rqm_checks_resources:check_active_alarms/0},
         {memory_usage, fun rqm_checks_resources:check_memory_usage/0},
-        {plugin_ready, fun rqm_checks:check_plugin_ready_on_all_nodes/0},
+        {plugin_ready, fun rqm_checks_plugin:check_plugin_ready_on_all_nodes/0},
         {cluster_partitions, fun rqm_checks_cluster:check_cluster_partitions/0},
         {eligible_queue_count, fun rqm_checks_queue_set:check_eligible_queue_count/1},
         {snapshot, fun rqm_checks_cluster:check_snapshot_not_in_progress/0},

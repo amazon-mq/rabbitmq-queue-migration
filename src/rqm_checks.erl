@@ -13,9 +13,7 @@
     check_system_migration_readiness/5,
     queue_check_results/3,
     cluster_check_results/0,
-    orphans_detectable/1,
-    check_plugin_ready_on_all_nodes/0,
-    local_plugin_status/0
+    orphans_detectable/1
 ]).
 
 %% Exported for testing
@@ -60,7 +58,8 @@
 %%
 %% It reads the plugin's tables, which may not exist or be loaded while the
 %% plugin on this node is not ready, so it reports that first, as
-%% check_plugin_ready_on_all_nodes/0 does, rather than raising (#387).
+%% rqm_checks_plugin:check_plugin_ready_on_all_nodes/0 does, rather than
+%% raising (#387).
 -type unresolved_migration() :: {term(), rabbit_types:vhost(), boolean()}.
 -type earlier_migration_work() :: #{
     nodes := [node()], shovels := [{rabbit_types:vhost(), binary()}]
@@ -71,7 +70,7 @@
     | {error, {earlier_migration_work, earlier_migration_work()}}
     | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending(LockHeld) ->
-    case ?MODULE:local_plugin_status() of
+    case rqm_checks_plugin:local_plugin_status() of
         ready ->
             check_no_unresolved_migration(LockHeld);
         Status ->
@@ -209,56 +208,6 @@ unresolved_migrations(Migrations) ->
      || #queue_migration{id = Id, vhost = VHost, snapshots = Snapshots} <- Migrations
     ].
 
-%% @doc Check that the rabbitmq_queue_migration plugin is `ready` on every
-%% running cluster node.
-%%
-%% Local node: call rqm_init_state:status/0 directly.
-%% Remote nodes: erpc:call with a 5-second timeout. Any non-`ready` outcome -
-%% including erpc errors such as `{erpc, timeout}` or `{erpc, noconnection}` -
-%% is reported here so that a migration is never started while we cannot
-%% confirm a peer's plugin readiness.
--spec check_plugin_ready_on_all_nodes() ->
-    ok
-    | {error, {plugin_not_ready_on_nodes, [{node(), atom() | {rpc_error, term()}}]}}.
-check_plugin_ready_on_all_nodes() ->
-    Nodes = rabbit_nodes:list_running(),
-    Results = [{N, plugin_status_on(N)} || N <- Nodes],
-    BadNodes = [{N, S} || {N, S} <- Results, S =/= ready],
-    case BadNodes of
-        [] -> ok;
-        _ -> {error, {plugin_not_ready_on_nodes, BadNodes}}
-    end.
-
-plugin_status_on(Node) when Node =:= node() ->
-    local_plugin_status();
-plugin_status_on(Node) ->
-    try
-        erpc:call(Node, rqm_init_state, status, [], 5000)
-    catch
-        error:{erpc, Reason} -> {rpc_error, Reason};
-        Class:Reason -> {rpc_error, {Class, Reason}}
-    end.
-
-%% @doc The plugin's state on this node, without raising. The local
-%% init-state server may not be running, before the plugin has started it or
-%% after it stops, or, when the plugin failed to start at broker boot, until
-%% the plugin is disabled and enabled (#341). Report that as
-%% rqm_mgmt:service_available/2 does: `failed' after a failed start,
-%% `unavailable' otherwise.
--spec local_plugin_status() -> initializing | ready | failed | unavailable.
-local_plugin_status() ->
-    try
-        rqm_init_state:status()
-    catch
-        exit:{Reason, _} when
-            Reason =:= noproc; Reason =:= timeout; Reason =:= shutdown; Reason =:= normal
-        ->
-            case rqm_init_state:start_failure_detail() of
-                undefined -> unavailable;
-                _ -> failed
-            end
-    end.
-
 %% @doc Run all system-level migration readiness checks
 %% Returns list of all check results (both passed and failed)
 -spec check_system_migration_readiness(rabbit_types:vhost(), map()) -> [map()].
@@ -291,7 +240,7 @@ cluster_check_results() ->
         snapshot_not_in_progress => check_snapshot_not_in_progress_result(),
         plugin_ready_on_all_nodes => validation_result(
             plugin_ready_on_all_nodes,
-            check_plugin_ready_on_all_nodes(),
+            rqm_checks_plugin:check_plugin_ready_on_all_nodes(),
             <<"The queue migration plugin is ready on every node">>
         ),
         snapshot_permitted => validation_result(
