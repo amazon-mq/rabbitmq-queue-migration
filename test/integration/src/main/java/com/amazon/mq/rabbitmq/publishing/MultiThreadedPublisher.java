@@ -139,24 +139,13 @@ public class MultiThreadedPublisher {
 
     Set<BrokerNode> requiredNodes = clusterInfo.getRequiredNodes();
 
-    // Get credentials from cluster topology
-    String username = config.getUsername();
-    String password = config.getPassword();
-    boolean loadBalancerMode = config.isLoadBalancerMode();
-
     for (BrokerNode brokerNode : requiredNodes) {
       try {
-        ConnectionFactory factory = new ConnectionFactory();
-        factory.setHost(brokerNode.getHostname());
-        factory.setPort(brokerNode.getAmqpPort());
-        factory.setUsername(username);
-        factory.setPassword(password);
-        factory.setVirtualHost(config.getVirtualHost());
-
-        if (loadBalancerMode) {
-          factory.useSslProtocol(config.getSslContext());
-        }
-
+        ConnectionFactory factory =
+            config
+                .getClusterTopology()
+                .amqpConnectionFactory(
+                    brokerNode.getHostname(), brokerNode.getAmqpPort(), config.getVirtualHost());
         Connection connection = factory.newConnection();
         Channel channel = connection.createChannel();
         channel.confirmSelect(); // Enable publisher confirmations

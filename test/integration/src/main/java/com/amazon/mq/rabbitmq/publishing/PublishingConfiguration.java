@@ -35,27 +35,11 @@ public class PublishingConfiguration {
     return clusterTopology.getAmqpEndpoint(0).getVirtualHost();
   }
 
-  public String getUsername() {
-    return clusterTopology.getUsername();
-  }
-
-  public String getPassword() {
-    return clusterTopology.getPassword();
-  }
-
   public Map<String, BrokerNode> getAllNodes() {
     return clusterTopology.getAllNodes();
   }
 
   public Client createHttpClient() {
     return clusterTopology.createHttpClient();
-  }
-
-  public boolean isLoadBalancerMode() {
-    return clusterTopology.isLoadBalancerMode();
-  }
-
-  public javax.net.ssl.SSLContext getSslContext() {
-    return clusterTopology.getSslContext();
   }
 }
