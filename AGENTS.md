@@ -283,8 +283,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `get_migration_status/0` - Get list of all migrations
 - `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
-- `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`
-- `end_rollback/2` - The rule for ending a rollback (`rollback_completed` or `rollback_skipped`), shared by the HTTP status endpoint and `mark_rollback_completed/1`
+- `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`, so callers wait for `rqm_init_state:status()` to return `ready` first
+- `end_rollback/2` - The rule for ending a rollback (`rollback_completed` or `rollback_skipped`), shared by the HTTP status endpoint and `mark_rollback_completed/1`; takes the parsed migration id, not the URL-safe one
 - `start_migration_preparation_on_node/3` - Distributed preparation phase
 - `start_post_migration_restore_on_node/3` - Distributed restoration phase
 - `start_migration_on_node/5` - Distributed migration execution
