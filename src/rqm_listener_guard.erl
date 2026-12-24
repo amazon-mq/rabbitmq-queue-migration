@@ -76,7 +76,7 @@
     suspend/1,
     release/1,
     release_if_current/1,
-    resume/1,
+    resume/3,
     coordinator_done/1,
     coordinator_done/2,
     snapshot_taken/3,
@@ -224,14 +224,23 @@ release_if_current(Token) when is_reference(Token) ->
 %% {ok, Listeners} then, or {error, Reason} if the resume failed, leaving the
 %% suspension watched. It returns guard_resumes if their coordinator is
 %% lost, as this process resumes them once the node's work ends, or did
-%% already; and not_held if it holds no such suspension, as when it
-%% restarted or none was running, so that the caller resumes them itself.
--spec resume(reference() | undefined) ->
-    {ok, [term()]} | {error, term()} | guard_resumes | not_held.
-resume(undefined) ->
+%% already.
+%%
+%% If it holds no such suspension, as when it restarted, it resumes Listeners,
+%% the ones the caller suspended for migration MigrationId, itself, so that no
+%% suspension can start between its check and the resume. But if it holds a
+%% newer migration's suspension, it resumes nothing and returns
+%% {superseded, NewerMigrationId}: the caller's resume came too late, as a
+%% late preparation's resume that the cleanup gave up on can (#462). An older
+%% migration's suspension, which this process can hold only after it
+%% restarted, does not stop the resume. With no token, or no running guard, it
+%% returns not_held, and the caller resumes them itself, as before the guard.
+-spec resume(reference() | undefined, term(), [term()]) ->
+    {ok, [term()]} | {error, term()} | guard_resumes | {superseded, term()} | not_held.
+resume(undefined, _MigrationId, _Listeners) ->
     not_held;
-resume(Token) when is_reference(Token) ->
-    call({resume, Token}, not_held).
+resume(Token, MigrationId, Listeners) when is_reference(Token) ->
+    call({resume, Token, MigrationId, Listeners}, not_held).
 
 %% The coordinator ended migration Owner, {Coordinator, MigrationId}, without
 %% restoring this node's listeners, as when the migration fails. The node
@@ -419,7 +428,7 @@ handle_call(
 handle_call({release, Stale}, _From, State) ->
     {reply, ok, forget_snapshot(Stale, State)};
 handle_call(
-    {resume, Token},
+    {resume, Token, _MigrationId, _Listeners},
     _From,
     #state{suspension = #suspension{token = Token, orphaned = false, listeners = Listeners} = S} =
         State
@@ -437,13 +446,31 @@ handle_call(
             {reply, {error, {Class, Reason}}, State}
     end;
 handle_call(
-    {resume, Token}, _From, #state{suspension = #suspension{token = Token, orphaned = true}} = State
+    {resume, Token, _MigrationId, _Listeners},
+    _From,
+    #state{suspension = #suspension{token = Token, orphaned = true}} = State
 ) ->
     {reply, guard_resumes, State};
-handle_call({resume, Token}, _From, #state{resumed = Resumed} = State) ->
-    case lists:member(Token, Resumed) of
-        true -> {reply, guard_resumes, State};
-        false -> {reply, not_held, State}
+handle_call(
+    {resume, Token, MigrationId, Listeners}, _From, #state{resumed = Resumed} = State
+) ->
+    case {lists:member(Token, Resumed), State#state.suspension} of
+        {true, _} ->
+            {reply, guard_resumes, State};
+        {false, #suspension{migration_id = Newer}} when
+            MigrationId =:= undefined; Newer > MigrationId
+        ->
+            {reply, {superseded, Newer}, State};
+        {false, _NoneOrOlder} ->
+            try rqm_util:resume_non_http_listeners(Listeners) of
+                {ok, _} ->
+                    {reply, {ok, Listeners}, State};
+                Error ->
+                    {reply, {error, Error}, State}
+            catch
+                Class:Reason ->
+                    {reply, {error, {Class, Reason}}, State}
+            end
     end;
 handle_call(
     {release_if_current, Token},
