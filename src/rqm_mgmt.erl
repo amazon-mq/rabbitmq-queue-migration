@@ -538,9 +538,9 @@ acting_user(_Context) ->
 %% system status already read. The cluster check, which can take seconds, is
 %% made only when some migration is unfinished.
 orphans_detectable(not_running, true) ->
-    %% As orphans_detectable/1 with the lock held: the status says no
-    %% migration runs.
-    rqm_checks:orphans_detectable(true);
+    %% As rqm_checks_unresolved:orphans_detectable/1 with the lock held: the
+    %% status says no migration runs.
+    rqm_checks_unresolved:orphans_detectable(true);
 orphans_detectable(_Status, _AnyUnfinished) ->
     false.
 

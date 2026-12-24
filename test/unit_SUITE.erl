@@ -4819,7 +4819,7 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_cluster, check_khepri_disabled, fun() ->
         Report(check_khepri_disabled, ok)
     end),
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, fun(_) ->
+    ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, fun(_) ->
         Report(check_no_rollback_pending, ok)
     end),
     ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, fun() ->
@@ -4990,7 +4990,7 @@ status_waits_out_a_moments_hold_test(_Config) ->
     Probes = [
         fun rqm_lock:status/0,
         fun rqm_lock:migration_running/0,
-        fun() -> rqm_checks:orphans_detectable(false) end
+        fun() -> rqm_checks_unresolved:orphans_detectable(false) end
     ],
     ?assertEqual(
         [{ok, not_running}, false, true],
@@ -6942,7 +6942,7 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
     after 0 -> ct:fail(checks_not_run)
     end,
     %% It checks for left-over migrations knowing it holds the lock (#246).
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
+    ?assertEqual(1, meck:num_calls(rqm_checks_unresolved, check_no_rollback_pending, [true])),
     ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
     Holder = hold_migration_lock(),
     try
@@ -7455,13 +7455,14 @@ plugin_not_ready_after_dry_run_refuses_start_test(_Config) ->
 start_refused_while_local_plugin_not_ready_test(_Config) ->
     mock_validation_chain(),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, NotReady),
+    ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, 1, NotReady),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
     ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_relaxed_checks_setting, 0)).
 
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_unresolved, [passthrough, no_link]),
     ok = meck:new(rqm_checks_plugin, [passthrough, no_link]),
     ok = meck:new(rqm_checks_resources, [passthrough, no_link]),
     ok = meck:new(rqm_checks_suitability, [passthrough, no_link]),
@@ -7469,7 +7470,7 @@ mock_validation_chain() ->
     ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
     ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_khepri_disabled, 0, ok),
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, ok),
+    ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, 1, ok),
     ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks_queue_set, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks_suitability, check_queue_synchronization, 2, ok),
@@ -7814,16 +7815,16 @@ rollback_pending_blocks_start_test(_Config) ->
     ok = mock_local_plugin_status(ready),
     ok = mock_migration_shovels([]),
     {atomic, ok} = mnesia:clear_table(queue_migration),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending()),
     Restored = new_migration(blocks_restored),
     {ok, _} = rqm_db:update_migration_rollback_pending(Restored, <<"q1 failed">>),
     ?assertEqual(
         {error, {rollback_pending, [{Restored, <<"/">>, false}]}},
-        rqm_checks:check_no_rollback_pending()
+        rqm_checks_unresolved:check_no_rollback_pending()
     ),
     {ok, changed, _} =
         rqm_db:transition_migration_status(Restored, [rollback_pending], rollback_completed),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending()),
     %% Every rollback_pending migration is listed, most recent first, as an
     %% upgraded cluster can hold several.
     Older = new_migration(blocks_older),
@@ -7833,7 +7834,7 @@ rollback_pending_blocks_start_test(_Config) ->
     {ok, _} = rqm_db:update_migration_rollback_pending(Kept, <<"q3 failed">>),
     ?assertEqual(
         {error, {rollback_pending, [{Kept, <<"/">>, false}, {Older, <<"/">>, false}]}},
-        rqm_checks:check_no_rollback_pending()
+        rqm_checks_unresolved:check_no_rollback_pending()
     ),
     [
         {ok, changed, _} = rqm_db:transition_migration_status(
@@ -7841,7 +7842,7 @@ rollback_pending_blocks_start_test(_Config) ->
         )
      || M <- [Kept, Older]
     ],
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()).
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending()).
 
 %% A migration left in_progress while no migration runs lost its coordinator.
 %% A start, which holds the migration lock while it is checked, is refused
@@ -7854,33 +7855,33 @@ orphaned_in_progress_blocks_start_test(_Config) ->
     ok = meck:new(rqm_lock, [passthrough, no_link]),
     ok = meck:expect(rqm_lock, status, 0, {ok, not_running}),
     cluster_healthy(true),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     %% An interrupt the coordinator finished is not left over.
     Finished = new_migration(finished),
     {ok, _} = rqm_db:update_migration_completed(Finished, interrupted),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     Orphaned = new_migration(orphaned),
     Orphans = {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
-    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
-    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(Orphans, rqm_checks_unresolved:check_no_rollback_pending(true)),
+    ?assertEqual(Orphans, rqm_checks_unresolved:check_no_rollback_pending()),
     %% While a node is down or partitioned, the coordinator may be running on
     %% the other side.
     cluster_healthy(false),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     cluster_healthy(true),
     %% So is one interrupted before its coordinator finished it.
     {ok, _} = rqm_db:update_migration_status(Orphaned, interrupted),
-    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(Orphans, rqm_checks_unresolved:check_no_rollback_pending(true)),
     {ok, _} = rqm_db:update_migration_status(Orphaned, in_progress),
     %% While a migration runs, /check cannot tell its record from a left-over one.
     ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
-    ?assertEqual(Orphans, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending()),
+    ?assertEqual(Orphans, rqm_checks_unresolved:check_no_rollback_pending(true)),
     Pending = new_migration(pending_too),
     {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
     ?assertEqual(
         {error, {rollback_pending, [{Pending, <<"/">>, false}]}},
-        rqm_checks:check_no_rollback_pending(true)
+        rqm_checks_unresolved:check_no_rollback_pending(true)
     ),
     [
         {ok, changed, _} = rqm_db:transition_migration_status(
@@ -7894,7 +7895,7 @@ orphaned_in_progress_blocks_start_test(_Config) ->
         )
      || M <- [Finished]
     ],
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     Message = rqm_checks_format:format_validation_error(
         {error, {orphaned_in_progress, [{{1700000000000, 'rabbit@node1'}, <<"orders">>, true}]}}
     ),
@@ -7932,7 +7933,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
     Shovels = [{<<"/">>, <<"migration_q2_p2">>}, {<<"orders">>, <<"migration_q1_p1">>}],
     ?assertEqual(
         {error, {earlier_migration_work, #{nodes => [], shovels => Shovels}}},
-        rqm_checks:check_no_rollback_pending(true)
+        rqm_checks_unresolved:check_no_rollback_pending(true)
     ),
     %% A migration shovel still running after its parameter was deleted
     %% (#214), but not one whose parameter is the user's own.
@@ -7946,34 +7947,34 @@ earlier_migration_work_blocks_start_test(_Config) ->
     ?assertEqual(
         {error,
             {earlier_migration_work, #{nodes => [], shovels => [{<<"/">>, <<"migration_q6_p2">>}]}}},
-        rqm_checks:check_no_rollback_pending(true)
+        rqm_checks_unresolved:check_no_rollback_pending(true)
     ),
     ok = mock_migration_shovels([]),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     %% A node whose guard does not answer may have work.
     ok = meck:expect(rqm_listener_guard, has_work, fun() -> error(busy) end),
     ?assertEqual(
         {error, {earlier_migration_work, #{nodes => [node()], shovels => []}}},
-        rqm_checks:check_no_rollback_pending(true)
+        rqm_checks_unresolved:check_no_rollback_pending(true)
     ),
     ok = meck:expect(rqm_listener_guard, has_work, 0, true),
     Tasks = {error, {earlier_migration_work, #{nodes => [node()], shovels => []}}},
-    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
-    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending()),
+    ?assertEqual(Tasks, rqm_checks_unresolved:check_no_rollback_pending(true)),
+    ?assertEqual(Tasks, rqm_checks_unresolved:check_no_rollback_pending()),
     %% While a node is down or partitioned, the coordinator may be running on
     %% the other side.
     cluster_healthy(false),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending(true)),
     cluster_healthy(true),
     %% While a migration runs, /check cannot tell its work from a left-over one.
     ok = meck:expect(rqm_lock, status, 0, {ok, in_progress}),
-    ?assertEqual(ok, rqm_checks:check_no_rollback_pending()),
-    ?assertEqual(Tasks, rqm_checks:check_no_rollback_pending(true)),
+    ?assertEqual(ok, rqm_checks_unresolved:check_no_rollback_pending()),
+    ?assertEqual(Tasks, rqm_checks_unresolved:check_no_rollback_pending(true)),
     %% An unmarked orphan is reported first.
     Orphaned = new_migration(orphaned_with_work),
     ?assertEqual(
         {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
-        rqm_checks:check_no_rollback_pending(true)
+        rqm_checks_unresolved:check_no_rollback_pending(true)
     ),
     Message = rqm_checks_format:format_validation_error(
         {error,
@@ -7991,7 +7992,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
 orphans_refuse_start_through_chain_test(_Config) ->
     mock_validation_chain(),
     ok = meck:expect(rqm_checks_plugin, local_plugin_status, 0, ready),
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, fun(LockHeld) ->
+    ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, fun(LockHeld) ->
         meck:passthrough([LockHeld])
     end),
     {atomic, ok} = mnesia:clear_table(queue_migration),
@@ -8238,8 +8239,8 @@ no_rollback_pending_while_not_ready_test(_Config) ->
     Pending = new_migration(not_ready_pending),
     {ok, _} = rqm_db:update_migration_rollback_pending(Pending, <<"q1 failed">>),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
-    ?assertEqual(NotReady, rqm_checks:check_no_rollback_pending()),
-    ?assertEqual(NotReady, rqm_checks:check_no_rollback_pending(true)).
+    ?assertEqual(NotReady, rqm_checks_unresolved:check_no_rollback_pending()),
+    ?assertEqual(NotReady, rqm_checks_unresolved:check_no_rollback_pending(true)).
 
 rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
     ok = mock_local_plugin_status(ready),
@@ -8252,7 +8253,7 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
             {node(), <<"none">>, "none", <<>>}
         ]),
         {ok, _} = rqm_db:update_migration_rollback_pending(None, <<"q1 failed">>),
-        NoSnapshots = rqm_checks:check_no_rollback_pending(),
+        NoSnapshots = rqm_checks_unresolved:check_no_rollback_pending(),
         ?assertEqual({error, {rollback_pending, [{None, <<"/">>, false}]}}, NoSnapshots),
         ?assertNot(Has(rqm_checks_format:format_validation_error(NoSnapshots), <<"restore">>)),
         {ok, changed, _} =
@@ -8262,7 +8263,7 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
             {node(), <<"snap-1">>, <<"vol-1">>, <<"i-1">>}
         ]),
         {ok, _} = rqm_db:update_migration_rollback_pending(Ebs, <<"q1 failed">>),
-        WithSnapshots = rqm_checks:check_no_rollback_pending(),
+        WithSnapshots = rqm_checks_unresolved:check_no_rollback_pending(),
         ?assertEqual({error, {rollback_pending, [{Ebs, <<"/">>, true}]}}, WithSnapshots),
         ?assert(Has(rqm_checks_format:format_validation_error(WithSnapshots), <<"restore">>))
     after
@@ -8274,11 +8275,11 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
 start_refused_while_rollback_pending_test(_Config) ->
     mock_validation_chain(),
     Pending = {rollback_pending, [{{1, node()}, <<"/">>, true}]},
-    ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, {error, Pending}),
+    ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, 1, {error, Pending}),
     ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
     ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_khepri_disabled, 0)),
     %% The start holds the migration lock while it is checked.
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_no_rollback_pending, [true])),
+    ?assertEqual(1, meck:num_calls(rqm_checks_unresolved, check_no_rollback_pending, [true])),
     ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_relaxed_checks_setting, 0)).
 
 rollback_completed_after_pending_test(_Config) ->
