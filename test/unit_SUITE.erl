@@ -424,6 +424,7 @@
     check_reads_queue_set_once_test/1,
     check_vhost_reads_queue_set_once_test/1,
     system_checks_use_given_queues_test/1,
+    system_checks_leave_out_given_skipped_queues_test/1,
     check_lists_checks_in_start_order_test/1,
     check_reports_migration_in_progress_test/1,
     check_and_status_read_overlap_test/1,
@@ -966,6 +967,7 @@ groups() ->
             check_reads_queue_set_once_test,
             check_vhost_reads_queue_set_once_test,
             system_checks_use_given_queues_test,
+            system_checks_leave_out_given_skipped_queues_test,
             check_lists_checks_in_start_order_test,
             check_reports_migration_in_progress_test,
             check_and_status_read_overlap_test,
@@ -4535,31 +4537,24 @@ check_reads_queue_checks_once_test(_Config) ->
 %% /check reads the vhost's queues once, and its per-queue rows, its queue
 %% checks and its system checks all use that read (#278). Here queue m.a is
 %% suitable in the first read, and any later read finds it unsuitable and
-%% finds m.b declared too.
+%% finds m.b declared too. The real checks run (#333): over a limit of one
+%% queue, a later read would fail the queue count check, and the suitability
+%% check. The disk check fails before it asks any queue for its size.
 check_reads_queue_set_once_test(_Config) ->
-    Self = self(),
     mock_queue_set_change(),
-    ok = meck:new(rqm_checks, [passthrough, no_link]),
-    ok = meck:expect(
-        rqm_checks,
-        check_system_migration_readiness,
-        fun(<<"/">>, _, _, QueueCheckResults, VHostQueues) ->
-            Self !
-                {system_checks_saw, QueueCheckResults,
-                    queue_names(rqm_checks:select_migration_queues(VHostQueues, undefined))},
-            []
-        end
-    ),
-    #{queue_checks := #{summary := Summary, results := Results}} =
-        rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
+    ok = mock_unknown_disk_space(),
+    ok = application:set_env(rabbitmq_queue_migration, max_queues_for_migration, 1),
+    #{
+        system_checks := #{checks := Checks},
+        queue_checks := #{summary := Summary, results := Results}
+    } = rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, stub_cluster_results()),
     ?assertMatch(#{total_queues := 1, unsuitable_queues := 0}, Summary),
     ?assertEqual([], Results),
-    receive
-        {system_checks_saw, QueueCheckResults, Seen} ->
-            ?assertEqual({ok, ok}, QueueCheckResults),
-            ?assertEqual([<<"m.a">>], Seen)
-    after 0 -> ct:fail(system_checks_not_run)
-    end,
+    Statuses = maps:from_list([{T, St} || #{check_type := T, status := St} <- Checks]),
+    ?assertMatch(
+        #{queue_count := passed, queue_suitability := passed, queue_synchronization := passed},
+        Statuses
+    ),
     assert_queue_set_changes().
 
 %% The per-vhost compatibility check reads the vhost's queues once, for its
@@ -4572,19 +4567,74 @@ check_vhost_reads_queue_set_once_test(_Config) ->
     assert_queue_set_changes().
 
 %% The system checks of /check use the queues they are given, not a read of
-%% their own (#278). Given no queues, the queue count check fails and the disk
-%% check passes; a read would have found a queue to migrate.
+%% their own (#278, #363). The read finds one large queue, m.read; the checks
+%% are given m.a and m.b, of different sizes. Over a limit of one queue, the
+%% queue count check fails for two queues, and the disk check's estimate is
+%% m.a's and m.b's.
 system_checks_use_given_queues_test(_Config) ->
-    mock_classic_queues([scope_queue(<<"m.a">>, #{})]),
-    ok = mock_disk_space(1 bsl 40, 0),
-    Checks = rqm_checks:check_system_migration_readiness(
-        <<"/">>, #{}, stub_cluster_results(), {ok, ok}, []
-    ),
-    Statuses = maps:from_list([{T, St} || #{check_type := T, status := St} <- Checks]),
-    ?assertMatch(
-        #{queue_count := failed, disk_space := passed, leader_balance := passed}, Statuses
-    ),
+    with_sized_queues(fun([_Read, A, B]) ->
+        Checks = from_other_process(fun() ->
+            rqm_checks:check_system_migration_readiness(
+                <<"/">>, #{}, stub_cluster_results(), {ok, ok}, [A, B]
+            )
+        end),
+        ?assertMatch(
+            #{status := failed, message := <<"This migration would move 2 queues", _/binary>>},
+            check_of_type(queue_count, Checks)
+        ),
+        ?assertMatch(
+            #{status := failed, required_free_mb := 1100}, check_of_type(disk_space, Checks)
+        )
+    end).
+
+%% With skip mode, the system checks leave out the queues the queue checks
+%% skip: here m.b, so that the queue count check passes for m.a alone, and
+%% the disk check's estimate is m.a's (#363).
+system_checks_leave_out_given_skipped_queues_test(_Config) ->
+    with_sized_queues(fun([_Read, A, B]) ->
+        Skipped = #unsuitable_queue{
+            resource = amqqueue:get_name(B), reason = queue_expires, details = #{}
+        },
+        Suitability = {error, {unsuitable_queues, #{problematic_queues => [Skipped]}}},
+        Checks = from_other_process(fun() ->
+            rqm_checks:check_system_migration_readiness(
+                <<"/">>,
+                #{skip_unsuitable_queues => true},
+                stub_cluster_results(),
+                {ok, Suitability},
+                [A, B]
+            )
+        end),
+        ?assertMatch(#{status := passed}, check_of_type(queue_count, Checks)),
+        ?assertMatch(
+            #{status := failed, required_free_mb := 700}, check_of_type(disk_space, Checks)
+        )
+    end).
+
+%% Runs Fun with three mirrored queues on this node, m.read of 1000 MiB, m.a
+%% of 100 MiB and m.b of 200 MiB, of which a read of the vhost's queues finds
+%% only m.read; with no free disk space and a limit of one queue per
+%% migration. The default buffer of 500 MiB and multiplier of 2.0 apply, and
+%% the read must not happen.
+with_sized_queues(Fun) ->
+    MiB = 1024 * 1024,
+    Sizes = [{<<"m.read">>, 1000 * MiB}, {<<"m.a">>, 100 * MiB}, {<<"m.b">>, 200 * MiB}],
+    Answering = [{Name, spawn(fun() -> answer_queue_size(Bytes) end)} || {Name, Bytes} <- Sizes],
+    Queues = [amqqueue:set_pid(scope_queue(Name, #{}), Pid) || {Name, Pid} <- Answering],
+    [Read | _] = Queues,
+    mock_classic_queues([Read]),
+    ok = mock_disk_space(0, 0),
+    ok = application:set_env(rabbitmq_queue_migration, max_queues_for_migration, 1),
+    try
+        Fun(Queues)
+    after
+        [exit(Pid, kill) || {_Name, Pid} <- Answering]
+    end,
     ?assertEqual(0, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')).
+
+check_of_type(Type, Checks) ->
+    [Check] = [C || #{check_type := T} = C <- Checks, T =:= Type],
+    Check.
 
 %% /check lists its checks in the order a start runs them, as its doc comment
 %% and docs/HTTP_API.md say (#183). The start's order is the order
