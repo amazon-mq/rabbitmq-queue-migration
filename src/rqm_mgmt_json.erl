@@ -45,36 +45,9 @@ migration_to_json(#queue_migration{
         error => error_to_json(Error)
     }.
 
-migration_to_json_detail(#queue_migration{
-    id = Id,
-    vhost = VHost,
-    started_at = StartedAt,
-    completed_at = CompletedAt,
-    total_queues = TotalQueues,
-    completed_queues = CompletedQueues,
-    skipped_queues = SkippedQueues,
-    status = Status,
-    snapshots = Snapshots,
-    skip_unsuitable_queues = SkipUnsuitableQueues,
-    tolerance = Tolerance,
-    error = Error
-}) ->
-    #{
-        id => rqm_util:format_migration_id(Id),
-        display_id => format_display_id(Id, VHost, StartedAt),
-        vhost => json_text(VHost),
-        started_at => format_timestamp(StartedAt),
-        completed_at => format_timestamp(CompletedAt),
-        total_queues => TotalQueues,
-        completed_queues => CompletedQueues,
-        skipped_queues => SkippedQueues,
-        progress_percentage => calculate_progress_percentage(CompletedQueues, TotalQueues),
-        status => Status,
-        snapshots => format_snapshots(Snapshots),
-        skip_unsuitable_queues => SkipUnsuitableQueues,
-        tolerance => undefined_to_null(Tolerance),
-        error => error_to_json(Error)
-    }.
+migration_to_json_detail(#queue_migration{snapshots = Snapshots} = Migration) ->
+    Json = migration_to_json(Migration),
+    Json#{snapshots => format_snapshots(Snapshots)}.
 
 queue_status_to_json(#queue_migration_status{
     queue_resource = Resource,
