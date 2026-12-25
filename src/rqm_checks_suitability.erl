@@ -88,7 +88,7 @@ check_queue_suitability(VHost, Opts, VHostQueues) ->
 %% @doc As check_queue_suitability/3, with the queues that did not answer the
 %% check of their count in time (over_quorum_length_limit_issues/1), for the
 %% disk check to take as not reporting their size
-%% (rqm_checks:check_disk_space/5).
+%% (rqm_checks_resources:check_disk_space/5).
 -spec queue_suitability(rabbit_types:vhost(), map(), [amqqueue:amqqueue()]) ->
     {ok | {error, {unsuitable_queues, map()}}, [rabbit_types:r(queue)]}.
 queue_suitability(VHost, Opts, VHostQueues) ->
