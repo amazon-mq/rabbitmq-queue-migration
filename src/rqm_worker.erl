@@ -100,7 +100,7 @@ start_node_queues(
         "rqm: node ~tp starting migration ~s for vhost ~tp (batch: ~p, order: ~p)",
         [
             node(),
-            rqm_migration_error:format_migration_id(MigrationId),
+            rqm_util:format_migration_id(MigrationId),
             VHost,
             NodeBatchSize,
             BatchOrder
@@ -128,7 +128,7 @@ start_node_queues(
         "rqm: node ~tp queue summary for migration ~s: ~w total classic, ~w eligible, ~w skipped (status), ~w excluded (batch), ~w to migrate",
         [
             node(),
-            rqm_migration_error:format_migration_id(MigrationId),
+            rqm_util:format_migration_id(MigrationId),
             length(AllQueues),
             length(SelectedQueues),
             SkippedByStatus,
@@ -239,7 +239,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
     },
     ?LOG_DEBUG(
         "rqm: starting work on ~ts (migration ~s, node ~tp)",
-        [rabbit_misc:rs(Resource), rqm_migration_error:format_migration_id(MigrationId), node()]
+        [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId), node()]
     ),
     Ref = make_ref(),
     PPid = self(),
@@ -275,7 +275,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
         % This is caught in the "catch" clause of this function.
         ?LOG_DEBUG(
             "rqm: worker starting for ~ts (migration ~s)",
-            [rabbit_misc:rs(Resource), rqm_migration_error:format_migration_id(MigrationId)]
+            [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId)]
         ),
         % Checked again: since migrate_queue/3 checked, this worker stored the
         % queue's original metadata, read its message count and wrote its
@@ -328,7 +328,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
                                     "rqm: exception in ~ts (migration ~s): ~tp:~tp",
                                     [
                                         rabbit_misc:rs(Resource),
-                                        rqm_migration_error:format_migration_id(MigrationId),
+                                        rqm_util:format_migration_id(MigrationId),
                                         Class,
                                         Reason
                                     ]
@@ -414,7 +414,7 @@ worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
         "rqm: exception in ~ts (migration ~s): ~tp:~tp",
         [
             rabbit_misc:rs(Resource),
-            rqm_migration_error:format_migration_id(MigrationId),
+            rqm_util:format_migration_id(MigrationId),
             Class,
             Reason
         ]
@@ -432,7 +432,7 @@ worker_crashed(Resource, MigrationId, Status, Class, Reason, Stack) ->
 child_exited(Resource, MigrationId, Status, Reason) ->
     ?LOG_ERROR(
         "rqm: worker for ~ts (migration ~s) exited without reporting: ~tp",
-        [rabbit_misc:rs(Resource), rqm_migration_error:format_migration_id(MigrationId), Reason]
+        [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId), Reason]
     ),
     Failed =
         case recorded_failure(Resource, MigrationId, "when its worker exited") of
@@ -614,7 +614,7 @@ recorded_failure(Resource, MigrationId, When) ->
             catch
                 Class:Reason ->
                     ?LOG_ERROR("rqm: could not mark migration ~s rollback_pending: ~tp:~tp", [
-                        rqm_migration_error:format_migration_id(MigrationId), Class, Reason
+                        rqm_util:format_migration_id(MigrationId), Class, Reason
                     ])
             end,
             {ok, Error};
@@ -664,7 +664,9 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ),
     ErrorReason = rqm_migration_error:format_migration_error(Class, Reason),
     {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, ErrorReason),
-    ?LOG_DEBUG("rqm: migration ~tp status updated to rollback_pending", [MigrationId]),
+    ?LOG_DEBUG("rqm: migration ~ts status updated to rollback_pending", [
+        rqm_util:format_migration_id(MigrationId)
+    ]),
     ok.
 
 %% Waits Retries times queue_migration_timeout_ms for the child's result.

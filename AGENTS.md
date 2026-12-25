@@ -18,7 +18,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_app.erl` | Application entry point | Worker pool setup, schema initialization, configuration validation |
 | `rqm.erl` | Migration API | `start/1` and `validate_migration/1`, the migration awaiting rollback, and marking a rollback completed; the engine is in the `rqm_*` modules below |
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
-| `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
+| `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record |
 | `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
 | `rqm_allocation.erl` | Batch allocation | Each node's share of a batch, capped at the queues it leads and kept balanced for the leader balance check |
 | `rqm_validation.erl` | Validation chain | The migration options a start runs with, and every check it runs, in order |
@@ -376,7 +376,6 @@ The coordinator runs these on every node, as remote calls and dispatches.
 ### `rqm_migration_error.erl` (Migration Errors)
 
 - `format_migration_error/2` - The error stored in a failed migration's record, from the class and reason the migration raised: counts and the first queue error for a failed run, the reason for a failed preparation, the queues over their quorum queue's length limit, the error code (not the AWS message) for a failed snapshot, and the node for a lost one
-- `format_migration_id/1` - The migration id's timestamp, as the engine's log lines show it
 
 ### `rqm_db.erl` (State Management)
 
@@ -507,7 +506,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `base64url_encode/1` - URL-safe base64 encoding for migration IDs
 - `base64url_decode/1` - URL-safe base64 decoding
 - `add_base64_padding/1` - Add appropriate padding to base64 data
-- `format_migration_id/1` - Format migration ID using URL-safe encoding
+- `format_migration_id/1` - Format migration ID using URL-safe encoding; every log line names a migration by this id, which the HTTP API takes
 - `to_unicode/1` - Convert string to Unicode binary
 - `unicode_format/2` - Format string using io_lib:format and convert to Unicode binary
 - `term_text/1` - A term as text, printed with `~tp`

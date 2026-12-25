@@ -93,7 +93,7 @@ validate_and_hand_off(LockId, OptsMap) ->
                         Error;
                     {'DOWN', MRef, process, Pid, _} ->
                         ?LOG_ERROR("rqm: migration ~s did not start", [
-                            rqm_migration_error:format_migration_id(MigrationId)
+                            rqm_util:format_migration_id(MigrationId)
                         ]),
                         {error, {not_started, MigrationId}}
                 end,
@@ -149,7 +149,7 @@ record_not_started(
     }
 ) ->
     ?LOG_ERROR("rqm: migration ~s not started: another migration is in progress", [
-        rqm_migration_error:format_migration_id(MigrationId)
+        rqm_util:format_migration_id(MigrationId)
     ]),
     case
         rqm_db:create_not_started_migration(
@@ -165,7 +165,7 @@ record_not_started(
         {error, exists} ->
             ?LOG_WARNING(
                 "rqm: migration ~s already has a record; leaving it as it is",
-                [rqm_migration_error:format_migration_id(MigrationId)]
+                [rqm_util:format_migration_id(MigrationId)]
             ),
             {error, {migration_exists, MigrationId}}
     end.
@@ -246,7 +246,7 @@ create_migration_record(
             global:del_lock(GlobalLockId),
             ?LOG_ERROR(
                 "rqm: migration ~s not started: a migration with this id already exists",
-                [rqm_migration_error:format_migration_id(MigrationId)]
+                [rqm_util:format_migration_id(MigrationId)]
             ),
             {error, {migration_exists, MigrationId}}
     catch
