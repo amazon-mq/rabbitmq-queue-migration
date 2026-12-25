@@ -1677,28 +1677,28 @@ check_balance_test(_Config) ->
     BalancedDist = #{node1 => 10, node2 => 10, node3 => 10},
     ?assertEqual(
         {ok, balanced},
-        rqm_checks:check_balance(BalancedDist, 2.0, 30)
+        rqm_checks_queue_set:check_balance(BalancedDist, 2.0, 30)
     ),
 
     % Test slightly imbalanced but acceptable
     SlightlyImbalanced = #{node1 => 8, node2 => 10, node3 => 12},
     ?assertEqual(
         {ok, balanced},
-        rqm_checks:check_balance(SlightlyImbalanced, 2.0, 30)
+        rqm_checks_queue_set:check_balance(SlightlyImbalanced, 2.0, 30)
     ),
 
     % Test severely imbalanced
     SeverelyImbalanced = #{node1 => 2, node2 => 3, node3 => 25},
     ?assertMatch(
         {error, {imbalanced, _}},
-        rqm_checks:check_balance(SeverelyImbalanced, 2.0, 30)
+        rqm_checks_queue_set:check_balance(SeverelyImbalanced, 2.0, 30)
     ),
 
     % Test single node
     SingleNode = #{node1 => 30, node2 => 0, node3 => 0},
     ?assertEqual(
         {ok, balanced},
-        rqm_checks:check_balance(SingleNode, 2.0, 30)
+        rqm_checks_queue_set:check_balance(SingleNode, 2.0, 30)
     ).
 
 estimate_queue_disk_usage_test(_Config) ->
@@ -3689,19 +3689,19 @@ mock_shovel_status(Info) ->
 eligible_count_dedupes_unsuitable_queues_test(_Config) ->
     mock_mirrored_queues([<<"ok">>, <<"bad1">>, <<"bad2">>]),
     Opts = eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
-    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+    ?assertEqual({ok, Opts}, rqm_checks_queue_set:check_eligible_queue_count(Opts)).
 
 eligible_count_ignores_unsuitable_queues_outside_queue_names_test(_Config) ->
     mock_mirrored_queues([<<"ok">>, <<"bad1">>, <<"bad2">>]),
     Opts = eligible_count_opts([<<"ok">>], [<<"bad1">>, <<"bad2">>]),
-    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+    ?assertEqual({ok, Opts}, rqm_checks_queue_set:check_eligible_queue_count(Opts)).
 
 eligible_count_no_eligible_queues_test(_Config) ->
     mock_mirrored_queues([<<"bad1">>, <<"bad2">>]),
     Opts = eligible_count_opts(undefined, [<<"bad1">>, <<"bad2">>]),
     ?assertEqual(
         {error, {no_eligible_queues, #{total => 2, unsuitable => 2, skipped => true}}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 mock_mirrored_queues(Names) ->
@@ -3824,7 +3824,7 @@ eligible_count_named_queues_all_unsuitable_test(_Config) ->
             {unsuitable_named_queues, #{
                 specified => [<<"bad1">>], unsuitable => 1, not_found => []
             }}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 eligible_count_named_queues_not_found_test(_Config) ->
@@ -3832,7 +3832,7 @@ eligible_count_named_queues_not_found_test(_Config) ->
     Opts = eligible_count_opts([<<"missing">>], [<<"bad1">>]),
     ?assertEqual(
         {error, {no_matching_queues, #{specified => [<<"missing">>]}}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
@@ -3843,7 +3843,7 @@ eligible_count_named_queues_unsuitable_or_not_found_test(_Config) ->
             {unsuitable_named_queues, #{
                 specified => [<<"bad1">>, <<"typo">>], unsuitable => 1, not_found => [<<"typo">>]
             }}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 %% A missing name given twice is listed once (#279).
@@ -3856,7 +3856,7 @@ eligible_count_not_found_lists_each_name_once_test(_Config) ->
             {unsuitable_named_queues, #{
                 specified => Specified, unsuitable => 1, not_found => [<<"typo">>]
             }}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 %% Migration queue scope tests
@@ -3868,13 +3868,15 @@ migration_queues_excludes_unmigratable_queues_test(_Config) ->
         scope_queue(<<"m.transient">>, #{durable => false}),
         scope_queue(<<"m.excl">>, #{exclusive => true})
     ]),
-    ?assertEqual([<<"m.ok">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))).
+    ?assertEqual(
+        [<<"m.ok">>], queue_names(rqm_checks_queue_set:migration_queues(<<"/">>, undefined))
+    ).
 
 migration_queues_filters_by_queue_names_test(_Config) ->
     mock_mirrored_queues([<<"m.a">>, <<"m.b">>, <<"m.c">>]),
     ?assertEqual(
         [<<"m.a">>, <<"m.c">>],
-        queue_names(rqm_checks:migration_queues(<<"/">>, [<<"m.c">>, <<"m.a">>]))
+        queue_names(rqm_checks_queue_set:migration_queues(<<"/">>, [<<"m.c">>, <<"m.a">>]))
     ).
 
 migration_eligibility_reasons_test(_Config) ->
@@ -4000,7 +4002,7 @@ leader_balance_reports_imbalanced_queues_test(_Config) ->
     mock_imbalanced_leaders(),
     ?assertMatch(
         {error, {imbalanced, #{total_queues := 12}}},
-        rqm_checks:check_leader_balance(<<"/">>, undefined)
+        rqm_checks_queue_set:check_leader_balance(<<"/">>, undefined)
     ).
 
 %% Ten named queues, all with leaders on one node: balanced, because the two
@@ -4008,7 +4010,7 @@ leader_balance_reports_imbalanced_queues_test(_Config) ->
 leader_balance_ignores_queues_outside_queue_names_test(_Config) ->
     mock_imbalanced_leaders(),
     Named = [integer_to_binary(N) || N <- lists:seq(1, 10)],
-    ?assertEqual({ok, balanced}, rqm_checks:check_leader_balance(<<"/">>, Named)).
+    ?assertEqual({ok, balanced}, rqm_checks_queue_set:check_leader_balance(<<"/">>, Named)).
 
 eligible_count_ignores_exclusive_queues_test(_Config) ->
     mock_classic_queues([scope_queue(<<"m.excl">>, #{exclusive => true})]),
@@ -4017,7 +4019,7 @@ eligible_count_ignores_exclusive_queues_test(_Config) ->
     },
     ?assertEqual(
         {error, {no_eligible_queues, #{total => 0, unsuitable => 0, skipped => false}}},
-        rqm_checks:check_eligible_queue_count(Opts)
+        rqm_checks_queue_set:check_eligible_queue_count(Opts)
     ).
 
 %% The disk estimate counts only the queues the run migrates: not a
@@ -4128,23 +4130,23 @@ queue_count_rejects_run_over_limit_test(_Config) ->
     mock_three_queues_over_limit(),
     ?assertEqual(
         {error, {too_many_queues, #{queue_count => 3, max_queues => 2}}},
-        rqm_checks:check_eligible_queue_count(queue_count_opts([]))
+        rqm_checks_queue_set:check_eligible_queue_count(queue_count_opts([]))
     ).
 
 queue_count_counts_only_named_queues_test(_Config) ->
     mock_three_queues_over_limit(),
     Opts = queue_count_opts([{queue_names, [<<"m.0">>]}]),
-    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+    ?assertEqual({ok, Opts}, rqm_checks_queue_set:check_eligible_queue_count(Opts)).
 
 queue_count_caps_at_batch_size_test(_Config) ->
     mock_three_queues_over_limit(),
     Opts = queue_count_opts([{batch_size, 2}]),
-    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+    ?assertEqual({ok, Opts}, rqm_checks_queue_set:check_eligible_queue_count(Opts)).
 
 queue_count_excludes_skipped_queues_test(_Config) ->
     mock_three_queues_over_limit(),
     Opts = queue_count_opts([{unsuitable, [<<"m.2">>]}]),
-    ?assertEqual({ok, Opts}, rqm_checks:check_eligible_queue_count(Opts)).
+    ?assertEqual({ok, Opts}, rqm_checks_queue_set:check_eligible_queue_count(Opts)).
 
 %% The limit applies to the run, not to each queue, so skipping cannot get
 %% past it.
@@ -4233,7 +4235,7 @@ select_migration_queues_reports_ineligible_test(_Config) ->
         scope_queue(<<"p.plain">>, #{mirrored => false}),
         scope_queue(<<"m.transient">>, #{durable => false})
     ],
-    Selected = rqm_checks:select_migration_queues(
+    Selected = rqm_checks_queue_set:select_migration_queues(
         Queues, [<<"m.b">>, <<"p.plain">>], fun(Q, Reason) ->
             Self ! {ineligible, (amqqueue:get_name(Q))#resource.name, Reason}
         end
@@ -4248,15 +4250,16 @@ exclude_skipped_test(_Config) ->
     Queues = [scope_queue(N, #{}) || N <- [<<"m.a">>, <<"m.b">>, <<"m.c">>]],
     #migration_opts{unsuitable_queues = Unsuitable} = eligible_count_opts(undefined, [<<"m.b">>]),
     ?assertEqual(
-        [<<"m.a">>, <<"m.c">>], queue_names(rqm_checks:exclude_skipped(Queues, Unsuitable))
+        [<<"m.a">>, <<"m.c">>],
+        queue_names(rqm_checks_queue_set:exclude_skipped(Queues, Unsuitable))
     ),
-    ?assertEqual(Queues, rqm_checks:exclude_skipped(Queues, [])).
+    ?assertEqual(Queues, rqm_checks_queue_set:exclude_skipped(Queues, [])).
 
 batch_limit_test(_Config) ->
-    ?assertEqual(5, rqm_checks:batch_limit(5, undefined)),
-    ?assertEqual(all, rqm_checks:batch_limit(5, [<<"q">>])),
-    ?assertEqual(all, rqm_checks:batch_limit(all, undefined)),
-    ?assertEqual(all, rqm_checks:batch_limit(all, [<<"q">>])).
+    ?assertEqual(5, rqm_checks_queue_set:batch_limit(5, undefined)),
+    ?assertEqual(all, rqm_checks_queue_set:batch_limit(5, [<<"q">>])),
+    ?assertEqual(all, rqm_checks_queue_set:batch_limit(all, undefined)),
+    ?assertEqual(all, rqm_checks_queue_set:batch_limit(all, [<<"q">>])).
 
 %% A worker migrates the eligible queues led from its node, less those the
 %% checks skipped. It reads the same queue source as the checks, and takes
@@ -4563,17 +4566,17 @@ chain_failures_keep_details_and_text_test(_Config) ->
     Details = imbalance_details(),
     Disk = #{required_free_mb => 5000, available_for_migration_mb => 2000},
     Cases = [
-        {check_leader_balance, 2, {error, {imbalanced, Details}},
+        {rqm_checks_queue_set, check_leader_balance, 2, {error, {imbalanced, Details}},
             {error, {queue_leaders_imbalanced, Details}}},
-        {check_disk_space, 5, {error, {insufficient_disk_space, Disk}},
+        {rqm_checks, check_disk_space, 5, {error, {insufficient_disk_space, Disk}},
             {error, {insufficient_disk_space, Disk}}}
     ],
     mock_validation_chain(),
     lists:foreach(
-        fun({Check, Arity, CheckResult, Expected}) ->
-            ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
+        fun({Module, Check, Arity, CheckResult, Expected}) ->
+            ok = meck:expect(rqm_checks_queue_set, check_leader_balance, 2, {ok, balanced}),
             ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
-            ok = meck:expect(rqm_checks, Check, Arity, CheckResult),
+            ok = meck:expect(Module, Check, Arity, CheckResult),
             Logs = capture_log_messages(fun() ->
                 ?assertEqual(Expected, rqm:validate_migration(#{vhost => <<"/">>}))
             end),
@@ -4821,7 +4824,7 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, fun() ->
         Report(check_relaxed_checks_setting, {ok, enabled})
     end),
-    ok = meck:expect(rqm_checks, check_leader_balance, fun(_, _) ->
+    ok = meck:expect(rqm_checks_queue_set, check_leader_balance, fun(_, _) ->
         Report(check_leader_balance, {ok, balanced})
     end),
     ok = meck:expect(rqm_checks, check_queue_synchronization, fun(_, _) ->
@@ -4845,7 +4848,7 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, fun() ->
         Report(check_cluster_partitions, {ok, [node()]})
     end),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) ->
         Report(check_eligible_queue_count, {ok, Opts})
     end),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, fun() ->
@@ -4882,7 +4885,8 @@ mock_queue_set_change() ->
 assert_queue_set_changes() ->
     ?assertEqual(1, meck:num_calls(rqm_db_queue, get_all_by_vhost_and_type, '_')),
     ?assertEqual(
-        [<<"m.a">>, <<"m.b">>], queue_names(rqm_checks:migration_queues(<<"/">>, undefined))
+        [<<"m.a">>, <<"m.b">>],
+        queue_names(rqm_checks_queue_set:migration_queues(<<"/">>, undefined))
     ),
     ?assertMatch(
         {error, {unsuitable_queues, _}}, rqm_checks:check_queue_suitability(<<"/">>, #{})
@@ -5014,11 +5018,11 @@ probe_through_moments_hold(Probe) ->
 %% all if one does (#216).
 unmatched_queue_names_counts_each_name_once_test(_Config) ->
     ?assertEqual(
-        [], rqm_checks:unmatched_queue_names([<<"orders">>], [<<"orders">>, <<"orders">>])
+        [], rqm_checks_queue_set:unmatched_queue_names([<<"orders">>], [<<"orders">>, <<"orders">>])
     ),
     ?assertEqual(
         [<<"missing">>],
-        rqm_checks:unmatched_queue_names([<<"orders">>], [
+        rqm_checks_queue_set:unmatched_queue_names([<<"orders">>], [
             <<"missing">>, <<"orders">>, <<"missing">>
         ])
     ).
@@ -5256,7 +5260,7 @@ run_batches(Remaining, Skip, #migration_opts{batch_size = BatchSize} = Opts, Bat
                 end}
      || {N, C} <- Left
     ]),
-    ?assertEqual({Held, true}, {Held, rqm_checks:leaders_balanced(Held)}),
+    ?assertEqual({Held, true}, {Held, rqm_checks_queue_set:leaders_balanced(Held)}),
     run_batches(Left, Skip, Opts, Batches - 1).
 
 %% Only as many queues as needed are moved to keep the leaders balanced, and
@@ -6671,7 +6675,7 @@ start_refused_while_shovel_supervisor_stopped_test(_Config) ->
 start_holds_lock_until_migration_has_it_test(_Config) ->
     mock_validation_chain(),
     Self = self(),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) ->
         Self !
             {during_checks, from_other_process(fun rqm_lock:status/0),
                 from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
@@ -6705,7 +6709,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
         stop_parked_migration(Migration)
     end,
     ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_shovel_plugin, 0)),
-    ?assertEqual(1, meck:num_calls(rqm_checks, check_eligible_queue_count, 1)),
+    ?assertEqual(1, meck:num_calls(rqm_checks_queue_set, check_eligible_queue_count, 1)),
     ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_')).
 
 %% A migration that fails before it has a record never lets its start go.
@@ -6917,7 +6921,7 @@ start_from_shell_waits_out_a_status_read_test(_Config) ->
 start_from_shell_holds_lock_through_checks_test(_Config) ->
     mock_validation_chain(),
     Self = self(),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) ->
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) ->
         Self !
             {during_checks, from_other_process(fun rqm_lock:status/0),
                 from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
@@ -6961,7 +6965,9 @@ unanswered_queue_info_times_out_test(_Config) ->
     try
         ?assertEqual(
             timeout,
-            from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
+            from_other_process(fun() ->
+                rqm_checks_queue_set:queue_info(Q, [messages, message_bytes], 500)
+            end)
         ),
         receive
             {asked, _} -> ok
@@ -7009,7 +7015,9 @@ gone_queue_info_unreachable_test(_Config) ->
     Q = queue_with_pid(<<"q">>, dead_pid()),
     ?assertEqual(
         unreachable,
-        from_other_process(fun() -> rqm_checks:queue_info(Q, [messages, message_bytes], 500) end)
+        from_other_process(fun() ->
+            rqm_checks_queue_set:queue_info(Q, [messages, message_bytes], 500)
+        end)
     ).
 
 %% The disk check refuses a start, naming the queue, when a queue's process
@@ -7263,12 +7271,14 @@ unmatched_names_warned_only_for_a_start_that_passes_test(_Config) ->
     try
         ?assertMatch(
             {error, {no_matching_queues, _}},
-            rqm_checks:check_eligible_queue_count(Opts#migration_opts{queue_names = [<<"missing">>]})
+            rqm_checks_queue_set:check_eligible_queue_count(Opts#migration_opts{
+                queue_names = [<<"missing">>]
+            })
         ),
         ?assertEqual([], logged_with(<<"missing">>)),
         ?assertMatch(
             {ok, _},
-            rqm_checks:check_eligible_queue_count(
+            rqm_checks_queue_set:check_eligible_queue_count(
                 Opts#migration_opts{queue_names = [<<"m.a">>, <<"missing">>]}
             )
         ),
@@ -7292,14 +7302,14 @@ logged_with(Arg) ->
 snapshot_dry_run_is_last_validation_step_test(_Config) ->
     mock_validation_chain(),
     NoQueues = {error, {no_eligible_queues, #{total => 0, unsuitable => 0}}},
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, 1, NoQueues),
     ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {error, nodes_down}),
     ?assertEqual({error, nodes_down}, rqm:validate_migration(#{vhost => <<"/">>})),
     ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
     %% Once every other step passes, the dry run decides.
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
     Refused = {error, {snapshot_not_permitted_on_nodes, [node()]}},
     ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, Refused),
     ?assertEqual(Refused, rqm:validate_migration(#{vhost => <<"/">>})),
@@ -7313,9 +7323,9 @@ snapshot_dry_run_is_last_validation_step_test(_Config) ->
 snapshot_in_progress_check_runs_after_cheap_steps_test(_Config) ->
     mock_validation_chain(),
     NoQueues = {error, {no_eligible_queues, #{total => 0, unsuitable => 0}}},
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, 1, NoQueues),
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, 1, NoQueues),
     ?assertEqual(NoQueues, rqm:validate_migration(#{vhost => <<"/">>})),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {error, partitions_detected}),
     ?assertEqual({error, partitions_detected}, rqm:validate_migration(#{vhost => <<"/">>})),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
@@ -7444,14 +7454,15 @@ start_refused_while_local_plugin_not_ready_test(_Config) ->
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_queue_set, [passthrough, no_link]),
     ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
     ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_khepri_disabled, 0, ok),
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, ok),
     ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, 0, {ok, enabled}),
-    ok = meck:expect(rqm_checks, check_leader_balance, 2, {ok, balanced}),
+    ok = meck:expect(rqm_checks_queue_set, check_leader_balance, 2, {ok, balanced}),
     ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
-    ok = meck:expect(rqm_checks, vhost_queues, 1, []),
+    ok = meck:expect(rqm_checks_queue_set, vhost_queues, 1, []),
     ok = meck:expect(rqm_checks, queue_suitability, 3, {ok, []}),
     ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
     ok = meck:expect(rqm_checks, check_active_alarms, 0, ok),
@@ -7460,7 +7471,7 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
-    ok = meck:expect(rqm_checks, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end).
+    ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end).
 
 %% The plugin's state on this node, as rqm_checks:local_plugin_status/0
 %% reports it.

@@ -29,6 +29,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
 | `rqm_checks_format.erl` | Check failure reasons | The readable reasons for failed checks |
 | `rqm_checks_cluster.erl` | Cluster checks | Shovel plugin, Khepri, relaxed checks setting, snapshots, partitions and running nodes |
+| `rqm_checks_queue_set.erl` | Queue set | The queues a migration moves, how a run narrows them, leader balance and the queue count check |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -356,7 +357,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 **System Checks:**
 - `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
-- `check_leader_balance/2` - Verify queue leaders balanced (signature: `(VHost, QueueNames)`)
 - `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
 - `check_active_alarms/0` - Check for memory/disk alarms
 - `check_memory_usage/0` - Verify memory usage acceptable
@@ -468,13 +468,6 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 
 ### `rqm_checks.erl`
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
-- `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
-- `vhost_queues/1` - The vhost's classic queues, read once; `/check` reads them once per vhost and passes them, as `VHostQueues`, to every check it runs, so its rows and system checks see the same queues (#278)
-- `select_migration_queues/2` - `migration_queues/2` over a given `VHostQueues` list
-- `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
-- `exclude_skipped/2` - Remove the queues a run skips, given its `unsuitable_queue` records
-- `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
-- `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
 - `check_queue_synchronization/2` - Verify all mirrors are synchronized, `(VHost, QueueNames)`
 - `unsynchronized_queues/1` - The given queues that check fails, as `unsynchronized` records, without logging
 - `queue_check_results/3` - The synchronization and suitability checks' results over `VHostQueues`, computed once by `/check` for its system checks and its per-queue results
@@ -494,6 +487,17 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_snapshot_not_in_progress/0` - Verify no snapshot of any running node's data volume is in progress: runs `rqm_snapshot:check_no_snapshots_in_progress/0` on every running node; the first node with a snapshot in progress is reported, with `node` added to its details
 - `check_cluster_partitions/0` - Verify no cluster partitions, and every member node running and booted; returns the running nodes
 - `check_snapshot_permitted_on_all_nodes/0` - Runs `rqm_snapshot:check_snapshot_permitted/0` on every running node. In `ebs` mode, fail if EC2 refuses a running node's `DescribeVolumes`, or a `CreateSnapshot` DryRun of its tagged snapshot request, with `UnauthorizedOperation`, if a node has no AWS credentials (`no_aws_credentials_on_nodes`), or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); reported in that order, the others logged
+
+### `rqm_checks_queue_set.erl` (Queue Set)
+
+- `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check in `rqm_checks` uses this set
+- `vhost_queues/1` - The vhost's classic queues, read once; `/check` reads them once per vhost and passes them, as `VHostQueues`, to every check it runs, so its rows and system checks see the same queues (#278)
+- `select_migration_queues/2` - `migration_queues/2` over a given `VHostQueues` list
+- `select_migration_queues/3` - The selection behind `migration_queues/2`, over a given queue list; the workers call it for their node's queues
+- `exclude_skipped/2` - Remove the queues a run skips, given its `unsuitable_queue` records
+- `batch_limit/2` - The most queues a run migrates: `batch_size`, or `all` when `queue_names` is given
+- `check_leader_balance/2` - Ensure balanced queue distribution, `(VHost, QueueNames)`
+- `check_eligible_queue_count/1` - At least one queue to migrate, and no more than `max_queues_for_migration`; `/2` takes `VHostQueues` too
 
 ### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`

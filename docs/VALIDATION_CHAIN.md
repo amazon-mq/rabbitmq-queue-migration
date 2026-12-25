@@ -30,16 +30,16 @@ The validation chain is implemented as a series of recursive function calls. Eac
 
 Steps 5-8 and 13 check only the queues the migration would move:
 durable, non-exclusive classic queues with an HA policy, limited to
-`queue_names` when given. `rqm_checks:migration_queues/2` returns this
+`queue_names` when given. `rqm_checks_queue_set:migration_queues/2` returns this
 set. Each migration worker selects with the same function,
-`rqm_checks:select_migration_queues/3`, over the queues led from its
+`rqm_checks_queue_set:select_migration_queues/3`, over the queues led from its
 node, and logs the reason for each queue it leaves out.
 Other queues in the vhost never block a migration and never get
 `skipped` records.
 
 The checks and the workers also share how a run narrows that set:
-`rqm_checks:exclude_skipped/2` removes skipped queues, and
-`rqm_checks:batch_limit/2` applies `batch_size` unless `queue_names` is
+`rqm_checks_queue_set:exclude_skipped/2` removes skipped queues, and
+`rqm_checks_queue_set:batch_limit/2` applies `batch_size` unless `queue_names` is
 given.
 
 ### Terminal Behavior (Steps 13 to 15)
@@ -75,7 +75,7 @@ handle_check_shovel_plugin(ok, Opts) ->
 
 % Terminal step
 handle_check_cluster_partitions({ok, Nodes}, Opts) ->
-    handle_check_eligible_queue_count(rqm_checks:check_eligible_queue_count(Opts), Nodes).
+    handle_check_eligible_queue_count(rqm_checks_queue_set:check_eligible_queue_count(Opts), Nodes).
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
     handle_check_snapshot_not_in_progress(
@@ -166,7 +166,7 @@ handle_check_disk_space({ok, sufficient}, Opts) ->
 **DO NOT** add `eligible_queue_count` to the middle of the chain. It's only called by `cluster_partitions`, and its handler runs `snapshot_not_in_progress`, then `snapshot_permitted`, the last step.
 
 If you need to modify eligible queue logic:
-1. Modify `rqm_checks:check_eligible_queue_count/1`
+1. Modify `rqm_checks_queue_set:check_eligible_queue_count/1`
 2. Modify `handle_check_eligible_queue_count/2` if needed
 3. DO NOT add `pre_migration_validation(eligible_queue_count, ...)` clause
 
@@ -191,8 +191,8 @@ validation_checks() ->
             rqm_checks:check_no_rollback_pending(Opts#migration_opts.lock_held) end},
         {relaxed_checks, fun rqm_checks_cluster:check_relaxed_checks_setting/0},
         {leader_balance, fun(Opts) ->
-            rqm_checks:check_leader_balance(Opts#migration_opts.vhost,
-                                            Opts#migration_opts.queue_names) end},
+            rqm_checks_queue_set:check_leader_balance(Opts#migration_opts.vhost,
+                                                      Opts#migration_opts.queue_names) end},
         {queue_sync, fun(Opts) ->
             rqm_checks:check_queue_synchronization(Opts#migration_opts.vhost,
                                                    Opts#migration_opts.queue_names) end},
@@ -208,7 +208,7 @@ validation_checks() ->
         {memory_usage, fun rqm_checks:check_memory_usage/0},
         {plugin_ready, fun rqm_checks:check_plugin_ready_on_all_nodes/0},
         {cluster_partitions, fun rqm_checks_cluster:check_cluster_partitions/0},
-        {eligible_queue_count, fun rqm_checks:check_eligible_queue_count/1},
+        {eligible_queue_count, fun rqm_checks_queue_set:check_eligible_queue_count/1},
         {snapshot, fun rqm_checks_cluster:check_snapshot_not_in_progress/0},
         {snapshot_permitted, fun rqm_checks_cluster:check_snapshot_permitted_on_all_nodes/0}
     ].
