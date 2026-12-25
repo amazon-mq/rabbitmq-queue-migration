@@ -115,8 +115,7 @@ format_error_reason({message_count_mismatch, Expected, Actual, Diff}) ->
     io_lib:format("message count mismatch (expected: ~p, actual: ~p, diff: ~p)", [
         Expected, Actual, Diff
     ]);
-%% A reason already recorded as text, as a timed-out queue's is (#260).
-format_error_reason(Reason) when is_binary(Reason) ->
-    Reason;
+%% A reason already recorded as text, as a timed-out queue's is (#260), is
+%% inserted as it is.
 format_error_reason(Reason) ->
-    io_lib:format("~tp", [Reason]).
+    rqm_util:reason_text(Reason).

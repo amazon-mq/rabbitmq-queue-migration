@@ -262,7 +262,7 @@ fail_unfinished_from_earlier_version() ->
 format_id({_, _} = Id) ->
     rqm_util:format_migration_id(Id);
 format_id(Id) ->
-    io_lib:format("~tp", [Id]).
+    rqm_util:term_text(Id).
 
 %% The copy type this node holds the plugin's tables in, as RabbitMQ does for
 %% its own tables (rabbit_table:ensure_local_copies/1): a disc copy on a disc
