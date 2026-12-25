@@ -4357,7 +4357,9 @@ run_node_selection(NodeBatchSize, Opts, MockDb) ->
     {ok, QueueCountGatherer} = rqm_gatherer:start_link(),
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(QueueCountGatherer),
-    ok = rqm:start_migration_on_node(QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()),
+    ok = rqm_worker:start_migration_on_node(
+        QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()
+    ),
     receive
         {selected, Names} -> {ok, Names}
     after 0 -> {ok, []}
@@ -5653,7 +5655,7 @@ wait_for_migration_timeout_names_queue_test(_Config) ->
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
     ?assertEqual(
         {error, Resource, timeout},
-        rqm:wait_for_migration(self(), make_ref(), Resource, 0)
+        rqm_worker:wait_for_migration(self(), make_ref(), Resource, 0)
     ).
 
 crashed_worker_reports_once_test(_Config) ->
@@ -6226,7 +6228,7 @@ completed_after_budget_survives_mnesia_fault_test(_Config) ->
     Timeout = {error, Resource, timeout},
     ok = meck:new(rqm_db, [no_link]),
     ok = meck:expect(rqm_db, get_queue_status, fun(_, _) -> exit({aborted, mnesia_fault}) end),
-    ?assertEqual(Timeout, rqm:completed_after_budget(Timeout, Resource, {1, node()})),
+    ?assertEqual(Timeout, rqm_worker:completed_after_budget(Timeout, Resource, {1, node()})),
     ok = meck:expect(
         rqm_db, get_queue_status, 2, {ok, #queue_migration_status{status = completed}}
     ),
@@ -6235,7 +6237,7 @@ completed_after_budget_survives_mnesia_fault_test(_Config) ->
     end),
     ?assertEqual(
         {ok, Resource, rabbit_misc:rs(Resource)},
-        rqm:completed_after_budget(Timeout, Resource, {1, node()})
+        rqm_worker:completed_after_budget(Timeout, Resource, {1, node()})
     ).
 
 %% A clear that deletes the parameter and then fails to stop the shovel
@@ -6492,7 +6494,7 @@ child_stops_with_worker_test(_Config) ->
     Opts = #migration_opts{vhost = <<"/">>, migration_id = {erlang:system_time(), node()}},
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(Gatherer),
-    Worker = spawn(fun() -> rqm:do_migration(Q, Gatherer, Opts) end),
+    Worker = spawn(fun() -> rqm_worker:do_migration(Q, Gatherer, Opts) end),
     CPid =
         receive
             {child, C} -> C
@@ -6516,7 +6518,7 @@ other_messages_do_not_extend_wait_test(_Config) ->
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
     Self = self(),
     {Waiter, WRef} = spawn_monitor(fun() ->
-        Self ! {waited, rqm:wait_for_migration(self(), make_ref(), Resource, 1)}
+        Self ! {waited, rqm_worker:wait_for_migration(self(), make_ref(), Resource, 1)}
     end),
     Pinger = spawn(fun Ping() ->
         Waiter ! unrelated,
@@ -6549,7 +6551,7 @@ late_child_result_is_kept_test(_Config) ->
     end),
     wait_for_message_queue_len(1),
     ?assertEqual(
-        {ok, Resource, "q"}, rqm:stop_child(CPid, Ref, {error, Resource, timeout})
+        {ok, Resource, "q"}, rqm_worker:stop_child(CPid, Ref, {error, Resource, timeout})
     ),
     ?assertNot(is_process_alive(CPid)),
     ?assertEqual({message_queue_len, 0}, erlang:process_info(self(), message_queue_len)).
@@ -6626,7 +6628,7 @@ run_worker(Resource) ->
     Opts = #migration_opts{vhost = <<"/">>, migration_id = {erlang:system_time(), node()}},
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(Gatherer),
-    _ = spawn(fun() -> catch rqm:do_migration(Q, Gatherer, Opts) end),
+    _ = spawn(fun() -> catch rqm_worker:do_migration(Q, Gatherer, Opts) end),
     Self = self(),
     Collector = spawn(fun() -> Self ! {gathered, collect_gathered(Gatherer, [])} end),
     receive
@@ -10284,7 +10286,7 @@ dispatch_refused_after_coordinator_lost_test(_Config) ->
         {ok, CountGatherer} = rqm_gatherer:start_link(),
         {ok, Gatherer} = rqm_gatherer:start_link(),
         ok = rqm_gatherer:fork(CountGatherer),
-        ok = rqm:start_migration_on_node(
+        ok = rqm_worker:start_migration_on_node(
             CountGatherer,
             Gatherer,
             all,
@@ -10323,7 +10325,7 @@ dispatch_holds_listeners_test(_Config) ->
         {ok, Gatherer} = rqm_gatherer:start_link(),
         ok = rqm_gatherer:fork(CountGatherer),
         _ = spawn(fun() ->
-            ok = rqm:start_migration_on_node(CountGatherer, Gatherer, all, Opts, Coordinator)
+            ok = rqm_worker:start_migration_on_node(CountGatherer, Gatherer, all, Opts, Coordinator)
         end),
         Dispatch =
             receive
@@ -10659,7 +10661,7 @@ dispatch_raise_reports_failure_test(_Config) ->
     {ok, QCG} = rqm_gatherer:start_link(),
     {ok, G} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(QCG),
-    ok = rqm:start_migration_on_node(
+    ok = rqm_worker:start_migration_on_node(
         QCG, G, all, node_opts(#migration_opts{vhost = <<"/">>}), self()
     ),
     Failed = {value, {error, {dispatch_failed, node(), {error, boom}}}},
@@ -10682,7 +10684,7 @@ dispatch_raise_after_count_reports_failure_test(_Config) ->
         {ok, QCG} = rqm_gatherer:start_link(),
         {ok, G} = rqm_gatherer:start_link(),
         ok = rqm_gatherer:fork(QCG),
-        ok = rqm:start_migration_on_node(
+        ok = rqm_worker:start_migration_on_node(
             QCG, G, all, node_opts(#migration_opts{vhost = <<"/">>}), self()
         ),
         Failed =
@@ -11997,12 +11999,12 @@ unanswered_queue_sorted_last_test(_Config) ->
     Queues = [Unanswered, Large, Small],
     try
         ?assertEqual(
-            [Small, Large, Unanswered], rqm:sort_and_limit_queues(Queues, 3, smallest_first)
+            [Small, Large, Unanswered], rqm_worker:sort_and_limit_queues(Queues, 3, smallest_first)
         ),
         ?assertEqual(
-            [Large, Small, Unanswered], rqm:sort_and_limit_queues(Queues, 3, largest_first)
+            [Large, Small, Unanswered], rqm_worker:sort_and_limit_queues(Queues, 3, largest_first)
         ),
-        ?assertEqual([Small], rqm:sort_and_limit_queues(Queues, 1, smallest_first))
+        ?assertEqual([Small], rqm_worker:sort_and_limit_queues(Queues, 1, smallest_first))
     after
         [P ! stop || P <- [Pid1, Pid2, Pid3]]
     end.
