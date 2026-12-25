@@ -275,7 +275,7 @@ pre_migration_validation(
     queue_synchronization, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
 ) ->
     handle_check_queue_synchronization(
-        rqm_checks:check_queue_synchronization(VHost, QueueNames), Opts
+        rqm_checks_suitability:check_queue_synchronization(VHost, QueueNames), Opts
     );
 pre_migration_validation(
     queue_suitability,
@@ -283,7 +283,7 @@ pre_migration_validation(
         vhost = VHost, allow_message_ttl = AllowMessageTtl, queue_names = QueueNames
     } = Opts
 ) ->
-    {Suitability, TimedOut} = rqm_checks:queue_suitability(
+    {Suitability, TimedOut} = rqm_checks_suitability:queue_suitability(
         VHost,
         #{allow_message_ttl => AllowMessageTtl, queue_names => QueueNames},
         rqm_checks_queue_set:vhost_queues(VHost)
@@ -773,7 +773,7 @@ check_queues_within_quorum_length_limits(#migration_opts{
     Queues = rqm_checks_queue_set:exclude_skipped(
         rqm_checks_queue_set:migration_queues(VHost, QueueNames), UnsuitableQueues
     ),
-    {Issues, Unanswered} = rqm_checks:over_quorum_length_limit_issues(Queues),
+    {Issues, Unanswered} = rqm_checks_suitability:over_quorum_length_limit_issues(Queues),
     Over = [R || #unsuitable_queue{resource = R} <- Issues],
     Unknown = [R || {R, Cause} <- Unanswered, not deleted_queue(R, Cause)],
     case {Over, Unknown} of

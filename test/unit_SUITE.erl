@@ -3917,7 +3917,7 @@ suitability_ignores_non_mirrored_queue_test(_Config) ->
             mirrored => false, args => [{<<"x-message-ttl">>, long, 60000}]
         })
     ]),
-    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+    ?assertEqual(ok, rqm_checks_suitability:check_queue_suitability(<<"/">>, #{})).
 
 suitability_ignores_queue_outside_queue_names_test(_Config) ->
     mock_classic_queues([
@@ -3925,7 +3925,7 @@ suitability_ignores_queue_outside_queue_names_test(_Config) ->
         scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
     ]),
     ?assertEqual(
-        ok, rqm_checks:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.a">>]})
+        ok, rqm_checks_suitability:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.a">>]})
     ).
 
 suitability_ignores_exclusive_queue_test(_Config) ->
@@ -3935,7 +3935,7 @@ suitability_ignores_exclusive_queue_test(_Config) ->
             exclusive => true, args => [{<<"x-expires">>, long, 3600000}]
         })
     ]),
-    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+    ?assertEqual(ok, rqm_checks_suitability:check_queue_suitability(<<"/">>, #{})).
 
 suitability_reports_named_unsuitable_queue_test(_Config) ->
     mock_classic_queues([
@@ -3943,7 +3943,7 @@ suitability_reports_named_unsuitable_queue_test(_Config) ->
         scope_queue(<<"m.b">>, #{args => [{<<"x-expires">>, long, 3600000}]})
     ]),
     {error, {unsuitable_queues, #{problematic_queues := Issues}}} =
-        rqm_checks:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.b">>]}),
+        rqm_checks_suitability:check_queue_suitability(<<"/">>, #{queue_names => [<<"m.b">>]}),
     ?assertEqual(
         [{<<"m.b">>, queue_expires}],
         [{R#resource.name, Reason} || #unsuitable_queue{resource = R, reason = Reason} <- Issues]
@@ -3958,7 +3958,7 @@ suitability_reports_long_name_test(_Config) ->
     TooLong = <<"m.", (binary:copy(<<"b">>, Max - 1))/binary>>,
     mock_classic_queues([scope_queue(Fits, #{}), scope_queue(TooLong, #{})]),
     {error, {unsuitable_queues, #{problematic_queues := Issues}}} =
-        rqm_checks:check_queue_suitability(<<"/">>, #{}),
+        rqm_checks_suitability:check_queue_suitability(<<"/">>, #{}),
     ?assertEqual(
         [{TooLong, name_too_long, #{name_bytes => Max + 1, max_name_bytes => Max}}],
         [
@@ -3985,7 +3985,7 @@ synchronization_ignores_queue_outside_queue_names_test(_Config) ->
         scope_queue(<<"m.a">>, #{}),
         scope_queue(<<"u.q">>, #{unsynchronized => true})
     ]),
-    ?assertEqual(ok, rqm_checks:check_queue_synchronization(<<"/">>, [<<"m.a">>])).
+    ?assertEqual(ok, rqm_checks_suitability:check_queue_synchronization(<<"/">>, [<<"m.a">>])).
 
 synchronization_reports_named_unsynchronized_queue_test(_Config) ->
     mock_classic_queues([
@@ -3993,7 +3993,7 @@ synchronization_reports_named_unsynchronized_queue_test(_Config) ->
         scope_queue(<<"u.q">>, #{unsynchronized => true})
     ]),
     {error, {unsynchronized_queues, Issues}} =
-        rqm_checks:check_queue_synchronization(<<"/">>, [<<"u.q">>]),
+        rqm_checks_suitability:check_queue_synchronization(<<"/">>, [<<"u.q">>]),
     ?assertEqual(
         [<<"u.q">>], [R#resource.name || #unsuitable_queue{resource = R} <- Issues]
     ).
@@ -4152,7 +4152,7 @@ queue_count_excludes_skipped_queues_test(_Config) ->
 %% past it.
 suitability_does_not_report_too_many_queues_test(_Config) ->
     mock_three_queues_over_limit(),
-    ?assertEqual(ok, rqm_checks:check_queue_suitability(<<"/">>, #{})).
+    ?assertEqual(ok, rqm_checks_suitability:check_queue_suitability(<<"/">>, #{})).
 
 %% /check fails a run over max_queues_for_migration, naming the limit, rather
 %% than for having no eligible queue as the 2.0.0 per-queue limit did (#183).
@@ -4642,6 +4642,7 @@ check_reads_queue_checks_once_test(_Config) ->
         resource = amqqueue:get_name(Q), reason = unsynchronized, details = #{}
     },
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_suitability, [passthrough, no_link]),
     ok = meck:expect(rqm_checks, queue_check_results, fun(<<"/">>, _, _) ->
         {{error, {unsynchronized_queues, [Unsynchronized]}}, ok, []}
     end),
@@ -4652,7 +4653,7 @@ check_reads_queue_checks_once_test(_Config) ->
         rqm_compat_checker:check_migration_readiness(<<"/">>, #{}, #{}),
     ?assertEqual([{<<"m.a">>, [unsynchronized]}], compat_issue_types(Results)),
     ?assertEqual(1, meck:num_calls(rqm_checks, queue_check_results, '_')),
-    ?assertEqual(0, meck:num_calls(rqm_checks, unsynchronized_queues, '_')).
+    ?assertEqual(0, meck:num_calls(rqm_checks_suitability, unsynchronized_queues, '_')).
 
 %% /check reads the vhost's queues once, and its per-queue rows, its queue
 %% checks and its system checks all use that read (#278). Here queue m.a is
@@ -4804,7 +4805,7 @@ check_lists_checks_in_start_order_test(_Config) ->
         check_snapshot_permitted_on_all_nodes => snapshot_permitted
     },
     mock_validation_chain(),
-    %% The checks are in two modules, and meck keeps a history per module,
+    %% The checks are in several modules, and meck keeps a history per module,
     %% so each check reports its call to this process, in the order of the
     %% calls. The results are mock_validation_chain/0's.
     Self = self(),
@@ -4827,10 +4828,10 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_queue_set, check_leader_balance, fun(_, _) ->
         Report(check_leader_balance, {ok, balanced})
     end),
-    ok = meck:expect(rqm_checks, check_queue_synchronization, fun(_, _) ->
+    ok = meck:expect(rqm_checks_suitability, check_queue_synchronization, fun(_, _) ->
         Report(check_queue_synchronization, ok)
     end),
-    ok = meck:expect(rqm_checks, queue_suitability, fun(_, _, _) ->
+    ok = meck:expect(rqm_checks_suitability, queue_suitability, fun(_, _, _) ->
         Report(queue_suitability, {ok, []})
     end),
     ok = meck:expect(rqm_checks, check_disk_space, fun(_, _, _, _, _) ->
@@ -4889,7 +4890,8 @@ assert_queue_set_changes() ->
         queue_names(rqm_checks_queue_set:migration_queues(<<"/">>, undefined))
     ),
     ?assertMatch(
-        {error, {unsuitable_queues, _}}, rqm_checks:check_queue_suitability(<<"/">>, #{})
+        {error, {unsuitable_queues, _}},
+        rqm_checks_suitability:check_queue_suitability(<<"/">>, #{})
     ).
 
 %% /check reports a running migration, or a start being checked, which a
@@ -7454,6 +7456,7 @@ start_refused_while_local_plugin_not_ready_test(_Config) ->
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_suitability, [passthrough, no_link]),
     ok = meck:new(rqm_checks_queue_set, [passthrough, no_link]),
     ok = meck:new(rqm_checks_cluster, [passthrough, no_link]),
     ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, ok),
@@ -7461,9 +7464,9 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks, check_no_rollback_pending, 1, ok),
     ok = meck:expect(rqm_checks_cluster, check_relaxed_checks_setting, 0, {ok, enabled}),
     ok = meck:expect(rqm_checks_queue_set, check_leader_balance, 2, {ok, balanced}),
-    ok = meck:expect(rqm_checks, check_queue_synchronization, 2, ok),
+    ok = meck:expect(rqm_checks_suitability, check_queue_synchronization, 2, ok),
     ok = meck:expect(rqm_checks_queue_set, vhost_queues, 1, []),
-    ok = meck:expect(rqm_checks, queue_suitability, 3, {ok, []}),
+    ok = meck:expect(rqm_checks_suitability, queue_suitability, 3, {ok, []}),
     ok = meck:expect(rqm_checks, check_disk_space, 5, {ok, sufficient}),
     ok = meck:expect(rqm_checks, check_active_alarms, 0, ok),
     ok = meck:expect(rqm_checks, check_memory_usage, 0, {ok, sufficient}),
@@ -12549,7 +12552,7 @@ limited_queue(Name, Args) ->
 
 length_limit_issues(Queue) ->
     mock_classic_queues([Queue]),
-    case rqm_checks:check_queue_suitability(<<"/">>, #{}) of
+    case rqm_checks_suitability:check_queue_suitability(<<"/">>, #{}) of
         ok ->
             [];
         {error, {unsuitable_queues, #{problematic_queues := Issues}}} ->
@@ -12650,7 +12653,7 @@ counted_queue(Name, Args, Messages, Bytes) ->
 
 over_limit_issues(Queue) ->
     mock_classic_queues([Queue]),
-    case rqm_checks:check_queue_suitability(<<"/">>, #{}) of
+    case rqm_checks_suitability:check_queue_suitability(<<"/">>, #{}) of
         ok ->
             [];
         {error, {unsuitable_queues, #{problematic_queues := Issues}}} ->
@@ -12741,7 +12744,7 @@ suitability_returns_timed_out_queues_test(_Config) ->
     mock_classic_queues(Queues),
     ?assertEqual(
         {ok, [amqqueue:get_name(HungQueue)]},
-        rqm_checks:queue_suitability(<<"/">>, #{}, Queues)
+        rqm_checks_suitability:queue_suitability(<<"/">>, #{}, Queues)
     ),
     unlink(Hung),
     exit(Hung, kill).
@@ -12766,7 +12769,7 @@ disk_check_does_not_ask_timed_out_queues_test(_Config) ->
 start_shares_timed_out_queues_with_disk_check_test(_Config) ->
     mock_validation_chain(),
     TimedOut = [rabbit_misc:r(<<"/">>, queue, <<"q1">>)],
-    ok = meck:expect(rqm_checks, queue_suitability, 3, {ok, TimedOut}),
+    ok = meck:expect(rqm_checks_suitability, queue_suitability, 3, {ok, TimedOut}),
     ok = meck:expect(rqm_checks, check_disk_space, 5, {error, {insufficient_disk_space, #{}}}),
     _ = rqm:validate_migration(#{vhost => <<"/">>}),
     ?assert(meck:called(rqm_checks, check_disk_space, ['_', '_', '_', '_', TimedOut])).

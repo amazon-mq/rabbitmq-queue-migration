@@ -47,8 +47,10 @@ check_vhost(VHost, FilterMode, Opts) when is_binary(VHost) ->
         VHostQueues, maps:get(queue_names, Opts, undefined)
     ),
     Records =
-        suitability_records(rqm_checks:check_queue_suitability(VHost, Opts, VHostQueues)) ++
-            rqm_checks:unsynchronized_queues(Queues),
+        suitability_records(
+            rqm_checks_suitability:check_queue_suitability(VHost, Opts, VHostQueues)
+        ) ++
+            rqm_checks_suitability:unsynchronized_queues(Queues),
     check_vhost_internal(VHost, Queues, FilterMode, Records).
 
 %% Private functions
