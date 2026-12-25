@@ -1972,22 +1972,24 @@ parse_options_set_default_queue_type_test(_Config) ->
 
 %% allow_message_ttl forces tolerance to 100.0, overriding any supplied value.
 message_ttl_opts_forces_tolerance_test(_Config) ->
-    ?assertEqual({true, 100.0}, rqm:message_ttl_opts(#{allow_message_ttl => true})),
+    ?assertEqual({true, 100.0}, rqm_validation:message_ttl_opts(#{allow_message_ttl => true})),
 
     %% An explicit tolerance is overridden when the flag is set.
     ?assertEqual(
         {true, 100.0},
-        rqm:message_ttl_opts(#{allow_message_ttl => true, tolerance => 10.0})
+        rqm_validation:message_ttl_opts(#{allow_message_ttl => true, tolerance => 10.0})
     ).
 
 %% Without the flag, tolerance is the supplied value, or undefined to fall back
 %% to the configured defaults.
 message_ttl_opts_without_flag_test(_Config) ->
-    ?assertEqual({false, undefined}, rqm:message_ttl_opts(#{})),
-    ?assertEqual({false, undefined}, rqm:message_ttl_opts(#{allow_message_ttl => false})),
+    ?assertEqual({false, undefined}, rqm_validation:message_ttl_opts(#{})),
+    ?assertEqual(
+        {false, undefined}, rqm_validation:message_ttl_opts(#{allow_message_ttl => false})
+    ),
     ?assertEqual(
         {false, 10.0},
-        rqm:message_ttl_opts(#{allow_message_ttl => false, tolerance => 10.0})
+        rqm_validation:message_ttl_opts(#{allow_message_ttl => false, tolerance => 10.0})
     ).
 
 delete_snapshot_request_test(_Config) ->
@@ -4759,7 +4761,7 @@ check_of_type(Type, Checks) ->
 
 %% /check lists its checks in the order a start runs them, as its doc comment
 %% and docs/HTTP_API.md say (#183). The start's order is the order
-%% rqm:pre_migration_validation/2 calls each check, after the migration lock
+%% rqm_validation:pre_migration_validation/2 calls each check, after the migration lock
 %% that migration_not_running reports; the checks it runs again at the end
 %% count where they first run. Moving snapshot_permitted before
 %% cluster_partitions in /check would fail this.

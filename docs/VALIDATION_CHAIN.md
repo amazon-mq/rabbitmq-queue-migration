@@ -62,6 +62,8 @@ The mode only decides whether `check_eligible_queue_count` warns about `queue_na
 
 ### Code Flow
 
+The chain is in `rqm_validation`.
+
 ```erlang
 % Entry point
 pre_migration_validation(shovel_plugin, Opts) ->
@@ -137,8 +139,8 @@ cluster_partitions -> eligible_queue_count -> queue_suitability -> ... -> cluste
 ### Adding a New Check (Non-Terminal)
 1. Add the check function to `rqm_checks`, or to `rqm_checks_cluster` for a check of the cluster or node state
 1. Add check function to `rqm_checks` module
-2. Add `pre_migration_validation(your_check, Opts)` clause
-3. Add `handle_check_your_check` function
+2. Add a `pre_migration_validation(your_check, Opts)` clause to `rqm_validation`
+3. Add a `handle_check_your_check` function there
 4. Insert into chain by modifying the PREVIOUS step's handler to call your check
 5. Your handler calls the NEXT step on success
 6. Add the check's result, in the same position, to `rqm_checks:check_system_migration_readiness/2`, so `/check` runs it too. Put its failure message in `rqm_checks_format:format_validation_error/1` and use that in the start endpoint's 400, so both give the same reason.
