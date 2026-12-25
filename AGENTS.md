@@ -23,6 +23,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_allocation.erl` | Batch allocation | Each node's share of a batch, capped at the queues it leads and kept balanced for the leader balance check |
 | `rqm_validation.erl` | Validation chain | The migration options a start runs with, and every check it runs, in order |
 | `rqm_phases.erl` | Queue migration phases | The two phases of a queue's migration: destination declared, bindings copied, messages shovelled and verified, source deleted |
+| `rqm_rollback.erl` | Ending a rollback | The rule for marking a migration `rollback_completed` or `rollback_skipped` |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -277,7 +278,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Dirty Operations**: Used for performance where consistency allows
 - **Migration record updates**: workers on every node update the same `queue_migration` record. `rqm_db:update_migration/2` reads it with a write lock and writes it in one transaction, and every status, error, count and snapshot update goes through it, except the HTTP API's checked transitions (below), which do the same read and write in their own transaction. Don't add a dirty read followed by a dirty write of this record: a stale write can undo another node's update (#178).
 - **`rollback_pending` is sticky**: once a migration is `rollback_pending`, `keep_rollback_pending/2` lets its status change only to `rollback_completed` or `rollback_skipped` (`ends_rollback/1`). Other fields, such as the error, can still change. While any migration is `rollback_pending`, the `no_rollback_pending` validation step refuses every start, because restoring from that migration's snapshots would undo a later migration (#196).
-- **The HTTP API changes status only from the expected state**: the interrupt endpoint and the status-update endpoint (through `rqm:end_rollback/2`) use `rqm_db:transition_migration_status/3`, which checks the current status and writes the new one in one transaction. Interrupt moves only `in_progress` to `interrupted`. Both statuses that end a rollback go through `rqm:end_rollback/2`, which the status endpoint and `mark_rollback_completed/1` share, and are set only while no migration is running (`rollback_end_from/2`). `rollback_completed` is set from `rollback_pending`, `in_progress` or `interrupted` (a record restored from a snapshot). `rollback_skipped` is set from `rollback_pending`, and also from `in_progress` or an unfinished `interrupted` (an orphaned migration; one whose coordinator finished its interrupt keeps its outcome) while every node is running and connected. Either can also be set on a `failed` migration that the one-time fix of records left by an earlier version marked failed (`earlier_version_fix_from/2`). A repeat of a change already made returns `200`; any other current status returns `409`. `transition_migration_status/3` does not go through `update_migration/2`, so `keep_rollback_pending/2` does not apply to it: never pass `rollback_pending` in its `From` list unless the target is a status that ends a rollback.
+- **The HTTP API changes status only from the expected state**: the interrupt endpoint and the status-update endpoint (through `rqm_rollback:end_rollback/2`) use `rqm_db:transition_migration_status/3`, which checks the current status and writes the new one in one transaction. Interrupt moves only `in_progress` to `interrupted`. Both statuses that end a rollback go through `rqm_rollback:end_rollback/2`, which the status endpoint and `mark_rollback_completed/1` share, and are set only while no migration is running (`rqm_rollback:rollback_end_from/3`). `rollback_completed` is set from `rollback_pending`, `in_progress` or `interrupted` (a record restored from a snapshot). `rollback_skipped` is set from `rollback_pending`, and also from `in_progress` or an unfinished `interrupted` (an orphaned migration; one whose coordinator finished its interrupt keeps its outcome) while every node is running and connected. Either can also be set on a `failed` migration that the one-time fix of records left by an earlier version marked failed (`rqm_rollback:earlier_version_fix_from/2`). A repeat of a change already made returns `200`; any other current status returns `409`. `transition_migration_status/3` does not go through `update_migration/2`, so `keep_rollback_pending/2` does not apply to it: never pass `rollback_pending` in its `From` list unless the target is a status that ends a rollback.
 - **Queue status records keep their counts**: `update_queue_status_completed/2` and `update_queue_status_failed/6` update the existing record. They keep the migrated count that verification measured, and the original arguments and bindings that rollback needs.
 
 ### Progress Tracking
@@ -300,8 +301,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `get_migration_status/0` - Get list of all migrations
 - `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
-- `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`, so callers wait for `rqm_init_state:status()` to return `ready` first
-- `end_rollback/2` - The rule for ending a rollback (`rollback_completed` or `rollback_skipped`), shared by the HTTP status endpoint and `mark_rollback_completed/1`; takes the parsed migration id, not the URL-safe one
+- `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `rqm_rollback:end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`, so callers wait for `rqm_init_state:status()` to return `ready` first
 - `start_migration_preparation_on_node/3` - Distributed preparation phase
 - `start_post_migration_restore_on_node/3` - Distributed restoration phase
 - `start_migration_on_node/5` - Distributed migration execution
@@ -314,6 +314,10 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_rollback.erl` (Ending a Rollback)
+
+- `end_rollback/2` - The rule for ending a rollback (`rollback_completed` or `rollback_skipped`), shared by the HTTP status endpoint and `rqm:mark_rollback_completed/1`; takes the parsed migration id, not the URL-safe one. A conflict also says why: `running`, `cluster_not_whole`, `interrupt_finished` or `not_allowed`
 
 ### `rqm_phases.erl` (Queue Migration Phases)
 
