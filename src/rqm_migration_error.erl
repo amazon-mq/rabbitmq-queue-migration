@@ -3,23 +3,16 @@
 %% vim:ft=erlang:
 %% -*- mode: erlang; -*-
 
-%% Migration errors: the text stored in a failed migration's record, and the
-%% migration id as the engine's log lines show it.
+%% Migration errors: the text stored in a failed migration's record.
 -module(rqm_migration_error).
 
 -include("rqm.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
 -export([
-    format_migration_id/1,
     format_migration_error/2,
     count_errors_and_aborted/1
 ]).
-
-%% Helper function to format migration ID for logging
-%% Extracts timestamp from {Timestamp, Node} tuple and formats as string
-format_migration_id({Timestamp, _Node}) ->
-    integer_to_list(Timestamp).
 
 %% Format error for storage in migration record
 format_migration_error(_Class, {migration_failed_rollback_pending, {errors, Errors}}) ->
