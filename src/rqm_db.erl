@@ -272,9 +272,21 @@ transition_migration_status(MigrationId, From, To) ->
                 end
         end
     end,
+    update_transaction(F, MigrationId).
+
+%% Run F in a transaction that updates migration MigrationId; raise if it
+%% aborts.
+update_transaction(F, MigrationId) ->
     case mnesia:transaction(F) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> error({migration_update_aborted, MigrationId, Reason})
+    end.
+
+%% Run F in a transaction, returning {ok, Result} or {error, Reason}.
+ok_transaction(F) ->
+    case mnesia:transaction(F) of
+        {atomic, Result} -> {ok, Result};
+        {aborted, Reason} -> {error, Reason}
     end.
 
 set_status(M, rollback_completed) ->
@@ -519,10 +531,7 @@ fail_unfinished_queue(Resource, MigrationId, ErrorDetails) ->
                 not_unfinished
         end
     end,
-    case mnesia:transaction(Fail) of
-        {atomic, Result} -> {ok, Result};
-        {aborted, Reason} -> {error, Reason}
-    end.
+    ok_transaction(Fail).
 
 %% A queue's status record before it is written: no times, no messages and
 %% no error.
@@ -755,10 +764,7 @@ fail_unfinished_from_earlier_version() ->
                 {failed, Ids}
         end
     end,
-    case mnesia:transaction(F) of
-        {atomic, Result} -> {ok, Result};
-        {aborted, Reason} -> {error, Reason}
-    end.
+    ok_transaction(F).
 
 %% @doc Whether the one-time fix marked this migration failed. Only such a
 %% failed migration may later be marked rollback_completed or
@@ -836,10 +842,7 @@ update_migration(MigrationId, UpdateFun) ->
                 {ok, Migration1}
         end
     end,
-    case mnesia:transaction(F) of
-        {atomic, Result} -> Result;
-        {aborted, Reason} -> error({migration_update_aborted, MigrationId, Reason})
-    end.
+    update_transaction(F, MigrationId).
 
 %% A migration that needs a rollback stays rollback_pending until the rollback
 %% completes or an administrator skips it, whatever else is updated.
