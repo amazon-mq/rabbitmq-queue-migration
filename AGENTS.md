@@ -26,13 +26,14 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_mgmt_reply.erl` | HTTP API error replies | The 400, 409 and 404 replies |
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
-| `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
+| `rqm_checks.erl` | Pre-migration validation | The `/check` results: every check a start runs, in the same order, from the `rqm_checks_*` modules |
 | `rqm_checks_format.erl` | Check failure reasons | The readable reasons for failed checks |
 | `rqm_checks_cluster.erl` | Cluster checks | Shovel plugin, Khepri, relaxed checks setting, snapshots, partitions and running nodes |
 | `rqm_checks_queue_set.erl` | Queue set | The queues a migration moves, how a run narrows them, leader balance and the queue count check |
 | `rqm_checks_suitability.erl` | Queue suitability | Mirror synchronization, and whether each queue's arguments, policies, name and length suit a quorum queue |
 | `rqm_checks_resources.erl` | Resource checks | Free disk space for the queues a migration would move, active alarms and memory use |
 | `rqm_checks_plugin.erl` | Plugin readiness | Whether the queue migration plugin is ready on this node and on every running node |
+| `rqm_checks_unresolved.erl` | Unresolved migrations | An earlier migration still `rollback_pending`, left `in_progress` by a lost coordinator, or with migration work still going on |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -356,11 +357,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `parse_options_from_body/1` - The compatibility check's options: the request body's only, with the same parser
 - `parse_all_options/2` - Checks the body's keys, then validates and applies each option in turn, stopping at the first invalid one (exported for testing)
 
-### `rqm_checks.erl` (Validation)
-
-**System Checks:**
-- `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
-
 ### `rqm_shovel.erl` (Shovel Management)
 
 **Key Functions:**
@@ -462,8 +458,8 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `format_iso8601_utc/0` - Format current time as ISO8601 UTC string
 
 ### `rqm_checks.erl`
-- `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
 - `queue_check_results/3` - The synchronization and suitability checks' results over `VHostQueues`, computed once by `/check` for its system checks and its per-queue results
+- `cluster_check_results/0` - The results of the checks that do not depend on the vhost, keyed by check type, so that checking every vhost runs them once
 - `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
 
 ### `rqm_checks_cluster.erl` (Cluster Checks)
@@ -507,6 +503,12 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node: this node's state directly, every other node's with a 5-second RPC, and any RPC error as not ready
 - `local_plugin_status/0` - The plugin's state on this node, without raising; when the init-state server does not answer, `failed` after a failed start and `unavailable` otherwise
+
+### `rqm_checks_unresolved.erl` (Unresolved Migrations)
+
+- `check_no_rollback_pending/1` - Refuse a start while an earlier migration is `rollback_pending`, listing each as `{Id, VHost, HasSnapshots}`, most recent first; or, when none is and orphans are detectable, while one was left `in_progress` by a lost coordinator (`orphaned_in_progress`), or while any node has migration work or any vhost a migration shovel parameter left (`earlier_migration_work`). The argument says whether the caller holds the migration lock
+- `check_no_rollback_pending/0` - The same, for callers that do not hold the lock, such as `/check`
+- `orphans_detectable/1` - Whether a migration left `in_progress` is known to have lost its coordinator: nothing runs, and every cluster node is up and connected
 
 ### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`

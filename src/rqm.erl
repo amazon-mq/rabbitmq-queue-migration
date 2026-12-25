@@ -264,7 +264,9 @@ pre_migration_validation(shovel_plugin, Opts) ->
 pre_migration_validation(khepri_disabled, Opts) ->
     handle_check_khepri_disabled(rqm_checks_cluster:check_khepri_disabled(), Opts);
 pre_migration_validation(no_rollback_pending, #migration_opts{lock_held = LockHeld} = Opts) ->
-    handle_check_no_rollback_pending(rqm_checks:check_no_rollback_pending(LockHeld), Opts);
+    handle_check_no_rollback_pending(
+        rqm_checks_unresolved:check_no_rollback_pending(LockHeld), Opts
+    );
 pre_migration_validation(relaxed_checks_setting, Opts) ->
     handle_check_relaxed_checks_setting(rqm_checks_cluster:check_relaxed_checks_setting(), Opts);
 pre_migration_validation(
@@ -3394,7 +3396,7 @@ rollback_end_from(rollback_skipped, false, MigrationId) ->
     %% One left in_progress or interrupted is only known to be orphaned when
     %% every node is up and connected: across a partition its coordinator may
     %% still be running on the far side.
-    case rqm_checks:orphans_detectable(true) of
+    case rqm_checks_unresolved:orphans_detectable(true) of
         true -> [rollback_pending, in_progress] ++ unfinished_interrupt_from(MigrationId);
         false -> [rollback_pending]
     end.
