@@ -1900,10 +1900,10 @@ queue_naming_different_migration_ids_test(_Config) ->
 
 %% allow_message_ttl is parsed from the request body as a boolean.
 parse_options_allow_message_ttl_test(_Config) ->
-    {ok, OptsTrue} = rqm_mgmt:parse_all_options(#{}, #{<<"allow_message_ttl">> => true}),
+    {ok, OptsTrue} = rqm_mgmt_options:parse_all_options(#{}, #{<<"allow_message_ttl">> => true}),
     ?assertEqual(true, maps:get(allow_message_ttl, OptsTrue)),
 
-    {ok, OptsFalse} = rqm_mgmt:parse_all_options(#{}, #{<<"allow_message_ttl">> => false}),
+    {ok, OptsFalse} = rqm_mgmt_options:parse_all_options(#{}, #{<<"allow_message_ttl">> => false}),
     ?assertEqual(false, maps:get(allow_message_ttl, OptsFalse)).
 
 %% An empty body succeeds. The two boolean options are always materialized
@@ -1912,11 +1912,11 @@ parse_options_allow_message_ttl_test(_Config) ->
 parse_options_defaults_test(_Config) ->
     ?assertEqual(
         {ok, #{skip_unsuitable_queues => false, allow_message_ttl => false}},
-        rqm_mgmt:parse_all_options(#{}, #{})
+        rqm_mgmt_options:parse_all_options(#{}, #{})
     ),
 
     %% A value-typed option is only present when supplied.
-    {ok, Opts} = rqm_mgmt:parse_all_options(#{}, #{<<"skip_unsuitable_queues">> => true}),
+    {ok, Opts} = rqm_mgmt_options:parse_all_options(#{}, #{<<"skip_unsuitable_queues">> => true}),
     ?assertEqual(true, maps:get(skip_unsuitable_queues, Opts)),
     ?assertEqual(false, maps:is_key(tolerance, Opts)).
 
@@ -1925,49 +1925,49 @@ parse_options_defaults_test(_Config) ->
 parse_options_invalid_values_rejected_test(_Config) ->
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"allow_message_ttl">> => <<"yes">>})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"allow_message_ttl">> => <<"yes">>})
     ),
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"skip_unsuitable_queues">> => <<"nope">>})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"skip_unsuitable_queues">> => <<"nope">>})
     ),
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"batch_order">> => <<"random">>})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"batch_order">> => <<"random">>})
     ),
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"tolerance">> => 150.0})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"tolerance">> => 150.0})
     ),
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"batch_size">> => -5})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"batch_size">> => -5})
     ),
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"set_default_queue_type">> => <<"stream">>})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"set_default_queue_type">> => <<"stream">>})
     ).
 
 %% set_default_queue_type accepts only "quorum" or "classic"; absent leaves it unset.
 parse_options_set_default_queue_type_test(_Config) ->
-    {ok, OptsQuorum} = rqm_mgmt:parse_all_options(#{}, #{
+    {ok, OptsQuorum} = rqm_mgmt_options:parse_all_options(#{}, #{
         <<"set_default_queue_type">> => <<"quorum">>
     }),
     ?assertEqual(<<"quorum">>, maps:get(set_default_queue_type, OptsQuorum)),
 
-    {ok, OptsClassic} = rqm_mgmt:parse_all_options(#{}, #{
+    {ok, OptsClassic} = rqm_mgmt_options:parse_all_options(#{}, #{
         <<"set_default_queue_type">> => <<"classic">>
     }),
     ?assertEqual(<<"classic">>, maps:get(set_default_queue_type, OptsClassic)),
 
     %% Absent: the key is not added (downstream treats this as "leave unchanged").
-    {ok, OptsAbsent} = rqm_mgmt:parse_all_options(#{}, #{}),
+    {ok, OptsAbsent} = rqm_mgmt_options:parse_all_options(#{}, #{}),
     ?assertEqual(false, maps:is_key(set_default_queue_type, OptsAbsent)),
 
     %% An invalid value is rejected.
     ?assertMatch(
         {error, _},
-        rqm_mgmt:parse_all_options(#{}, #{<<"set_default_queue_type">> => <<"bogus">>})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"set_default_queue_type">> => <<"bogus">>})
     ).
 
 %% allow_message_ttl forces tolerance to 100.0, overriding any supplied value.
@@ -5546,19 +5546,19 @@ other_errors_keep_fallback_text_test(_Config) ->
 
 %% An empty body, or one with only whitespace, means the defaults.
 request_body_empty_test(_Config) ->
-    ?assertEqual(empty, rqm_mgmt:decode_body(<<>>)),
-    ?assertEqual(empty, rqm_mgmt:decode_body(<<" \r\n\t">>)).
+    ?assertEqual(empty, rqm_mgmt_options:decode_body(<<>>)),
+    ?assertEqual(empty, rqm_mgmt_options:decode_body(<<" \r\n\t">>)).
 
 request_body_object_test(_Config) ->
     ?assertEqual(
         {ok, #{<<"batch_size">> => 1}},
-        rqm_mgmt:decode_body(<<"{\"batch_size\": 1}">>)
+        rqm_mgmt_options:decode_body(<<"{\"batch_size\": 1}">>)
     ).
 
 request_body_invalid_json_test(_Config) ->
     lists:foreach(
         fun(Body) ->
-            {error, Reason} = rqm_mgmt:decode_body(Body),
+            {error, Reason} = rqm_mgmt_options:decode_body(Body),
             ?assertNotEqual(nomatch, binary:match(Reason, <<"JSON">>))
         end,
         [<<"{\"queue_names\": [\"a\"]">>, <<255, 254, " ">>]
@@ -5567,7 +5567,7 @@ request_body_invalid_json_test(_Config) ->
 request_body_not_object_test(_Config) ->
     lists:foreach(
         fun(Body) ->
-            {error, Reason} = rqm_mgmt:decode_body(Body),
+            {error, Reason} = rqm_mgmt_options:decode_body(Body),
             ?assertNotEqual(nomatch, binary:match(Reason, <<"object">>))
         end,
         [<<"[\"a\"]">>, <<"\"a\"">>, <<"42">>, <<"null">>, <<"true">>]
@@ -5578,20 +5578,20 @@ request_body_not_object_test(_Config) ->
 request_body_error_rejects_request_test(_Config) ->
     ?assertEqual(
         {error, <<"bad">>},
-        rqm_mgmt:maybe_parse_json_body(#{vhost => <<"/">>}, {error, <<"bad">>})
+        rqm_mgmt_options:maybe_parse_json_body(#{vhost => <<"/">>}, {error, <<"bad">>})
     ),
     ?assertEqual(
         {ok, #{vhost => <<"/">>}},
-        rqm_mgmt:maybe_parse_json_body(#{vhost => <<"/">>}, empty)
+        rqm_mgmt_options:maybe_parse_json_body(#{vhost => <<"/">>}, empty)
     ).
 
 %% A misspelled option must not fall back to the defaults, which would migrate
 %% the whole vhost.
 unknown_option_rejected_test(_Config) ->
-    {error, Reason} = rqm_mgmt:parse_all_options(#{}, #{<<"queue_name">> => [<<"a">>]}),
+    {error, Reason} = rqm_mgmt_options:parse_all_options(#{}, #{<<"queue_name">> => [<<"a">>]}),
     ?assertNotEqual(nomatch, binary:match(Reason, <<"queue_name">>)),
     ?assertNotEqual(nomatch, binary:match(Reason, <<"queue_names">>)),
-    {error, Reason2} = rqm_mgmt:parse_all_options(#{}, #{
+    {error, Reason2} = rqm_mgmt_options:parse_all_options(#{}, #{
         <<"batch_size">> => 1, <<"zzz">> => 1, <<"aaa">> => 2
     }),
     ?assertNotEqual(nomatch, binary:match(Reason2, <<"aaa, zzz">>)).
@@ -5599,14 +5599,16 @@ unknown_option_rejected_test(_Config) ->
 %% The HTTP API documents that a "vhost" key in the body is ignored; the vhost
 %% always comes from the URL path.
 vhost_key_ignored_test(_Config) ->
-    {ok, Opts} = rqm_mgmt:parse_all_options(#{vhost => <<"/">>}, #{<<"vhost">> => <<"other">>}),
+    {ok, Opts} = rqm_mgmt_options:parse_all_options(#{vhost => <<"/">>}, #{
+        <<"vhost">> => <<"other">>
+    }),
     ?assertEqual(<<"/">>, maps:get(vhost, Opts)).
 
 %% Every documented option is accepted together.
 every_option_accepted_test(_Config) ->
     ?assertMatch(
         {ok, _},
-        rqm_mgmt:parse_all_options(#{}, #{
+        rqm_mgmt_options:parse_all_options(#{}, #{
             <<"skip_unsuitable_queues">> => true,
             <<"batch_size">> => 2,
             <<"batch_order">> => <<"largest_first">>,
@@ -5623,14 +5625,14 @@ queue_names_non_string_rejected_test(_Config) ->
         fun(Names) ->
             ?assertMatch(
                 {error, _},
-                rqm_mgmt:parse_all_options(#{}, #{<<"queue_names">> => Names})
+                rqm_mgmt_options:parse_all_options(#{}, #{<<"queue_names">> => Names})
             )
         end,
         [[1], [null], [#{}], [[<<"a">>]], [<<"a">>, true]]
     ),
     ?assertMatch(
         {ok, #{queue_names := [<<"a">>]}},
-        rqm_mgmt:parse_all_options(#{}, #{<<"queue_names">> => [<<"a">>]})
+        rqm_mgmt_options:parse_all_options(#{}, #{<<"queue_names">> => [<<"a">>]})
     ).
 
 %% Worker outcome tests: every queue a worker takes on reports exactly one
