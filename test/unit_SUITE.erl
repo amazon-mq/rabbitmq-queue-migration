@@ -4843,7 +4843,7 @@ check_lists_checks_in_start_order_test(_Config) ->
     ok = meck:expect(rqm_checks_resources, check_memory_usage, fun() ->
         Report(check_memory_usage, {ok, sufficient})
     end),
-    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, fun() ->
+    ok = meck:expect(rqm_checks_plugin, check_plugin_ready_on_all_nodes, fun() ->
         Report(check_plugin_ready_on_all_nodes, ok)
     end),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, fun() ->
@@ -7338,10 +7338,10 @@ snapshot_in_progress_check_runs_after_cheap_steps_test(_Config) ->
     ?assertEqual({error, partitions_detected}, rqm:validate_migration(#{vhost => <<"/">>})),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), starting}]}},
-    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, NotReady),
+    ok = meck:expect(rqm_checks_plugin, check_plugin_ready_on_all_nodes, 0, NotReady),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
     ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_snapshot_not_in_progress, 0)),
-    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
+    ok = meck:expect(rqm_checks_plugin, check_plugin_ready_on_all_nodes, 0, ok),
     InProgress = {error, {snapshot_in_progress, #{snapshot_id => "snap-1"}}},
     ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, InProgress),
     ?assertEqual(InProgress, rqm:validate_migration(#{vhost => <<"/">>})),
@@ -7443,11 +7443,11 @@ plugin_not_ready_after_dry_run_refuses_start_test(_Config) ->
     mock_validation_chain(),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), initializing}]}},
     ok = meck:expect(
-        rqm_checks, check_plugin_ready_on_all_nodes, 0, meck:seq([ok, NotReady])
+        rqm_checks_plugin, check_plugin_ready_on_all_nodes, 0, meck:seq([ok, NotReady])
     ),
     ?assertEqual(NotReady, rqm:validate_migration(#{vhost => <<"/">>})),
     ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0)),
-    ?assertEqual(2, meck:num_calls(rqm_checks, check_plugin_ready_on_all_nodes, 0)).
+    ?assertEqual(2, meck:num_calls(rqm_checks_plugin, check_plugin_ready_on_all_nodes, 0)).
 
 %% While the plugin on this node is not ready, the rollback check, which
 %% reads the plugin's tables, refuses the start with the readiness error
@@ -7462,6 +7462,7 @@ start_refused_while_local_plugin_not_ready_test(_Config) ->
 %% Every check passes.
 mock_validation_chain() ->
     ok = meck:new(rqm_checks, [passthrough, no_link]),
+    ok = meck:new(rqm_checks_plugin, [passthrough, no_link]),
     ok = meck:new(rqm_checks_resources, [passthrough, no_link]),
     ok = meck:new(rqm_checks_suitability, [passthrough, no_link]),
     ok = meck:new(rqm_checks_queue_set, [passthrough, no_link]),
@@ -7478,12 +7479,12 @@ mock_validation_chain() ->
     ok = meck:expect(rqm_checks_resources, check_active_alarms, 0, ok),
     ok = meck:expect(rqm_checks_resources, check_memory_usage, 0, {ok, sufficient}),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_not_in_progress, 0, ok),
-    ok = meck:expect(rqm_checks, check_plugin_ready_on_all_nodes, 0, ok),
+    ok = meck:expect(rqm_checks_plugin, check_plugin_ready_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_snapshot_permitted_on_all_nodes, 0, ok),
     ok = meck:expect(rqm_checks_cluster, check_cluster_partitions, 0, {ok, [node()]}),
     ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) -> {ok, Opts} end).
 
-%% The plugin's state on this node, as rqm_checks:local_plugin_status/0
+%% The plugin's state on this node, as rqm_checks_plugin:local_plugin_status/0
 %% reports it.
 %% The shovel parameters in every vhost, on a cluster of this node alone with
 %% no dynamic shovel running. Each is {VHost, Name, Definition}, or
@@ -7520,8 +7521,8 @@ migration_shovel_parameter({VHost, <<"migration_", Rest/binary>> = Name}) ->
     {VHost, Name, rqm_shovel:build_definition(Src, Dest, 0, VHost)}.
 
 mock_local_plugin_status(Status) ->
-    ok = meck:new(rqm_checks, [passthrough, no_link]),
-    meck:expect(rqm_checks, local_plugin_status, 0, Status).
+    ok = meck:new(rqm_checks_plugin, [passthrough, no_link]),
+    meck:expect(rqm_checks_plugin, local_plugin_status, 0, Status).
 
 %% Holds the migration lock as a running migration does, until killed.
 hold_migration_lock() ->
@@ -7989,7 +7990,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
 %% lock is released, and the 400 lists their ids in that order (#294).
 orphans_refuse_start_through_chain_test(_Config) ->
     mock_validation_chain(),
-    ok = meck:expect(rqm_checks, local_plugin_status, 0, ready),
+    ok = meck:expect(rqm_checks_plugin, local_plugin_status, 0, ready),
     ok = meck:expect(rqm_checks, check_no_rollback_pending, fun(LockHeld) ->
         meck:passthrough([LockHeld])
     end),
@@ -11118,13 +11119,13 @@ local_readiness_reports_unavailable_test(_Config) ->
     ok = meck:expect(rabbit_nodes, list_running, fun() -> [node()] end),
     ?assertEqual(undefined, whereis(rqm_init_state)),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), unavailable}]}},
-    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    ?assertEqual(NotReady, rqm_checks_plugin:check_plugin_ready_on_all_nodes()),
     Text = rqm_checks_format:format_validation_error(NotReady),
     ?assertNotEqual(nomatch, string:find(Text, atom_to_list(node()))),
     ok = persistent_term:put(?START_FAILURE_KEY, #{started_at => 0, failed_at => 1, error => boom}),
     ?assertEqual(
         {error, {plugin_not_ready_on_nodes, [{node(), failed}]}},
-        rqm_checks:check_plugin_ready_on_all_nodes()
+        rqm_checks_plugin:check_plugin_ready_on_all_nodes()
     ),
     _ = persistent_term:erase(?START_FAILURE_KEY),
     %% So does a server that does not answer in time.
@@ -11132,10 +11133,10 @@ local_readiness_reports_unavailable_test(_Config) ->
     ok = meck:expect(rqm_init_state, status, fun() ->
         exit({timeout, {gen_server, call, [rqm_init_state, status]}})
     end),
-    ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
+    ?assertEqual(NotReady, rqm_checks_plugin:check_plugin_ready_on_all_nodes()),
     %% Other exits still propagate.
     ok = meck:expect(rqm_init_state, status, fun() -> exit(boom) end),
-    ?assertExit(boom, rqm_checks:check_plugin_ready_on_all_nodes()).
+    ?assertExit(boom, rqm_checks_plugin:check_plugin_ready_on_all_nodes()).
 
 mock_broker_booting(Booting) ->
     case lists:member(rabbit, meck:mocked()) of
