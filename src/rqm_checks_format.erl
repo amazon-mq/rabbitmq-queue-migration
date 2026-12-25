@@ -30,7 +30,7 @@ format_no_aws_credentials_error(Nodes) ->
         "plugin needs credentials, normally from the EC2 instance role, that allow the "
         "permissions in "
         "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
-        [length(Nodes), lists:join(", ", [atom_to_list(N) || N <- Nodes])]
+        [length(Nodes), rqm_util:node_list(Nodes)]
     ).
 
 -spec format_data_volume_not_found_error([{node(), rqm_snapshot:data_volume_not_found()}]) ->
@@ -73,7 +73,7 @@ format_snapshot_not_permitted_error(RefusedNodes) ->
         "The AWS credentials the plugin uses (normally the EC2 instance role) must allow "
         "ec2:DescribeVolumes, ec2:CreateSnapshot and ec2:CreateTags; "
         ?MISSING_CREATE_TAGS_HINT,
-        [length(RefusedNodes), lists:join(", ", [atom_to_list(N) || N <- RefusedNodes])]
+        [length(RefusedNodes), rqm_util:node_list(RefusedNodes)]
     ).
 
 %% @doc The migration status error for queues that, once preparation had
@@ -156,7 +156,7 @@ format_validation_error({error, {plugin_not_ready_on_nodes, BadNodes}}) ->
         "The queue migration plugin cannot confirm it is ready on ~b node(s): ~ts. "
         "On each affected node, run 'rabbitmq-plugins disable rabbitmq_queue_migration' "
         "followed by 'rabbitmq-plugins enable rabbitmq_queue_migration'.",
-        [length(BadNodes), lists:join(", ", [atom_to_list(N) || {N, _} <- BadNodes])]
+        [length(BadNodes), rqm_util:node_list([N || {N, _} <- BadNodes])]
     );
 format_validation_error({error, {no_eligible_queues, #{total := 0}}}) ->
     <<"No mirrored classic queues found in this vhost. Only durable, non-exclusive classic queues with an HA policy can be migrated.">>;
@@ -187,7 +187,7 @@ format_validation_error({error, {memory_usage_too_high, Details}}) ->
         [
             maps:get(max_allowed_percent, Details, 0),
             length(Nodes),
-            lists:join(", ", [atom_to_list(N) || {N, _} <- Nodes])
+            rqm_util:node_list([N || {N, _} <- Nodes])
         ]
     );
 format_validation_error({error, {memory_usage_unknown, Details}}) ->
@@ -195,7 +195,7 @@ format_validation_error({error, {memory_usage_unknown, Details}}) ->
     rqm_util:unicode_format(
         "Memory usage could not be read on ~b node(s): ~ts. Check that these nodes are responsive "
         "before migration.",
-        [length(Nodes), lists:join(", ", [atom_to_list(N) || {N, _} <- Nodes])]
+        [length(Nodes), rqm_util:node_list([N || {N, _} <- Nodes])]
     );
 format_validation_error({error, {insufficient_disk_space, #{reason := disk_space_unknown}}}) ->
     <<"Unable to determine free disk space on one or more cluster nodes.">>;
@@ -313,7 +313,7 @@ format_earlier_migration_work_error(#{nodes := Nodes, shovels := Shovels}) ->
         [
             rqm_util:unicode_format(
                 "migration tasks are still running, or did not answer, on ~ts", [
-                    lists:join(", ", [atom_to_list(N) || N <- Nodes])
+                    rqm_util:node_list(Nodes)
                 ]
             )
          || Nodes =/= []
