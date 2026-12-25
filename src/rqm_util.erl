@@ -178,8 +178,7 @@ format_migration_id({Timestamp, Node}) ->
 format_display_id({Timestamp, Node}, VHost) ->
     DateTime = calendar:system_time_to_universal_time(Timestamp, millisecond),
     StartedAt = datetime_text(DateTime),
-    NodeStr = atom_to_list(Node),
-    list_to_binary(io_lib:format("~s (~s) on ~s", [VHost, StartedAt, NodeStr])).
+    unicode_format("~ts (~ts) on ~ts", [VHost, StartedAt, Node]).
 
 %% @doc Return a new migration id: a millisecond timestamp and this node.
 %% The timestamp never repeats on a node while it runs, so two starts whose
