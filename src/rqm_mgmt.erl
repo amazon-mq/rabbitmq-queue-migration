@@ -487,23 +487,19 @@ rollback_end_conflict_reason(rollback_skipped, cluster_not_whole, Status) ->
         [Status]
     );
 rollback_end_conflict_reason(rollback_skipped, not_allowed, Status) ->
-    rabbit_data_coercion:to_binary(
-        io_lib:format(
-            "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
-            "or interrupted, or one an earlier plugin version left unfinished and this "
-            "version marked failed, can be marked rollback_skipped.",
-            [Status]
-        )
+    rqm_util:unicode_format(
+        "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
+        "or interrupted, or one an earlier plugin version left unfinished and this "
+        "version marked failed, can be marked rollback_skipped.",
+        [Status]
     );
 rollback_end_conflict_reason(rollback_completed, _Why, Status) ->
-    rabbit_data_coercion:to_binary(
-        io_lib:format(
-            "The migration is ~ts. Only a migration that is rollback_pending, or one "
-            "left in_progress or interrupted by a snapshot restore, or one an earlier "
-            "plugin version left unfinished and this version marked failed, can be "
-            "marked rollback_completed.",
-            [Status]
-        )
+    rqm_util:unicode_format(
+        "The migration is ~ts. Only a migration that is rollback_pending, or one "
+        "left in_progress or interrupted by a snapshot restore, or one an earlier "
+        "plugin version left unfinished and this version marked failed, can be "
+        "marked rollback_completed.",
+        [Status]
     ).
 
 %% Skipping a rollback cannot be undone safely once another migration has
@@ -555,11 +551,9 @@ failed_by_earlier_version_fix(#queue_migration{}) ->
     false.
 
 conflict_reason(Status, Required, Action) ->
-    rabbit_data_coercion:to_binary(
-        io_lib:format(
-            "The migration is ~ts. Only a migration that is ~ts can be ~ts.",
-            [Status, Required, Action]
-        )
+    rqm_util:unicode_format(
+        "The migration is ~ts. Only a migration that is ~ts can be ~ts.",
+        [Status, Required, Action]
     ).
 
 get_and_validate_vhost(ReqData) ->

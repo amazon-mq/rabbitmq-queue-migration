@@ -122,11 +122,9 @@ format_timestamp(undefined) ->
     null;
 format_timestamp(Timestamp) ->
     {{Year, Month, Day}, {Hour, Minute, Second}} = calendar:now_to_datetime(Timestamp),
-    list_to_binary(
-        io_lib:format(
-            "~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w",
-            [Year, Month, Day, Hour, Minute, Second]
-        )
+    rqm_util:unicode_format(
+        "~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w",
+        [Year, Month, Day, Hour, Minute, Second]
     ).
 
 undefined_to_null(undefined) ->
