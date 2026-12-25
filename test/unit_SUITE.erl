@@ -2334,7 +2334,7 @@ snapshot_other_error_reports_code_without_hint_test(_Config) ->
 snapshot_failure_message(Code, Message) ->
     mock_ebs_instance(ec2_error_response(Code, Message)),
     {error, Error} = rqm_snapshot:create_snapshot(<<"/">>),
-    rqm:format_migration_error(throw, {error, {migration_preparation, Error}}).
+    rqm_migration_error:format_migration_error(throw, {error, {migration_preparation, Error}}).
 
 %% The instance has a root volume and the RabbitMQ data volume, listed root
 %% first. The CreateSnapshot request must target the data volume and carry the
@@ -2442,7 +2442,7 @@ migration_error_with_non_latin1_queue_name_test(_Config) ->
             ?assertEqual(
                 <<"Migration failed: 1 error(s), 0 aborted. No rollback needed. First error: ",
                     Name/binary, " - timeout">>,
-                rqm:format_migration_error(
+                rqm_migration_error:format_migration_error(
                     throw, {migration_failed_no_rollback, {errors, [{error, Queue, timeout}]}}
                 )
             ),
@@ -2450,7 +2450,7 @@ migration_error_with_non_latin1_queue_name_test(_Config) ->
             ?assertEqual(
                 <<"Migration failed: 1 error(s), 0 aborted. Rollback pending. First error: ",
                     Name/binary, " - timeout">>,
-                rqm:format_migration_error(
+                rqm_migration_error:format_migration_error(
                     error,
                     {migration_failed_rollback_pending,
                         {errors, [{error, Queue, {exit, timeout, []}}]}}
@@ -5833,7 +5833,9 @@ queue_failed_as_budget_ends_keeps_its_error_test(_Config) ->
     ?assertEqual([{error, Resource, <<"error: boom">>}], Reported),
     ?assertEqual(
         <<"Migration failed: 1 error(s), 0 aborted. Rollback pending. First error: q - error: boom">>,
-        rqm:format_migration_error(error, {migration_failed_rollback_pending, {errors, Reported}})
+        rqm_migration_error:format_migration_error(
+            error, {migration_failed_rollback_pending, {errors, Reported}}
+        )
     ),
     ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
     ?assertEqual(
@@ -10864,7 +10866,7 @@ end_migration_resumes_through_guard_test(_Config) ->
 
 %% A failed dispatch is named as such, with its cause; the node still runs.
 dispatch_failed_error_text_test(_Config) ->
-    Text = rqm:format_migration_error(
+    Text = rqm_migration_error:format_migration_error(
         error, {node_lost, 'rabbit@b', {dispatch_failed, 'rabbit@b', {error, boom}}}
     ),
     ?assertMatch(
@@ -10873,7 +10875,9 @@ dispatch_failed_error_text_test(_Config) ->
     ?assertNotEqual(nomatch, binary:match(Text, <<"check every queue before starting again">>)).
 
 node_lost_error_text_test(_Config) ->
-    Text = rqm:format_migration_error(error, {node_lost, 'rabbit@b', {node_down, 'rabbit@b'}}),
+    Text = rqm_migration_error:format_migration_error(
+        error, {node_lost, 'rabbit@b', {node_down, 'rabbit@b'}}
+    ),
     ?assertMatch(<<"Node rabbit@b was lost during the migration.", _/binary>>, Text),
     ?assertNotEqual(nomatch, binary:match(Text, <<"check every queue before starting again">>)).
 
