@@ -55,6 +55,7 @@
     unicode_format/2,
     term_text/1,
     reason_text/1,
+    node_list/1,
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
     close_local_client_connections/0,
@@ -273,6 +274,11 @@ reason_text(Reason) when is_binary(Reason) ->
     Reason;
 reason_text(Reason) ->
     term_text(Reason).
+
+%% @doc Node names as text, separated by ", ".
+-spec node_list([node()]) -> unicode:chardata().
+node_list(Nodes) ->
+    lists:join(", ", [atom_to_list(N) || N <- Nodes]).
 
 %% =============================================================================
 %% Listener management functions for EBS snapshot preparation
