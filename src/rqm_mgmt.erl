@@ -407,7 +407,7 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     StatusBin =:= <<"rollback_completed">>; StatusBin =:= <<"rollback_skipped">>
                 ->
                     To = binary_to_existing_atom(StatusBin),
-                    case rqm:end_rollback(MigrationId, To) of
+                    case rqm_rollback:end_rollback(MigrationId, To) of
                         {ok, Change, Migration} ->
                             log_rollback_skipped(To, Change, Migration, Context),
                             Json = rabbit_json:encode(#{
