@@ -22,10 +22,7 @@
 %% Exported for testing
 -ifdef(TEST).
 -export([
-    format_queue_checks/1,
-    format_readiness/1,
     start_validated_migration/3,
-    compatibility_check_scope/1,
     requires_admin/2,
     accept_status_update/3
 ]).
@@ -240,11 +237,6 @@ requires_admin(EndpointType, Method) when
 requires_admin(_EndpointType, _Method) ->
     true.
 
-bad_request(ErrorJson, ReqData, {EndpointType, Context}) ->
-    ReqData2 = cowboy_req:set_resp_body(ErrorJson, ReqData),
-    ReqData3 = cowboy_req:reply(400, #{<<"content-type">> => <<"application/json">>}, ReqData2),
-    {stop, ReqData3, {EndpointType, Context}}.
-
 accept_content(ReqData, Context) ->
     accept_content(get_and_validate_vhost(ReqData), ReqData, Context).
 
@@ -253,14 +245,14 @@ accept_content({false, _VHost}, ReqData, ContextArg) ->
         error => bad_request,
         reason => <<"invalid virtual host argument">>
     }),
-    bad_request(ErrorJson, ReqData, ContextArg);
+    rqm_mgmt_reply:bad_request(ErrorJson, ReqData, ContextArg);
 accept_content({true, VHost}, ReqData, ContextArg) ->
     do_accept_content(VHost, ReqData, ContextArg).
 
 do_accept_content(VHost, ReqData, {check, Context}) ->
-    accept_compatibility_check(VHost, ReqData, {check, Context});
+    rqm_mgmt_check:accept_compatibility_check(VHost, ReqData, {check, Context});
 do_accept_content(_VHost, ReqData, {check_all_vhosts, Context}) ->
-    do_accept_compatibility_check(all_vhosts, ReqData, {check_all_vhosts, Context});
+    rqm_mgmt_check:do_accept_compatibility_check(all_vhosts, ReqData, {check_all_vhosts, Context});
 do_accept_content(VHost, ReqData, {start, Context}) ->
     accept_migration_start(VHost, ReqData, {start, Context});
 do_accept_content(VHost, ReqData, {start_vhost, Context}) ->
@@ -279,7 +271,7 @@ accept_migration_start(VHost, ReqData, {EndpointType, Context} = ContextArg) ->
             start_validated_migration(Opts0, ReqData, {EndpointType, Context});
         {error, Reason} ->
             ErrorJson = rabbit_json:encode(#{error => bad_request, reason => Reason}),
-            bad_request(ErrorJson, ReqData, ContextArg)
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, ContextArg)
     end.
 
 start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
@@ -301,13 +293,13 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                     maps:get(problematic_queues, Details, [])
                 )
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {queue_leaders_imbalanced, _}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error)
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {insufficient_disk_space, #{reason := Reason}}} = Error when
             Reason =:= disk_space_unknown; Reason =:= queue_size_unknown
         ->
@@ -315,7 +307,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error)
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {insufficient_disk_space, Details}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -323,7 +315,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 required_free_mb => maps:get(required_free_mb, Details, 0),
                 available_for_migration_mb => maps:get(available_for_migration_mb, Details, 0)
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {no_eligible_queues, Details}} = Error ->
             TotalQueues = maps:get(total, Details, 0),
             UnsuitableQueues = maps:get(unsuitable, Details, 0),
@@ -334,14 +326,14 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 total_queues => TotalQueues,
                 unsuitable_queues => UnsuitableQueues
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {no_matching_queues, #{specified := Specified}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error),
                 queue_names => Specified
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error,
             {unsuitable_named_queues, #{
                 specified := Specified, unsuitable := Count, not_found := NotFound
@@ -354,14 +346,14 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsuitable_queues => Count,
                 not_found => NotFound
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {unsynchronized_queues, QueueNames}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error),
                 unsynchronized_queues => [rqm_mgmt_json:json_text(Name) || Name <- QueueNames]
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {rollback_pending, Pending}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -371,7 +363,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                  || {Id, _VHost, _HasSnapshots} <- Pending
                 ]
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {orphaned_in_progress, Orphaned}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -381,7 +373,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                  || {Id, _VHost, _HasSnapshots} <- Orphaned
                 ]
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {earlier_migration_work, #{nodes := Nodes, shovels := Shovels}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -389,7 +381,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 nodes_with_migration_work => Nodes,
                 migration_shovels => [#{vhost => VHost, name => Name} || {VHost, Name} <- Shovels]
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
@@ -397,13 +389,13 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 queue_count => QueueCount,
                 max_queues => MaxQueues
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context});
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, _} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error)
             }),
-            bad_request(ErrorJson, ReqData, {EndpointType, Context})
+            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context})
     end.
 
 accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
@@ -426,10 +418,10 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                             ReqData3 = cowboy_req:set_resp_body(Json, ReqData2),
                             {true, ReqData3, {EndpointType, Context}};
                         {error, not_found} ->
-                            not_found_reply(ReqData2, {EndpointType, Context});
+                            rqm_mgmt_reply:not_found_reply(ReqData2, {EndpointType, Context});
                         {error, {conflict, Status, Why}} ->
                             Reason = rollback_end_conflict_reason(To, Why, Status),
-                            conflict_reply(
+                            rqm_mgmt_reply:conflict_reply(
                                 Reason,
                                 MigrationIdUrlEncoded,
                                 Status,
@@ -439,19 +431,19 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     end;
                 {error, _} ->
                     ErrorJson = rabbit_json:encode(#{error => <<"Invalid JSON">>}),
-                    bad_request(ErrorJson, ReqData2, {EndpointType, Context});
+                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context});
                 {ok, #{<<"status">> := _}} ->
                     ErrorJson = rabbit_json:encode(#{
                         error =>
                             <<"The only statuses that can be set are 'rollback_completed' and 'rollback_skipped'">>
                     }),
-                    bad_request(ErrorJson, ReqData2, {EndpointType, Context});
+                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context});
                 {ok, _} ->
                     ErrorJson = rabbit_json:encode(#{error => <<"Missing 'status' field">>}),
-                    bad_request(ErrorJson, ReqData2, {EndpointType, Context})
+                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context})
             end;
         error ->
-            not_found_reply(ReqData, {EndpointType, Context})
+            rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context})
     end.
 
 accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
@@ -466,15 +458,15 @@ accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
                     ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
                     {true, ReqData2, {EndpointType, Context}};
                 {error, not_found} ->
-                    not_found_reply(ReqData, {EndpointType, Context});
+                    rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context});
                 {error, {conflict, Status}} ->
                     Reason = conflict_reason(Status, in_progress, "interrupted"),
-                    conflict_reply(
+                    rqm_mgmt_reply:conflict_reply(
                         Reason, MigrationIdUrlEncoded, Status, ReqData, {EndpointType, Context}
                     )
             end;
         error ->
-            not_found_reply(ReqData, {EndpointType, Context})
+            rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context})
     end.
 
 rollback_end_conflict_reason(To, running, _Status) ->
@@ -569,115 +561,6 @@ conflict_reason(Status, Required, Action) ->
             [Status, Required, Action]
         )
     ).
-
-conflict_reply(Reason, MigrationIdUrlEncoded, Status, ReqData, State) ->
-    ErrorJson = rabbit_json:encode(#{
-        error => conflict,
-        reason => Reason,
-        migration_id => MigrationIdUrlEncoded,
-        status => Status
-    }),
-    ReqData2 = cowboy_req:set_resp_body(ErrorJson, ReqData),
-    ReqData3 = cowboy_req:reply(409, #{<<"content-type">> => <<"application/json">>}, ReqData2),
-    {stop, ReqData3, State}.
-
-not_found_reply(ReqData, State) ->
-    ErrorJson = rabbit_json:encode(#{error => <<"Migration not found">>}),
-    ReqData2 = cowboy_req:set_resp_body(ErrorJson, ReqData),
-    ReqData3 = cowboy_req:reply(404, #{<<"content-type">> => <<"application/json">>}, ReqData2),
-    {stop, ReqData3, State}.
-
-%%--------------------------------------------------------------------
-%% Compatibility check handlers
-%%--------------------------------------------------------------------
-
-%% /check/all checks every vhost, unless a vhost is named all: then it checks
-%% that vhost, as /check/:vhost does for any other name. /check-all-vhosts
-%% always checks every vhost.
-accept_compatibility_check(VHost, ReqData, ContextArg) when is_binary(VHost) ->
-    do_accept_compatibility_check(compatibility_check_scope(VHost), ReqData, ContextArg).
-
-compatibility_check_scope(<<"all">> = VHost) ->
-    case rabbit_vhost:exists(VHost) of
-        true -> VHost;
-        false -> all_vhosts
-    end;
-compatibility_check_scope(VHost) ->
-    VHost.
-
-do_accept_compatibility_check(VHost, ReqData, {EndpointType, Context} = ContextArg) ->
-    % Parse the same options as the start endpoints so the compatibility check
-    % passes or fails exactly as the actual migration would (for example,
-    % allow_message_ttl must be honored identically).
-    case rqm_mgmt_options:parse_options_from_body(ReqData) of
-        {ok, OptsMap} ->
-            run_compatibility_check(VHost, OptsMap, ReqData, {EndpointType, Context});
-        {error, Reason} ->
-            ErrorJson = rabbit_json:encode(#{error => bad_request, reason => Reason}),
-            bad_request(ErrorJson, ReqData, ContextArg)
-    end.
-
-run_compatibility_check(all_vhosts, OptsMap, ReqData, {EndpointType, Context}) ->
-    AllVhosts = rabbit_vhost:list(),
-    ClusterResults = rqm_checks:cluster_check_results(),
-    Results = [
-        format_readiness(rqm_compat_checker:check_migration_readiness(VH, OptsMap, ClusterResults))
-     || VH <- AllVhosts
-    ],
-    Json = rabbit_json:encode(#{vhost => <<"all">>, vhost_results => Results}),
-    {true, cowboy_req:set_resp_body(Json, ReqData), {EndpointType, Context}};
-run_compatibility_check(VHost, OptsMap, ReqData, {EndpointType, Context}) ->
-    Result = rqm_compat_checker:check_migration_readiness(VHost, OptsMap),
-    Json = rabbit_json:encode(format_readiness(Result)),
-    {true, cowboy_req:set_resp_body(Json, ReqData), {EndpointType, Context}}.
-
-format_readiness(#{
-    vhost := VHost,
-    overall_ready := Ready,
-    skip_unsuitable_queues := Skip,
-    system_checks := SysChecks,
-    queue_checks := QueueChecks
-}) ->
-    #{
-        vhost => rqm_mgmt_json:json_text(VHost),
-        overall_ready => Ready,
-        skip_unsuitable_queues => Skip,
-        system_checks => format_system_checks(SysChecks),
-        queue_checks => format_queue_checks(QueueChecks)
-    }.
-
-format_system_checks(#{all_passed := AllPassed, checks := Checks}) ->
-    #{all_passed => AllPassed, checks => Checks}.
-
-format_queue_checks(#{summary := Summary, results := []}) ->
-    #{summary => Summary, results => []};
-format_queue_checks(#{summary := Summary, results := Results}) ->
-    Sorted = lists:sort(fun({A, _}, {B, _}) -> queue_sort_key(A) =< queue_sort_key(B) end, Results),
-    #{summary => Summary, results => [format_queue_result(R) || R <- Sorted]}.
-
-queue_sort_key(#resource{virtual_host = VHost, name = Name}) -> {VHost, Name}.
-
-format_queue_result({#resource{name = Name, virtual_host = VHost}, {compatible, _}}) ->
-    #{
-        name => rqm_mgmt_json:json_text(Name),
-        vhost => rqm_mgmt_json:json_text(VHost),
-        compatible => true,
-        issues => []
-    };
-format_queue_result({#resource{name = Name, virtual_host = VHost}, {unsuitable, Issues}}) ->
-    #{
-        name => rqm_mgmt_json:json_text(Name),
-        vhost => rqm_mgmt_json:json_text(VHost),
-        compatible => false,
-        issues => [format_issue(I) || I <- Issues]
-    }.
-
-format_issue({exclusive, Reason}) ->
-    #{type => <<"exclusive">>, reason => list_to_binary(Reason)};
-format_issue({Type, Reason}) when is_atom(Type), is_list(Reason) ->
-    #{type => atom_to_binary(Type, utf8), reason => list_to_binary(Reason)};
-format_issue({unsupported_argument, ArgName, Reason}) ->
-    #{type => <<"unsupported_argument">>, argument => ArgName, reason => list_to_binary(Reason)}.
 
 get_and_validate_vhost(ReqData) ->
     VHost1 =

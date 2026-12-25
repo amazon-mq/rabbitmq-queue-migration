@@ -22,6 +22,8 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
 | `rqm_mgmt_options.erl` | HTTP API options | The request body of a start or check, and the migration options it gives |
+| `rqm_mgmt_check.erl` | Compatibility check | The `/check` endpoints |
+| `rqm_mgmt_reply.erl` | HTTP API error replies | The 400, 409 and 404 replies |
 | `rqm_util.erl` | Utilities | URL-safe base64 encoding for migration IDs, HA policy checking |
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
@@ -325,10 +327,18 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 ### `rqm_mgmt.erl` (HTTP API)
 
 **Endpoints:**
-- `accept_migration_start/2` - Handle POST /api/queue-migration/start
-- `accept_compatibility_check/2` - Handle POST /api/queue-migration/check/:vhost
+- `accept_migration_start/3` - Handle POST /api/queue-migration/start
 - `accept_interrupt/3` - Handle POST /api/queue-migration/interrupt/:migration_id
 - `to_json/2` - Format responses for status endpoints
+
+### `rqm_mgmt_check.erl` (Compatibility Check)
+
+- `accept_compatibility_check/3` - Handle POST /api/queue-migration/check/:vhost; `/check/all` checks every vhost, unless a vhost is named `all`
+- `do_accept_compatibility_check/3` - Run the check for one vhost, or for every vhost (`all_vhosts`, also POST /api/queue-migration/check-all-vhosts), with the start endpoints' option parsing
+
+### `rqm_mgmt_reply.erl` (HTTP API Error Replies)
+
+- `bad_request/3`, `conflict_reply/5`, `not_found_reply/2` - The 400, 409 and 404 replies
 
 ### `rqm_mgmt_json.erl` (HTTP API JSON)
 
