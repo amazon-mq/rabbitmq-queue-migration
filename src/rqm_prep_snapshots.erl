@@ -8,12 +8,12 @@
 %% (#298, #335).
 %%
 %% No queue work of a migration starts before its coordinator records every
-%% node's snapshot in the migration record (rqm:store_snapshot_information/2).
-%% Until then, nothing can be rolled back to the snapshots, so they are
-%% deleted. One that cannot be deleted, or that cleanup_snapshots_on_success
-%% keeps, is added to the record tagged `preparation', so that the status
-%% lists it and an operator can delete it by hand. Such an entry is not one a
-%% rollback restores from.
+%% node's snapshot in the migration record
+%% (rqm_coordinator:store_snapshot_information/2). Until then, nothing can be
+%% rolled back to the snapshots, so they are deleted. One that cannot be
+%% deleted, or that cleanup_snapshots_on_success keeps, is added to the record
+%% tagged `preparation', so that the status lists it and an operator can delete
+%% it by hand. Such an entry is not one a rollback restores from.
 %%
 %% A node that restarts loses its listener guard, and with it the snapshot
 %% the guard held. So preparation also notes the snapshot in a file in the
