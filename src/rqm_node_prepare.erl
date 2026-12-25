@@ -28,7 +28,8 @@
 ]).
 -endif.
 
-%% Called on each node that prepared late, by rqm:resume_late_preparation_listeners/1.
+%% Called on each node that prepared late, by
+%% rqm_prepare:resume_late_preparation_listeners/1.
 -spec resume_preparation_listeners(map()) -> {ok, map()}.
 %% If the listener guard resumes, or has resumed, this suspension, since the
 %% failed migration told it so, it is left to the guard: a second resume here
@@ -52,7 +53,8 @@ resume_preparation_listeners(PreparationState) ->
             restore_connection_listeners(ConnectionPreparationState)
     end.
 
-%% Called on each node that prepared, by rqm:clean_up_preparation_snapshots/1.
+%% Called on each node that prepared, by
+%% rqm_prepare:clean_up_preparation_snapshots/1.
 %% Returns kept if the snapshot is kept. The node's listener guard may have
 %% handled the snapshot already, as when the failed migration told it so.
 -spec clean_up_preparation_snapshot(map()) -> ok | kept.

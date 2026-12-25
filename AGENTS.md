@@ -26,6 +26,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_rollback.erl` | Ending a rollback | The rule for marking a migration `rollback_completed` or `rollback_skipped` |
 | `rqm_node_prepare.erl` | Node preparation and restore | Each node's part of a migration's preparation (listeners suspended, client connections closed, node quiesced, snapshot taken) and of its restore |
 | `rqm_worker.erl` | Queue workers | Each node's queue work: selecting its queues, starting each in the worker pool, and running each queue's migration in a child within its time budget |
+| `rqm_prepare.erl` | Coordinating preparation and restore | Dispatches each node's preparation and collects the results, cleans up after a failed preparation, and dispatches and waits for each node's restore |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -313,6 +314,12 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_prepare.erl` (Coordinating Preparation and Restore)
+
+- `pre_migration_preparation/4` - Dispatch every node's preparation through the node watch and collect the results; after a failed preparation, clean up the snapshots taken and resume the listeners of nodes that prepared late
+- `post_migration_restore/4` - Dispatch every node's restore through the node watch and wait for it, bounded by `RESTORE_WAIT_MS`
+- `end_migration_on_nodes/2` - Tell each node's listener guard that the migration has ended (`rqm_listener_guard:coordinator_done/2`), saying whether queue work may have started
 
 ### `rqm_worker.erl` (Queue Workers)
 
