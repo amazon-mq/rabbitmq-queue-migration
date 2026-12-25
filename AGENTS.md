@@ -381,11 +381,11 @@ The coordinator runs these on every node, as remote calls and dispatches.
 ### `rqm_db.erl` (State Management)
 
 **Key Functions:**
-- `create_migration/3` - Initialize migration record
+- `create_migration/6` - Initialize migration record
 - `update_migration_with_queues/3` - Update migration with queue list
 - `update_migration_status/2` - Update migration status
 - `update_migration_skipped_count/1` - Update skipped queue count
-- `create_queue_status/3` - Create queue status record
+- `create_queue_status/2` - Create queue status record
 - `create_skipped_queue_status/3` - Create skipped queue record
 - `update_queue_status_*` - Various queue status updates
 - `get_all_migrations/0` - Get all migrations
