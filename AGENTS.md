@@ -25,6 +25,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_config.erl` | Configuration management | Dynamic configuration calculation, safety limits, worker pool sizing |
 | `rqm_checks.erl` | Pre-migration validation | Comprehensive system readiness checks, resource validation |
 | `rqm_checks_format.erl` | Check failure reasons | The readable reasons for failed checks |
+| `rqm_checks_cluster.erl` | Cluster checks | Shovel plugin, Khepri, relaxed checks setting, snapshots, partitions and running nodes |
 | `rqm_compat_checker.erl` | Queue compatibility analysis | Individual queue eligibility assessment |
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
@@ -337,18 +338,12 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 ### `rqm_checks.erl` (Validation)
 
 **System Checks:**
-- `check_shovel_plugin/0` - Verify shovel plugin enabled, and (with one 5-second RPC to every running node) that its dynamic shovel supervisor runs on each (#136)
-- `check_khepri_disabled/0` - Verify Khepri not enabled
 - `check_no_rollback_pending/0` - Verify no earlier migration is `rollback_pending`; the error lists every one as `{Id, VHost}`, most recent first
-- `check_relaxed_checks_setting/0` - Verify `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled
 - `check_leader_balance/2` - Verify queue leaders balanced (signature: `(VHost, QueueNames)`)
 - `check_disk_space/3` - Verify sufficient disk space (signature: `(VHost, QueueNames, UnsuitableQueues)`)
 - `check_active_alarms/0` - Check for memory/disk alarms
 - `check_memory_usage/0` - Verify memory usage acceptable
-- `check_snapshot_not_in_progress/0` - Verify no snapshot of any running node's data volume is in progress
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin reports `ready` on every running node
-- `check_cluster_partitions/0` - Verify no network partitions
-- `check_snapshot_permitted_on_all_nodes/0` - In `ebs` mode, fail if EC2 refuses a running node's `DescribeVolumes`, or a `CreateSnapshot` DryRun of its tagged snapshot request, with `UnauthorizedOperation`, if a node has no AWS credentials (`no_aws_credentials_on_nodes`), or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); reported in that order, the others logged
 
 **Queue Checks:**
 - `check_queue_synchronization/1` - Verify mirrored queues synchronized
@@ -455,10 +450,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `format_iso8601_utc/0` - Format current time as ISO8601 UTC string
 
 ### `rqm_checks.erl`
-- `check_shovel_plugin/0` - Validate rabbitmq_shovel plugin is enabled, and its dynamic shovel supervisor runs on every running node
-- `check_khepri_disabled/0` - Validate Khepri database is disabled
 - `check_no_rollback_pending/0` - Refuse a start while any migration is `rollback_pending`
-- `check_relaxed_checks_setting/0` - Validate quorum queue configuration
 - `migration_queues/2` - The queues a migration would move, `(VHost, QueueNames)`; every queue-level check below uses this set
 - `vhost_queues/1` - The vhost's classic queues, read once; `/check` reads them once per vhost and passes them, as `VHostQueues`, to every check it runs, so its rows and system checks see the same queues (#278)
 - `select_migration_queues/2` - `migration_queues/2` over a given `VHostQueues` list
@@ -473,11 +465,18 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `check_disk_space/3` - Disk space estimation and validation (signature: `(VHost, QueueNames, UnsuitableQueues)`); required free = total queue data x peak multiplier + min disk space buffer
 - `check_active_alarms/0` - Check for active RabbitMQ alarms
 - `check_memory_usage/0` - Validate memory usage is within limits
-- `check_snapshot_not_in_progress/0` - Run `rqm_snapshot:check_no_snapshots_in_progress/0` on every running node; the first node with a snapshot in progress is reported, with `node` added to its details
-- `check_snapshot_permitted_on_all_nodes/0` - Run `rqm_snapshot:check_snapshot_permitted/0` on every running node
 - `check_plugin_ready_on_all_nodes/0` - Verify the queue migration plugin is `ready` on every running cluster node
-- `check_cluster_partitions/0` - Verify no cluster partitions and all nodes up
 - `check_system_migration_readiness/2` - Every check a start runs, in the same order, as `/check` results; with skip mode the disk and queue count checks leave out skipped queues; `/5` takes the `queue_check_results/3` results and the `VHostQueues` they came from
+
+### `rqm_checks_cluster.erl` (Cluster Checks)
+
+- `check_shovel_plugin/0` - Verify shovel plugin enabled, and (with one 5-second RPC to every running node) that its dynamic shovel supervisor runs on each (#136)
+- `shovel_supervisor_status/0` - On this node, `not_enabled` without the shovel plugin, else whether its dynamic shovel supervisor is `running` or `stopped`; `check_shovel_plugin/0` calls it on every running node
+- `check_khepri_disabled/0` - Verify Khepri not enabled
+- `check_relaxed_checks_setting/0` - Verify `quorum_queue.property_equivalence.relaxed_checks_on_redeclaration` is enabled
+- `check_snapshot_not_in_progress/0` - Verify no snapshot of any running node's data volume is in progress: runs `rqm_snapshot:check_no_snapshots_in_progress/0` on every running node; the first node with a snapshot in progress is reported, with `node` added to its details
+- `check_cluster_partitions/0` - Verify no cluster partitions, and every member node running and booted; returns the running nodes
+- `check_snapshot_permitted_on_all_nodes/0` - Runs `rqm_snapshot:check_snapshot_permitted/0` on every running node. In `ebs` mode, fail if EC2 refuses a running node's `DescribeVolumes`, or a `CreateSnapshot` DryRun of its tagged snapshot request, with `UnauthorizedOperation`, if a node has no AWS credentials (`no_aws_credentials_on_nodes`), or if no attached volume, or more than one, has a node's `ebs_volume_device` (`data_volume_not_found_on_nodes`); reported in that order, the others logged
 
 ### `rqm_checks_format.erl`
 - `format_validation_error/1` - The readable reason for a failed check, shared by the start endpoint's 400 and `/check`

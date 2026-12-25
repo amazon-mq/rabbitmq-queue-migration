@@ -260,13 +260,13 @@ message_ttl_opts(false, OptsMap) ->
     {false, maps:get(tolerance, OptsMap, undefined)}.
 
 pre_migration_validation(shovel_plugin, Opts) ->
-    handle_check_shovel_plugin(rqm_checks:check_shovel_plugin(), Opts);
+    handle_check_shovel_plugin(rqm_checks_cluster:check_shovel_plugin(), Opts);
 pre_migration_validation(khepri_disabled, Opts) ->
-    handle_check_khepri_disabled(rqm_checks:check_khepri_disabled(), Opts);
+    handle_check_khepri_disabled(rqm_checks_cluster:check_khepri_disabled(), Opts);
 pre_migration_validation(no_rollback_pending, #migration_opts{lock_held = LockHeld} = Opts) ->
     handle_check_no_rollback_pending(rqm_checks:check_no_rollback_pending(LockHeld), Opts);
 pre_migration_validation(relaxed_checks_setting, Opts) ->
-    handle_check_relaxed_checks_setting(rqm_checks:check_relaxed_checks_setting(), Opts);
+    handle_check_relaxed_checks_setting(rqm_checks_cluster:check_relaxed_checks_setting(), Opts);
 pre_migration_validation(
     balanced_queue_leaders, #migration_opts{vhost = VHost, queue_names = QueueNames} = Opts
 ) ->
@@ -313,7 +313,7 @@ pre_migration_validation(plugin_ready_on_all_nodes, Opts) ->
         rqm_checks:check_plugin_ready_on_all_nodes(), Opts
     );
 pre_migration_validation(cluster_partitions, Opts) ->
-    handle_check_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts).
+    handle_check_cluster_partitions(rqm_checks_cluster:check_cluster_partitions(), Opts).
 
 handle_check_shovel_plugin(ok, Opts) ->
     pre_migration_validation(khepri_disabled, Opts);
@@ -459,7 +459,7 @@ handle_check_plugin_ready_on_all_nodes(
 %% start that every other step accepts (#124, #235).
 handle_check_snapshot_not_in_progress(ok, Nodes, Opts) ->
     handle_check_snapshot_permitted(
-        rqm_checks:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
+        rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(), Nodes, Opts
     );
 handle_check_snapshot_not_in_progress(
     {error, {snapshot_in_progress, Details}}, _Nodes, _Opts
@@ -474,7 +474,7 @@ handle_check_snapshot_not_in_progress(
     {error, {snapshot_in_progress, Details}}.
 
 handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
-    handle_recheck_cluster_partitions(rqm_checks:check_cluster_partitions(), Opts);
+    handle_recheck_cluster_partitions(rqm_checks_cluster:check_cluster_partitions(), Opts);
 handle_check_snapshot_permitted(
     {error, {snapshot_not_permitted_on_nodes, RefusedNodes}} = Error, _Nodes, _Opts
 ) ->
@@ -523,7 +523,7 @@ handle_check_cluster_partitions({error, partitions_detected}, _Opts) ->
 
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
     handle_check_snapshot_not_in_progress(
-        rqm_checks:check_snapshot_not_in_progress(), Nodes, Opts
+        rqm_checks_cluster:check_snapshot_not_in_progress(), Nodes, Opts
     );
 handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
     ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_too_many_queues_error(Details)]),
