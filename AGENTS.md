@@ -21,6 +21,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
 | `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
 | `rqm_allocation.erl` | Batch allocation | Each node's share of a batch, capped at the queues it leads and kept balanced for the leader balance check |
+| `rqm_validation.erl` | Validation chain | The migration options a start runs with, and every check it runs, in order |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -316,6 +317,11 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_validation.erl` (Validation Chain)
+
+- `build_migration_opts/2` - The `migration_opts` record for a mode (`migration` or `validation_only`) and a start's options map, with the defaults; `allow_message_ttl` forces the tolerance to 100
+- `pre_migration_validation/2` - Run the chain from a step: each `handle_check_*` handler returns an error for a failed check, or calls the next step; the chain's order and rules are in [VALIDATION_CHAIN.md](docs/VALIDATION_CHAIN.md)
 
 ### `rqm_allocation.erl` (Batch Allocation)
 
