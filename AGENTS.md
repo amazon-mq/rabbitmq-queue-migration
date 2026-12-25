@@ -25,6 +25,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_phases.erl` | Queue migration phases | The two phases of a queue's migration: destination declared, bindings copied, messages shovelled and verified, source deleted |
 | `rqm_rollback.erl` | Ending a rollback | The rule for marking a migration `rollback_completed` or `rollback_skipped` |
 | `rqm_node_prepare.erl` | Node preparation and restore | Each node's part of a migration's preparation (listeners suspended, client connections closed, node quiesced, snapshot taken) and of its restore |
+| `rqm_worker.erl` | Queue workers | Each node's queue work: selecting its queues, starting each in the worker pool, and running each queue's migration in a child within its time budget |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -303,7 +304,6 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
 - `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `rqm_rollback:end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`, so callers wait for `rqm_init_state:status()` to return `ready` first
-- `start_migration_on_node/5` - Distributed migration execution
 
 **Key Internal Functions:**
 - `mcq_qq_migration/3` - Core two-phase migration logic
@@ -313,6 +313,11 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_worker.erl` (Queue Workers)
+
+- `start_migration_on_node/5` - Distributed migration execution: the coordinator dispatches it on each node through the node watch; counted as this node's migration work, it reports the node's queues to the count gatherer and starts each in the worker pool, and does not start if this node knows the coordinator is lost (#285)
+- `clear_migration_shovels/1` - Clear a queue's migration shovels, in a short-lived process of its own; a clear that takes too long is left to finish
 
 ### `rqm_node_prepare.erl` (Node Preparation and Restore)
 
