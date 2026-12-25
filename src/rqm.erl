@@ -3293,7 +3293,7 @@ qstr(Q) when ?is_amqqueue(Q) ->
 get_rollback_pending_migration_json() ->
     case rqm_db:get_rollback_pending_migration() of
         {ok, Migration} ->
-            rabbit_json:encode(rqm_mgmt:migration_to_json_detail(Migration));
+            rabbit_json:encode(rqm_mgmt_json:migration_to_json_detail(Migration));
         {error, not_found} ->
             {error, not_found}
     end.
