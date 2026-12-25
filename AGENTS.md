@@ -18,6 +18,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_app.erl` | Application entry point | Worker pool setup, schema initialization, configuration validation |
 | `rqm.erl` | Core migration engine | Two-phase migration logic, distributed coordination, rollback handling |
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
+| `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -313,6 +314,11 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_migration_error.erl` (Migration Errors)
+
+- `format_migration_error/2` - The error stored in a failed migration's record, from the class and reason the migration raised: counts and the first queue error for a failed run, the reason for a failed preparation, the queues over their quorum queue's length limit, the error code (not the AWS message) for a failed snapshot, and the node for a lost one
+- `format_migration_id/1` - The migration id's timestamp, as the engine's log lines show it
 
 ### `rqm_db.erl` (State Management)
 
