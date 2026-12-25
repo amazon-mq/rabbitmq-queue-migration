@@ -20,9 +20,6 @@
 -include("rqm.hrl").
 -include("rqm_checks.hrl").
 
-%% How many queue names a refusal lists before it counts the rest.
--define(MAX_LISTED_QUEUES, 20).
-
 -spec format_no_aws_credentials_error([node()]) -> binary().
 format_no_aws_credentials_error(Nodes) ->
     rqm_util:unicode_format(
@@ -86,7 +83,7 @@ format_over_quorum_length_limit_error(Over, Unknown) ->
         [
             rqm_util:unicode_format(
                 "~b queue(s) hold more messages than their quorum queue's length limit: ~ts",
-                [length(Over), format_capped_queue_list(Over)]
+                [length(Over), rqm_util:capped_queue_list(Over)]
             )
          || Over =/= []
         ] ++
@@ -94,7 +91,7 @@ format_over_quorum_length_limit_error(Over, Unknown) ->
                 rqm_util:unicode_format(
                     "~b queue(s) with a quorum queue length limit did not report their "
                     "message count: ~ts",
-                    [length(Unknown), format_capped_queue_list(Unknown)]
+                    [length(Unknown), rqm_util:capped_queue_list(Unknown)]
                 )
              || Unknown =/= []
             ],
@@ -237,7 +234,7 @@ format_validation_error(
         [
             rqm_util:unicode_format(
                 "~b queue(s) did not report their size within ~b seconds: ~ts",
-                [length(TimedOut), TimeoutMs div 1000, format_capped_queue_list(TimedOut)]
+                [length(TimedOut), TimeoutMs div 1000, rqm_util:capped_queue_list(TimedOut)]
             )
          || TimedOut =/= []
         ] ++
@@ -245,7 +242,7 @@ format_validation_error(
                 rqm_util:unicode_format(
                     "~b queue(s) could not be asked for their size, because their process "
                     "or node is gone: ~ts",
-                    [length(Unreachable), format_capped_queue_list(Unreachable)]
+                    [length(Unreachable), rqm_util:capped_queue_list(Unreachable)]
                 )
              || Unreachable =/= []
             ],
@@ -400,17 +397,6 @@ format_leader_balance_error({imbalanced, Details}) ->
                 []
             )
     end.
-
-format_queue_list(Resources) ->
-    lists:join(", ", [rabbit_misc:rs(R) || R <- Resources]).
-
-%% As format_queue_list/1, naming at most ?MAX_LISTED_QUEUES queues and
-%% counting the rest, so that a refusal stays readable for many queues (#317).
-format_capped_queue_list(Resources) when length(Resources) =< ?MAX_LISTED_QUEUES ->
-    format_queue_list(Resources);
-format_capped_queue_list(Resources) ->
-    {Listed, Rest} = lists:split(?MAX_LISTED_QUEUES, Resources),
-    [format_queue_list(Listed), rqm_util:unicode_format(" and ~b more", [length(Rest)])].
 
 format_disk_space_error({insufficient_disk_space, Details}) ->
     % Extract specific disk space details from the error map
