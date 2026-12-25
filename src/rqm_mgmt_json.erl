@@ -121,11 +121,8 @@ format_resource(#resource{virtual_host = VHost, name = Name}) ->
 format_timestamp(undefined) ->
     null;
 format_timestamp(Timestamp) ->
-    {{Year, Month, Day}, {Hour, Minute, Second}} = calendar:now_to_datetime(Timestamp),
-    rqm_util:unicode_format(
-        "~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w",
-        [Year, Month, Day, Hour, Minute, Second]
-    ).
+    DateTime = calendar:now_to_datetime(Timestamp),
+    rqm_util:datetime_text(DateTime).
 
 undefined_to_null(undefined) ->
     null;

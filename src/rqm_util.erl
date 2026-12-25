@@ -61,6 +61,7 @@
     node_list/1,
     queue_list/1,
     capped_queue_list/1,
+    datetime_text/1,
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
     close_local_client_connections/0,
@@ -175,15 +176,10 @@ format_migration_id({Timestamp, Node}) ->
 %% @doc A readable name for a migration: its vhost, start time (UTC) and node.
 -spec format_display_id({integer(), atom()}, binary()) -> binary().
 format_display_id({Timestamp, Node}, VHost) ->
-    {{Year, Month, Day}, {Hour, Minute, Second}} =
-        calendar:system_time_to_universal_time(Timestamp, millisecond),
+    DateTime = calendar:system_time_to_universal_time(Timestamp, millisecond),
+    StartedAt = datetime_text(DateTime),
     NodeStr = atom_to_list(Node),
-    list_to_binary(
-        io_lib:format(
-            "~s (~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w) on ~s",
-            [VHost, Year, Month, Day, Hour, Minute, Second, NodeStr]
-        )
-    ).
+    list_to_binary(io_lib:format("~s (~s) on ~s", [VHost, StartedAt, NodeStr])).
 
 %% @doc Return a new migration id: a millisecond timestamp and this node.
 %% The timestamp never repeats on a node while it runs, so two starts whose
@@ -298,6 +294,14 @@ capped_queue_list(Resources) when length(Resources) =< ?MAX_LISTED_QUEUES ->
 capped_queue_list(Resources) ->
     {Listed, Rest} = lists:split(?MAX_LISTED_QUEUES, Resources),
     [queue_list(Listed), unicode_format(" and ~b more", [length(Rest)])].
+
+%% @doc A date and time as YYYY-MM-DD HH:MM:SS.
+-spec datetime_text(calendar:datetime()) -> binary().
+datetime_text({{Year, Month, Day}, {Hour, Minute, Second}}) ->
+    unicode_format(
+        "~4..0w-~2..0w-~2..0w ~2..0w:~2..0w:~2..0w",
+        [Year, Month, Day, Hour, Minute, Second]
+    ).
 
 %% =============================================================================
 %% Listener management functions for EBS snapshot preparation
