@@ -8,7 +8,8 @@
 -module(rqm_proc).
 
 -export([
-    remote_alive/2
+    remote_alive/2,
+    await_down/2
 ]).
 
 %% @doc Whether Pid is running, asking its node with a bounded call if it is
@@ -21,4 +22,21 @@ remote_alive(Pid, TimeoutMs) ->
         erpc:call(node(Pid), erlang, is_process_alive, [Pid], TimeoutMs)
     catch
         _:_ -> unreachable
+    end.
+
+%% @doc Wait until Deadline, a monotonic time in milliseconds, for the
+%% processes monitored by the keys of Monitors to exit. Returns the values of
+%% the monitors still running then, which are removed, with any DOWN message
+%% already sent. Ending them is the caller's choice.
+-spec await_down(#{reference() => Value}, integer()) -> [Value].
+await_down(Monitors, _Deadline) when map_size(Monitors) =:= 0 ->
+    [];
+await_down(Monitors, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {'DOWN', MRef, process, _, _} when is_map_key(MRef, Monitors) ->
+            await_down(maps:remove(MRef, Monitors), Deadline)
+    after Timeout ->
+        _ = [erlang:demonitor(MRef, [flush]) || MRef <- maps:keys(Monitors)],
+        maps:values(Monitors)
     end.

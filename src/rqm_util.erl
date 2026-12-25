@@ -664,7 +664,7 @@ close_listener_connections(Listeners, Asked) ->
     Pids = lists:append(Trees),
     MRefs = maps:from_list([{erlang:monitor(process, Pid), Pid} || Pid <- Pids]),
     _ = [exit(Pid, kill) || Pid <- Pids],
-    case await_killed(MRefs, now_ms() + ?LISTENER_KILL_WAIT_MS) of
+    case rqm_proc:await_down(MRefs, now_ms() + ?LISTENER_KILL_WAIT_MS) of
         [] ->
             ok;
         Left ->
@@ -699,17 +699,6 @@ supervisor_children(Sup) ->
         Children -> [Pid || {_, Pid, _, _} <- Children, is_pid(Pid)]
     catch
         exit:_ -> []
-    end.
-
-await_killed(MRefs, _Deadline) when map_size(MRefs) =:= 0 ->
-    [];
-await_killed(MRefs, Deadline) ->
-    receive
-        {'DOWN', MRef, process, _, _} when is_map_key(MRef, MRefs) ->
-            await_killed(maps:remove(MRef, MRefs), Deadline)
-    after max(0, Deadline - now_ms()) ->
-        _ = [erlang:demonitor(MRef, [flush]) || MRef <- maps:keys(MRefs)],
-        maps:values(MRefs)
     end.
 
 %% The listener protocols of the client connections that
