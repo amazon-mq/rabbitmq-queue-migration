@@ -19,7 +19,7 @@ lost_messages = expected_total - actual_total
 - `lost_messages < 0` is **over-delivery**: more messages arrived than expected (for example, a duplicate redelivery during shovel retry).
 - `lost_messages == 0` passes immediately.
 
-A non-zero difference is compared against a tolerance. If the difference is within tolerance the queue passes with a warning; if it exceeds tolerance the migration fails for that queue. See `verify_message_counts/5` and `check_message_count_tolerance/6` in `src/rqm.erl`.
+A non-zero difference is compared against a tolerance. If the difference is within tolerance the queue passes with a warning; if it exceeds tolerance the migration fails for that queue. See `verify_message_counts/5` and `check_message_count_tolerance/6` in `src/rqm_phases.erl`.
 
 ---
 
