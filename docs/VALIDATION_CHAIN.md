@@ -56,7 +56,7 @@ The callers decide what to do with the result:
 
 - `rqm:validate_migration/1` (`validation_only` mode) returns `ok`.
 - `rqm:start/1` (`migration` mode) takes the migration lock, refusing with `{error, in_progress}` while a migration or a start holds it, then runs the chain and the migration with the validated options in the calling process, holding the lock throughout (#245).
-- `rqm:validate_and_start/1` (`migration` mode), used by `POST /start`, takes the migration lock, refusing with `{error, in_progress}` while a migration or another start holds it, then runs the chain once, returns the new migration id and starts the migration in the background with the validated options. It keeps the lock until the migration holds it, so no other migration can make the checks stale. If the migration cannot take the lock after all, a failed migration is recorded under that id (#123).
+- `rqm_start:validate_and_start/1` (`migration` mode), used by `POST /start`, takes the migration lock, refusing with `{error, in_progress}` while a migration or another start holds it, then runs the chain once, returns the new migration id and starts the migration in the background with the validated options. It keeps the lock until the migration holds it, so no other migration can make the checks stale. If the migration cannot take the lock after all, a failed migration is recorded under that id (#123).
 
 The mode only decides whether `check_eligible_queue_count` warns about `queue_names` that match no queue: it warns in `migration` mode only, so `/check` does not.
 
@@ -122,7 +122,7 @@ cluster_partitions -> eligible_queue_count -> queue_suitability -> ... -> cluste
 **What happened:** Removed the mode check from `handle_check_eligible_queue_count`, causing validation to start actual migrations.
 
 **How to avoid:**
-- The chain no longer starts migrations: the last step, `snapshot_permitted`, returns `{ok, Nodes, Opts}` in both modes, and only `rqm:start/1` and `rqm:validate_and_start/1` start one
+- The chain no longer starts migrations: the last step, `snapshot_permitted`, returns `{ok, Nodes, Opts}` in both modes, and only `rqm:start/1` and `rqm_start:validate_and_start/1` start one
 - Do not start a migration from inside the chain
 
 ### Mistake 3: Breaking the Chain
@@ -238,7 +238,7 @@ run_validation_chain([{CheckName, CheckFun} | Rest], Opts, Nodes) ->
     end.
 
 % The chain only validates: it returns {ok, Nodes, Opts} and the caller
-% (rqm:start/1, rqm:validate_migration/1 or rqm:validate_and_start/1)
+% (rqm:start/1, rqm:validate_migration/1 or rqm_start:validate_and_start/1)
 % decides whether to start the migration.
 ```
 
@@ -272,7 +272,7 @@ run_validation_chain([{CheckName, CheckFun} | Rest], Opts, Nodes) ->
 After modifying the validation chain, test:
 
 - [ ] Validation mode returns ok without starting migration
-- [ ] `rqm:start/1` and `rqm:validate_and_start/1` start the migration after validation
+- [ ] `rqm:start/1` and `rqm_start:validate_and_start/1` start the migration after validation
 - [ ] Each check can fail and stop the chain
 - [ ] skip_unsuitable_queues updates Opts correctly
 - [ ] No infinite loops (validation completes in reasonable time)
