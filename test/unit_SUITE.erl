@@ -8895,7 +8895,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
     ok = rqm_gatherer:fork(Gatherer),
     Lost = 'rqm_lost_node@nowhere',
     Pool = fake_pool(rqm_config:worker_pool_name()),
-    Watch = rqm:start_node_watch(Gatherer, [node(), Lost]),
+    Watch = rqm_dispatch:start_node_watch(Gatherer, [node(), Lost]),
     try
         ?assertEqual(
             {error, {migration_preparation, {node_down, Lost}}},
@@ -8904,7 +8904,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
             end)
         )
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_fake_pool(Pool)
     end,
     ok = wait_until_status(not_running, 50).
@@ -10533,21 +10533,21 @@ watch_reports_exited_pool_test(_Config) ->
     end),
     true = register(rqm_config:worker_pool_name(), Pool),
     G = gatherer_with(1, []),
-    Watch = rqm:start_node_watch([G], [node()]),
+    Watch = rqm_dispatch:start_node_watch([G], [node()]),
     try
         exit(Pool, kill),
         ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
     after
-        rqm:stop_node_watch(Watch)
+        rqm_dispatch:stop_node_watch(Watch)
     end.
 
 watch_reports_failed_dispatch_test(_Config) ->
     Pool = fake_pool(rqm_config:worker_pool_name()),
     G1 = gatherer_with(1, []),
     G2 = gatherer_with(1, []),
-    Watch = rqm:start_node_watch([G1, G2], [node()]),
+    Watch = rqm_dispatch:start_node_watch([G1, G2], [node()]),
     try
-        {Dispatch, MRef} = rqm:spawn_dispatch(
+        {Dispatch, MRef} = rqm_dispatch:spawn_dispatch(
             Watch, node(), {erlang, apply, [fun go_then/1, [boom]]}
         ),
         Dispatch ! go,
@@ -10559,7 +10559,7 @@ watch_reports_failed_dispatch_test(_Config) ->
         ?assertEqual(Expected, rqm_gatherer:out(G1)),
         ?assertEqual(Expected, rqm_gatherer:out(G2))
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_gatherers([G1, G2]),
         stop_fake_pool(Pool)
     end.
@@ -10569,19 +10569,19 @@ watch_reports_failed_dispatch_test(_Config) ->
 watch_ignores_finished_dispatch_test(_Config) ->
     Pool = fake_pool(rqm_config:worker_pool_name()),
     G1 = gatherer_with(1, []),
-    Watch1 = rqm:start_node_watch([G1], [node()]),
+    Watch1 = rqm_dispatch:start_node_watch([G1], [node()]),
     try
-        {Gone, _} = rqm:spawn_dispatch(Watch1, node(), {erlang, exit, [early]}),
+        {Gone, _} = rqm_dispatch:spawn_dispatch(Watch1, node(), {erlang, exit, [early]}),
         ?assertEqual({value, {error, {dispatch_failed, node(), early}}}, rqm_gatherer:out(G1)),
         ?assertNot(is_process_alive(Gone))
     after
-        rqm:stop_node_watch(Watch1),
+        rqm_dispatch:stop_node_watch(Watch1),
         stop_gatherers([G1])
     end,
     G2 = gatherer_with(1, []),
-    Watch2 = rqm:start_node_watch([G2], [node()]),
+    Watch2 = rqm_dispatch:start_node_watch([G2], [node()]),
     try
-        {Dispatch, MRef} = rqm:spawn_dispatch(
+        {Dispatch, MRef} = rqm_dispatch:spawn_dispatch(
             Watch2, node(), {erlang, apply, [fun go_then/1, [normal]]}
         ),
         Dispatch ! go,
@@ -10590,7 +10590,7 @@ watch_ignores_finished_dispatch_test(_Config) ->
         end,
         assert_no_value(G2)
     after
-        rqm:stop_node_watch(Watch2),
+        rqm_dispatch:stop_node_watch(Watch2),
         stop_gatherers([G2]),
         stop_fake_pool(Pool)
     end.
@@ -10618,11 +10618,11 @@ stop_gatherers(Gs) ->
 %% A node that runs no worker pool when the watch starts is lost at once.
 watch_reports_missing_pool_test(_Config) ->
     G = gatherer_with(1, []),
-    Watch = rqm:start_node_watch([G], [node()]),
+    Watch = rqm_dispatch:start_node_watch([G], [node()]),
     try
         ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_gatherers([G])
     end.
 
@@ -10631,16 +10631,16 @@ watch_reports_each_node_once_test(_Config) ->
     Pool = fake_pool(rqm_config:worker_pool_name()),
     Lost = 'rqm_lost_node@nowhere',
     G = gatherer_with(1, []),
-    Watch = rqm:start_node_watch([G], [node(), Lost]),
+    Watch = rqm_dispatch:start_node_watch([G], [node(), Lost]),
     try
         ?assertEqual({value, {error, {node_down, Lost}}}, rqm_gatherer:out(G)),
-        {_, _} = rqm:spawn_dispatch(Watch, node(), {erlang, exit, [first]}),
-        {_, _} = rqm:spawn_dispatch(Watch, node(), {erlang, exit, [second]}),
+        {_, _} = rqm_dispatch:spawn_dispatch(Watch, node(), {erlang, exit, [first]}),
+        {_, _} = rqm_dispatch:spawn_dispatch(Watch, node(), {erlang, exit, [second]}),
         ?assertEqual({value, {error, {dispatch_failed, node(), first}}}, rqm_gatherer:out(G)),
         ok = stop_fake_pool(Pool),
         assert_no_value(G)
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_gatherers([G]),
         stop_fake_pool(Pool)
     end.
@@ -10797,7 +10797,7 @@ restore_counts_nodes_before_dispatch_test(_Config) ->
     Pool = fake_pool(rqm_config:worker_pool_name()),
     ok = meck:new(rqm_gatherer, [passthrough, no_link]),
     {ok, G} = rqm_gatherer:start_link(),
-    Watch = rqm:start_node_watch([G], [node()]),
+    Watch = rqm_dispatch:start_node_watch([G], [node()]),
     State = #{
         node() => #{
             connection_preparation_state => #{
@@ -10824,7 +10824,7 @@ restore_counts_nodes_before_dispatch_test(_Config) ->
             {ok, #{node() => restored}}, rqm:collect_restore_results(G, 1, #{}, Deadline)
         )
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_gatherers([G]),
         stop_fake_pool(Pool)
     end.
@@ -11827,12 +11827,12 @@ watch_reports_stopped_rqm_pool_test(_Config) ->
     {ok, Pool} = rqm_pool:start_link(rqm_config:worker_pool_name(), 1),
     true = unlink(Pool),
     G = gatherer_with(1, []),
-    Watch = rqm:start_node_watch([G], [node()]),
+    Watch = rqm_dispatch:start_node_watch([G], [node()]),
     try
         ok = gen_server:stop(Pool, shutdown, 5000),
         ?assertEqual({value, {error, {node_down, node()}}}, rqm_gatherer:out(G))
     after
-        rqm:stop_node_watch(Watch),
+        rqm_dispatch:stop_node_watch(Watch),
         stop_gatherers([G]),
         ok = gen_server:stop(TasksPid)
     end.

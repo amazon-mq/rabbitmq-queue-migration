@@ -85,10 +85,7 @@
     run_validated_migration/4,
     wait_for_shovel_completion/7,
     maybe_set_default_queue_type/3,
-    start_node_watch/2,
     pre_migration_preparation/4,
-    spawn_dispatch/3,
-    stop_node_watch/1,
     collect_remaining_preparation/7,
     restore_connection_listeners/1,
     wait_for_total_queue_count/2,
@@ -1000,7 +997,7 @@ pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
     {ok, PrepGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG("rqm: dispatching work to ~w nodes for migration preparation", [length(Nodes)]),
-    Watch = start_node_watch(PrepGatherer, Nodes),
+    Watch = rqm_dispatch:start_node_watch(PrepGatherer, Nodes),
     {ok, PreparationState} =
         try
             ok = dispatch_migration_preparation(
@@ -1009,7 +1006,7 @@ pre_migration_preparation(LockId, Nodes, VHost, MigrationId) ->
             ?LOG_DEBUG("rqm: waiting for all workers to complete for migration preparation"),
             collect_preparation_results(PrepGatherer, length(Nodes), {LockId, Nodes})
         after
-            stop_node_watch(Watch)
+            rqm_dispatch:stop_node_watch(Watch)
         end,
     ?LOG_DEBUG("rqm: PreparationState ~tp", [PreparationState]),
 
@@ -1092,11 +1089,11 @@ start_preparation_cleanup(Gatherer, Count, Prepared, Down, Lock) ->
         %% do not wait out the whole deadline for it. This node is not
         %% watched: the cleanup ends with it.
         {_LockId, LockNodes} = Lock,
-        Watch = start_node_watch(Gatherer, LockNodes -- [node()]),
+        Watch = rqm_dispatch:start_node_watch(Gatherer, LockNodes -- [node()]),
         try
             clean_up_failed_preparation(Gatherer, Count, Prepared, Down, Held)
         after
-            stop_node_watch(Watch),
+            rqm_dispatch:stop_node_watch(Watch),
             release_cleanup_lock(Lock, Held)
         end
     end),
@@ -1397,7 +1394,7 @@ start_migration_preparation_on_each_node(Nodes, PrepGatherer, VHost, MigrationId
     {ok, PidsAndRefs} = start_migration_preparation_on_each_node(
         Nodes, PrepGatherer, VHost, Owner, []
     ),
-    ok = wait_for_monitored_processes(PidsAndRefs, ?PREPARATION_DISPATCH_TIMEOUT_MS).
+    ok = rqm_dispatch:wait_for_monitored_processes(PidsAndRefs, ?PREPARATION_DISPATCH_TIMEOUT_MS).
 
 start_migration_preparation_on_each_node([], _PrepGatherer, _VHost, _Owner, Acc) ->
     {ok, Acc};
@@ -1432,7 +1429,7 @@ start_migration_preparation_on_node(PrepGatherer, VHost, Owner) ->
             ok = rqm_gatherer:finish(PrepGatherer)
         end
     end,
-    case submit_migration_work(PreparationFun) of
+    case rqm_dispatch:submit_migration_work(PreparationFun) of
         ok ->
             ok;
         {error, no_pool} ->
@@ -1513,7 +1510,7 @@ post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
     {ok, RestoreGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG("rqm: dispatching work to ~w nodes for post-migration restore", [length(Nodes)]),
-    Watch = start_node_watch(RestoreGatherer, Nodes),
+    Watch = rqm_dispatch:start_node_watch(RestoreGatherer, Nodes),
     Restored =
         try
             ok = start_post_migration_restore_on_each_node(
@@ -1523,7 +1520,7 @@ post_migration_restore(Nodes, PreparationState, VHost, MigrationId) when
             Deadline = erlang:monotonic_time(millisecond) + ?RESTORE_WAIT_MS,
             collect_restore_results(RestoreGatherer, length(Nodes), #{}, Deadline)
         after
-            stop_node_watch(Watch)
+            rqm_dispatch:stop_node_watch(Watch)
         end,
     case Restored of
         {ok, RestoreStates} ->
@@ -1604,7 +1601,7 @@ start_post_migration_restore_on_each_node(
     NodePreparationState = maps:get(Node, PreparationState),
     ok = rqm_gatherer:fork(RestoreGatherer),
     Args = [RestoreGatherer, NodePreparationState, VHost],
-    {_Pid, MRef} = spawn_dispatch(
+    {_Pid, MRef} = rqm_dispatch:spawn_dispatch(
         Watch, Node, {?MODULE, start_post_migration_restore_on_node, Args}
     ),
     true = erlang:demonitor(MRef, [flush]),
@@ -1646,7 +1643,7 @@ start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHos
             ok = rqm_gatherer:finish(RestoreGatherer)
         end
     end,
-    ok = submit_to_worker_pool(RestoreFun).
+    ok = rqm_dispatch:submit_to_worker_pool(RestoreFun).
 
 -spec cleanup_node_snapshots(map()) -> ok.
 cleanup_node_snapshots(NodePreparationState) ->
@@ -1727,7 +1724,7 @@ mcq_qq_migration(
 
     NodeAllocations = compute_node_allocations(Nodes, Opts),
     %% A node lost from here on fails the migration at once (#234, #287).
-    Watch = start_node_watch([QueueCountGatherer, Gatherer], Nodes),
+    Watch = rqm_dispatch:start_node_watch([QueueCountGatherer, Gatherer], Nodes),
     try
         {ok, PidsAndRefs} = start_migration_on_each_node(
             NodeAllocations, QueueCountGatherer, Gatherer, Opts, Watch, []
@@ -1752,7 +1749,9 @@ mcq_qq_migration(
             [TotalQueueCount, rqm_migration_error:format_migration_id(MigrationId)]
         ),
 
-        ok = wait_for_monitored_processes(PidsAndRefs, rqm_config:max_migration_duration_ms()),
+        ok = rqm_dispatch:wait_for_monitored_processes(
+            PidsAndRefs, rqm_config:max_migration_duration_ms()
+        ),
         case wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) of
             {node_lost, LostNode, LostReason} ->
                 fail_lost_node(
@@ -1766,7 +1765,7 @@ mcq_qq_migration(
                 handle_migration_result(Result, MigrationId, Start)
         end
     after
-        stop_node_watch(Watch)
+        rqm_dispatch:stop_node_watch(Watch)
     end.
 
 %% A node was lost after the work was dispatched. Lost nodes are rare, and
@@ -1903,104 +1902,6 @@ wait_for_total_queue_count(Gatherer, NodeCount, Acc0) ->
             error({unexpected_value, Unexpected})
     end.
 
-%% Until stopped, puts an error in each of Gatherers for the first of Nodes
-%% to fail, so that a wait for a result that node can no longer send ends, and
-%% fails the migration through its usual path, rather than waiting forever
-%% (#234). A node fails if it goes down, which a partition looks like too, or
-%% if its worker pool exits while it stays connected, as when the plugin or
-%% the broker app is stopped on it, since that ends every task it runs (#287).
-%% A node that is already down, or runs no worker pool when the watch starts,
-%% is reported at once. Either is reported as {node_down, Node}.
-%%
-%% A dispatch process started through spawn_dispatch/3 that exits other than
-%% normally is reported as {dispatch_failed, Node, Reason} (#287). Each node
-%% is reported once, for its first failure.
-start_node_watch(Gatherers0, Nodes) ->
-    Gatherers = lists:flatten([Gatherers0]),
-    Self = self(),
-    Ref = make_ref(),
-    Pool = rqm_config:worker_pool_name(),
-    Watch = spawn_link(fun() ->
-        _ = [erlang:monitor_node(N, true) || N <- Nodes, N =/= node()],
-        Pools = maps:from_list([{erlang:monitor(process, {Pool, N}), N} || N <- Nodes]),
-        Self ! {Ref, watching},
-        node_watch_loop(Gatherers, Pools, #{})
-    end),
-    receive
-        {Ref, watching} -> Watch
-    end.
-
-node_watch_loop(Gatherers, Monitors, Reported) ->
-    receive
-        {nodedown, Node} ->
-            ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
-            report(Gatherers, Node, {node_down, Node}, Monitors, Reported);
-        {spawn_dispatch, From, Ref, Node, {M, F, A}} ->
-            %% Monitored as it starts, so that no exit goes unseen.
-            {Pid, MRef} = spawn_monitor(Node, M, F, A),
-            From ! {Ref, Pid},
-            node_watch_loop(Gatherers, Monitors#{MRef => {dispatch, Node}}, Reported);
-        {'DOWN', MRef, process, _, Reason} when is_map_key(MRef, Monitors) ->
-            case maps:get(MRef, Monitors) of
-                {dispatch, _Node} when Reason =:= normal ->
-                    %% It reported, or failed through its own catch.
-                    node_watch_loop(Gatherers, maps:remove(MRef, Monitors), Reported);
-                {dispatch, Node} when Reason =:= noconnection ->
-                    ?LOG_ERROR("rqm: node ~tp went down during the migration", [Node]),
-                    report(
-                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
-                    );
-                {dispatch, Node} ->
-                    ?LOG_ERROR("rqm: the migration's dispatch on node ~tp failed: ~tp", [
-                        Node, Reason
-                    ]),
-                    report(
-                        Gatherers,
-                        Node,
-                        {dispatch_failed, Node, Reason},
-                        maps:remove(MRef, Monitors),
-                        Reported
-                    );
-                Node when Reason =:= noproc ->
-                    ?LOG_ERROR(
-                        "rqm: the migration worker pool is not running on node ~tp", [Node]
-                    ),
-                    report(
-                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
-                    );
-                Node ->
-                    ?LOG_ERROR(
-                        "rqm: the migration worker pool on node ~tp exited during the "
-                        "migration: ~tp",
-                        [Node, Reason]
-                    ),
-                    report(
-                        Gatherers, Node, {node_down, Node}, maps:remove(MRef, Monitors), Reported
-                    )
-            end
-    end.
-
-report(Gatherers, Node, _Error, Monitors, Reported) when is_map_key(Node, Reported) ->
-    node_watch_loop(Gatherers, Monitors, Reported);
-report(Gatherers, Node, Error, Monitors, Reported) ->
-    lists:foreach(fun(G) -> ok = rqm_gatherer:in(G, {error, Error}) end, Gatherers),
-    node_watch_loop(Gatherers, Monitors, Reported#{Node => true}).
-
-%% Spawns M:F(A...) on Node through Watch, which watches it from its start
-%% until Watch is stopped. Returns the process and a monitor on it, as
-%% spawn_monitor/4 does.
-spawn_dispatch(Watch, Node, {M, F, A}) when is_atom(M), is_atom(F), is_list(A) ->
-    Ref = make_ref(),
-    Watch ! {spawn_dispatch, self(), Ref, Node, {M, F, A}},
-    receive
-        {Ref, Pid} -> {Pid, erlang:monitor(process, Pid)}
-    end.
-
-stop_node_watch(Watch) ->
-    true = unlink(Watch),
-    true = exit(Watch, kill),
-    ok.
-
 wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) ->
     wait_for_per_queue_migration_results(Gatherer, TotalQueueCount, false, false, []).
 
@@ -2074,7 +1975,7 @@ start_migration_on_each_node(
     Args = [
         QueueCountGatherer, Gatherer, NodeBatchSize, Opts, self()
     ],
-    PidAndRef = spawn_dispatch(Watch, Node, {?MODULE, start_migration_on_node, Args}),
+    PidAndRef = rqm_dispatch:spawn_dispatch(Watch, Node, {?MODULE, start_migration_on_node, Args}),
     Acc1 = [PidAndRef | Acc0],
     start_migration_on_each_node(
         Rest, QueueCountGatherer, Gatherer, Opts, Watch, Acc1
@@ -2205,7 +2106,7 @@ process_queues_for_migration([], _Gatherer, _Opts) ->
 process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Opts) ->
     MigrationFun = fun() -> do_migration(ClassicQ, Gatherer, Opts) end,
     ok = rqm_gatherer:fork(Gatherer),
-    case submit_migration_work(MigrationFun) of
+    case rqm_dispatch:submit_migration_work(MigrationFun) of
         ok -> ok;
         %% Raised to the dispatch, which reports this node's failure.
         {error, no_pool} -> error({worker_pool_not_running, node()})
@@ -3875,14 +3776,6 @@ quiesce_and_flush_node(VHost) ->
     ?LOG_DEBUG("rqm: node ~tp successfully quiesced and flushed for vhost ~ts", [node(), VHost]),
     {ok, EbsPreparationState}.
 
-submit_to_worker_pool(Fun) ->
-    ok = rqm_pool:submit_async(rqm_config:worker_pool_name(), Fun).
-
-%% The task counts as migration work on this node until it ends, so that the
-%% listener guard does not resume this node's listeners meanwhile (#285).
-submit_migration_work(Fun) ->
-    rqm_listener_guard:submit(rqm_config:worker_pool_name(), Fun).
-
 %% @doc Extract and store snapshot information from preparation state
 -spec store_snapshot_information(term(), map()) -> ok.
 store_snapshot_information(MigrationId, PreparationState) ->
@@ -3940,37 +3833,6 @@ extract_node_snapshots(Node, NodeState, Acc) ->
             Acc;
         {SnapshotId, VolumeId, InstanceId} ->
             [{Node, SnapshotId, VolumeId, InstanceId} | Acc]
-    end.
-
-wait_for_monitored_processes(PidsAndRefs, TimeoutMs) when
-    is_integer(TimeoutMs) andalso TimeoutMs > 0
-->
-    Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
-    % Map Ref -> Pid for quick membership & sanity-check
-    % elp:ignore W0036
-    RefsMap = maps:from_list([{Ref, Pid} || {Pid, Ref} <- PidsAndRefs]),
-    wait_for_monitored_processes_loop(RefsMap, Deadline).
-
-wait_for_monitored_processes_loop(RefsMap, _Deadline) when map_size(RefsMap) =:= 0 ->
-    ok;
-wait_for_monitored_processes_loop(RefsMap0, Deadline) ->
-    Now = erlang:monotonic_time(millisecond),
-    Rem = Deadline - Now,
-    if
-        Rem =< 0 ->
-            error(wait_for_processes_timeout);
-        true ->
-            receive
-                {'DOWN', Ref, process, Pid, normal} when is_map_key(Ref, RefsMap0) ->
-                    {Pid, RefsMap1} = maps:take(Ref, RefsMap0),
-                    wait_for_monitored_processes_loop(RefsMap1, Deadline);
-                {'DOWN', Ref, process, Pid, Unexpected} when is_map_key(Ref, RefsMap0) ->
-                    {Pid, RefsMap1} = maps:take(Ref, RefsMap0),
-                    ?LOG_ERROR("rqm: unexpected monitor result: ~tp", [Unexpected]),
-                    wait_for_monitored_processes_loop(RefsMap1, Deadline)
-            after Rem ->
-                error(wait_for_processes_timeout)
-            end
     end.
 
 opts_add_unsuitable_queues([], #migration_opts{unsuitable_queues = Existing} = Opts) ->

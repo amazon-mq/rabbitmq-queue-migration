@@ -19,6 +19,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm.erl` | Core migration engine | Two-phase migration logic, distributed coordination, rollback handling |
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
 | `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
+| `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -263,7 +264,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - **Gatherer Pattern**: Coordinates completion across all cluster nodes
 - **ERPC Communication**: Uses `erpc:call/4` for inter-node communication
 
-- **Lost nodes after dispatch** (#234, #287): `start_node_watch/2` watches each node for `nodedown`, for an exit of its `rqm_worker_pool` (as with `stop_app`) or no pool running when the watch starts, and for an abnormal exit of its dispatch process, which `spawn_dispatch/3` starts from the watch so that it is monitored from its start. Each node is reported once to the count and per-queue gatherers. Each dispatch reports its queue list before it starts its queues, and reports a failure to both gatherers. On the first loss, `fail_lost_node/5` marks the migration `failed` first, so that the other nodes' queued queues abort. Every node not connected is then taken as lost too. Their unfinished queues are marked `failed` with `{node_lost, Node}`, in one transaction per queue (`rqm_db:fail_unfinished_queue/3`). A queue belongs to the node that reported it, or, if none did, to the node that leads it. Their migration shovels are cleared, and it raises without waiting for the other nodes. The snapshots are kept. The post-migration restore wait is bounded too (`RESTORE_WAIT_MS`). It ignores a node lost after it reported. The coordinator counts each node's restore on the gatherer before it dispatches it, and dispatches it through the node watch without waiting for the dispatch to end, so a failed dispatch is reported and leaves the restore incomplete, and no dispatch calls back to the coordinator (#480). A node that misses the restore is told through `coordinator_done/1`, and its guard resumes it
+- **Lost nodes after dispatch** (#234, #287): `rqm_dispatch:start_node_watch/2` watches each node for `nodedown`, for an exit of its `rqm_worker_pool` (as with `stop_app`) or no pool running when the watch starts, and for an abnormal exit of its dispatch process, which `rqm_dispatch:spawn_dispatch/3` starts from the watch so that it is monitored from its start. Each node is reported once to the count and per-queue gatherers. Each dispatch reports its queue list before it starts its queues, and reports a failure to both gatherers. On the first loss, `fail_lost_node/5` marks the migration `failed` first, so that the other nodes' queued queues abort. Every node not connected is then taken as lost too. Their unfinished queues are marked `failed` with `{node_lost, Node}`, in one transaction per queue (`rqm_db:fail_unfinished_queue/3`). A queue belongs to the node that reported it, or, if none did, to the node that leads it. Their migration shovels are cleared, and it raises without waiting for the other nodes. The snapshots are kept. The post-migration restore wait is bounded too (`RESTORE_WAIT_MS`). It ignores a node lost after it reported. The coordinator counts each node's restore on the gatherer before it dispatches it, and dispatches it through the node watch without waiting for the dispatch to end, so a failed dispatch is reported and leaves the restore incomplete, and no dispatch calls back to the coordinator (#480). A node that misses the restore is told through `coordinator_done/1`, and its guard resumes it
 
 ### Database Operations
 
@@ -314,6 +315,15 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_dispatch.erl` (Migration Dispatch)
+
+- `start_node_watch/2` - Watch the given nodes until stopped, putting `{node_down, Node}` or `{dispatch_failed, Node, Reason}` in each gatherer for the first failure of each node
+- `spawn_dispatch/3` - Spawn a dispatch `{M, F, A}` on a node through the watch, which monitors it from its start; returns the process and a monitor on it
+- `stop_node_watch/1` - Stop the watch
+- `wait_for_monitored_processes/2` - Wait, up to a timeout, for the given monitored processes to exit; raises `wait_for_processes_timeout`
+- `submit_to_worker_pool/1` - Hand a task to this node's worker pool
+- `submit_migration_work/1` - Hand a task to the worker pool through the listener guard, so that it counts as this node's migration work until it ends (#285)
 
 ### `rqm_migration_error.erl` (Migration Errors)
 
