@@ -277,7 +277,7 @@ accept_migration_start(VHost, ReqData, {EndpointType, Context} = ContextArg) ->
 start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
     % Validation runs once, before the reply; the migration then starts in the
     % background with the validated options (#123).
-    case rqm:validate_and_start(Opts0) of
+    case rqm_start:validate_and_start(Opts0) of
         {ok, MigrationId} ->
             Json = rabbit_json:encode(#{
                 migration_id => rqm_util:format_migration_id(MigrationId),

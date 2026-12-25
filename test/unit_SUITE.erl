@@ -4331,7 +4331,7 @@ skipped_records_written_before_preparation_test(_Config) ->
     ok = meck:expect(rqm_gatherer, start_link, fun() -> {error, preparation_test} end),
     Opts0 = eligible_count_opts(undefined, [<<"m.a">>, <<"m.b">>]),
     Opts = node_opts(Opts0#migration_opts{skip_unsuitable_queues = true}),
-    ?assertMatch({error, _}, rqm:start_with_lock({?MODULE, self()}, [], Opts)),
+    ?assertMatch({error, _}, rqm_start:start_with_lock({?MODULE, self()}, [], Opts)),
     ?assertEqual(2, meck:num_calls(rqm_db, create_skipped_queue_status, '_')),
     ?assertMatch([{_, {rqm_db, create_migration, _}, _} | _], meck:history(rqm_db)).
 
@@ -4514,8 +4514,8 @@ status_converts_latin1_vhost_name_test(_Config) ->
 %% A start refused for unsynchronized queues gets its 400 even when a queue
 %% name is not valid UTF-8, with the name shown as Latin-1 (#215).
 start_unsynchronized_converts_latin1_queue_name_test(_Config) ->
-    ok = meck:new(rqm, [passthrough, no_link]),
-    ok = meck:expect(rqm, validate_and_start, fun(_) ->
+    ok = meck:new(rqm_start, [passthrough, no_link]),
+    ok = meck:expect(rqm_start, validate_and_start, fun(_) ->
         {error, {unsynchronized_queues, [<<"caf", 16#E9>>, <<"plain">>]}}
     end),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
@@ -4545,12 +4545,12 @@ start_formatted_errors_give_readable_reason_test(_Config) ->
         {insufficient_disk_space, #{required_free_mb => 5000, available_for_migration_mb => 2000}},
         {unsynchronized_queues, [<<"q1">>]}
     ],
-    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:new(rqm_start, [passthrough, no_link]),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
     ok = meck:expect(cowboy_req, reply, fun(Code, _Headers, Req) -> Req#{test_code => Code} end),
     lists:foreach(
         fun(Error) ->
-            ok = meck:expect(rqm, validate_and_start, fun(_) -> {error, Error} end),
+            ok = meck:expect(rqm_start, validate_and_start, fun(_) -> {error, Error} end),
             {stop, Req, {start, context}} =
                 rqm_mgmt:start_validated_migration(#{}, #{}, {start, context}),
             ?assertEqual(400, maps:get(test_code, Req), Error),
@@ -6653,7 +6653,7 @@ start_refused_while_migration_runs_test(_Config) ->
     mock_validation_chain(),
     Holder = hold_migration_lock(),
     try
-        ?assertEqual({error, in_progress}, rqm:validate_and_start(#{vhost => <<"/">>})),
+        ?assertEqual({error, in_progress}, rqm_start:validate_and_start(#{vhost => <<"/">>})),
         Reason = <<
             "A migration is running, or another start is being checked. "
             "Wait for GET /api/queue-migration/status to report not_running "
@@ -6675,7 +6675,7 @@ start_refused_while_shovel_supervisor_stopped_test(_Config) ->
     mock_validation_chain(),
     Error = {error, {shovel_supervisor_not_running, [{node(), stopped}]}},
     ok = meck:expect(rqm_checks_cluster, check_shovel_plugin, 0, Error),
-    ?assertEqual(Error, rqm:validate_and_start(#{vhost => <<"/">>})),
+    ?assertEqual(Error, rqm_start:validate_and_start(#{vhost => <<"/">>})),
     ?assertEqual(0, meck:num_calls(rqm_checks_cluster, check_khepri_disabled, 0)).
 
 %% The checks run once per start. The start holds the migration lock while it
@@ -6689,7 +6689,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
     ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) ->
         Self !
             {during_checks, from_other_process(fun rqm_lock:status/0),
-                from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
+                from_other_process(fun() -> rqm_start:validate_and_start(#{vhost => <<"/">>}) end)},
         {ok, Opts}
     end),
     ok = mock_created_migration(),
@@ -6701,7 +6701,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
             stop -> error(stop_test_migration)
         end
     end),
-    {ok, MigrationId} = rqm:validate_and_start(#{vhost => <<"/">>}),
+    {ok, MigrationId} = rqm_start:validate_and_start(#{vhost => <<"/">>}),
     ?assert(meck:called(rqm_db, create_migration, [MigrationId, '_', '_', '_', '_', '_'])),
     Migration =
         receive
@@ -6731,7 +6731,7 @@ start_refused_when_migration_fails_before_record_test(_Config) ->
     ok = mock_created_migration(),
     ok = meck:expect(rqm_db, create_migration, 6, meck:raise(exit, {aborted, test})),
     ok = meck:new(rqm_gatherer, [passthrough, no_link]),
-    Result = rqm:validate_and_start(#{vhost => <<"/">>}),
+    Result = rqm_start:validate_and_start(#{vhost => <<"/">>}),
     ?assertMatch({error, {not_started, _}}, Result),
     ?assertEqual(1, meck:num_calls(rqm_db, create_migration, '_')),
     ?assertEqual(0, meck:num_calls(rqm_gatherer, start_link, 0)),
@@ -6760,7 +6760,7 @@ start_waits_out_a_status_read_test(_Config) ->
             ok = wait_until_backing_off(Self, 100),
             exit(Holder, kill)
         end),
-        {ok, MigrationId} = rqm:validate_and_start(#{vhost => <<"/">>}),
+        {ok, MigrationId} = rqm_start:validate_and_start(#{vhost => <<"/">>}),
         Migration =
             receive
                 {created, MigrationId, M} -> M
@@ -6788,7 +6788,7 @@ migration_without_lock_recorded_not_started_test(_Config) ->
     try
         ?assertEqual(
             {error, in_progress},
-            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+            rqm_start:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
                 Self ! {let_go, Started}
             end)
         ),
@@ -6817,7 +6817,7 @@ migration_without_lock_with_taken_id_refused_test(_Config) ->
     try
         ?assertEqual(
             {error, {migration_exists, MigrationId}},
-            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+            rqm_start:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
                 Self ! {let_go, Started}
             end)
         ),
@@ -6840,7 +6840,7 @@ migration_lets_start_go_holding_lock_test(_Config) ->
     Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
     ?assertMatch(
         {error, {migration_failed, {error, stop_test_migration}}},
-        rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+        rqm_start:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
             {Pid, MRef} = spawn_monitor(fun() -> exit({status, rqm_lock:status()}) end),
             receive
                 {'DOWN', MRef, process, Pid, Reason} ->
@@ -6872,7 +6872,7 @@ migration_with_taken_id_refused_test(_Config) ->
     Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
     ?assertEqual(
         {error, {migration_exists, MigrationId}},
-        rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
+        rqm_start:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(Started) ->
             Self ! {let_go, Started}
         end)
     ),
@@ -6935,7 +6935,7 @@ start_from_shell_holds_lock_through_checks_test(_Config) ->
     ok = meck:expect(rqm_checks_queue_set, check_eligible_queue_count, fun(Opts) ->
         Self !
             {during_checks, from_other_process(fun rqm_lock:status/0),
-                from_other_process(fun() -> rqm:validate_and_start(#{vhost => <<"/">>}) end)},
+                from_other_process(fun() -> rqm_start:validate_and_start(#{vhost => <<"/">>}) end)},
         {ok, Opts}
     end),
     ok = mock_created_migration(),
@@ -7221,7 +7221,7 @@ migration_waits_out_a_status_read_test(_Config) ->
         end),
         ?assertMatch(
             {error, {migration_failed, {error, stop_test_migration}}},
-            rqm:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(_) -> ok end)
+            rqm_start:run_validated_migration({rqm, make_ref()}, [node()], Opts, fun(_) -> ok end)
         ),
         ?assertEqual(0, meck:num_calls(rqm_db, create_not_started_migration, '_'))
     after
@@ -8010,7 +8010,7 @@ orphans_refuse_start_through_chain_test(_Config) ->
     Newer = real_id_migration('newer@host'),
     ?assertEqual(
         {error, {orphaned_in_progress, [{Newer, <<"/">>, false}, {Older, <<"/">>, false}]}},
-        rqm:validate_and_start(#{vhost => <<"/">>})
+        rqm_start:validate_and_start(#{vhost => <<"/">>})
     ),
     ?assertNot(rqm_lock:migration_running()),
     ok = meck:new(cowboy_req, [passthrough, no_link]),
@@ -8285,7 +8285,7 @@ start_refused_while_rollback_pending_test(_Config) ->
     mock_validation_chain(),
     Pending = {rollback_pending, [{{1, node()}, <<"/">>, true}]},
     ok = meck:expect(rqm_checks_unresolved, check_no_rollback_pending, 1, {error, Pending}),
-    ?assertEqual({error, Pending}, rqm:validate_and_start(#{vhost => <<"/">>})),
+    ?assertEqual({error, Pending}, rqm_start:validate_and_start(#{vhost => <<"/">>})),
     ?assertEqual(1, meck:num_calls(rqm_checks_cluster, check_khepri_disabled, 0)),
     %% The start holds the migration lock while it is checked.
     ?assertEqual(1, meck:num_calls(rqm_checks_unresolved, check_no_rollback_pending, [true])),
@@ -8356,7 +8356,7 @@ rollback_pending_failure_returns_error_test(_Config) ->
     end),
     Opts0 = eligible_count_opts(undefined, []),
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
-    ?assertEqual({error, {error, Failure}}, rqm:start_with_lock({?MODULE, self()}, [], Opts)),
+    ?assertEqual({error, {error, Failure}}, rqm_start:start_with_lock({?MODULE, self()}, [], Opts)),
     {ok, M} = rqm_db:get_migration(Id),
     ?assertEqual(rollback_pending, M#queue_migration.status),
     %% The handler recorded the formatted error.
@@ -8378,7 +8378,7 @@ over_limit_after_preparation_fails_migration_test(_Config) ->
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
     ?assertMatch(
         {error, {error, {queues_over_quorum_length_limit, [_], []}}},
-        rqm:start_with_lock({?MODULE, self()}, [], Opts)
+        rqm_start:start_with_lock({?MODULE, self()}, [], Opts)
     ),
     ?assertEqual(1, meck:num_calls(rqm_gatherer, start_link, [])),
     {ok, M} = rqm_db:get_migration(Id),
@@ -8405,7 +8405,7 @@ unanswered_after_preparation_fails_migration_test(_Config) ->
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
     ?assertMatch(
         {error, {error, {queues_over_quorum_length_limit, [], [_]}}},
-        rqm:start_with_lock({?MODULE, self()}, [], Opts)
+        rqm_start:start_with_lock({?MODULE, self()}, [], Opts)
     ),
     ?assertEqual(1, meck:num_calls(rqm_gatherer, start_link, [])),
     {ok, M} = rqm_db:get_migration(Id),
@@ -8446,7 +8446,7 @@ deleted_queue_after_preparation_passes_test(_Config) ->
     Opts = Opts0#migration_opts{mode = migration, migration_id = Id},
     ?assertMatch(
         {error, {error, {badmatch, {error, queue_work_reached}}}},
-        rqm:start_with_lock({?MODULE, self()}, [], Opts)
+        rqm_start:start_with_lock({?MODULE, self()}, [], Opts)
     ).
 
 %% A queue name need not be valid UTF-8, and its status record outlives the
@@ -10961,7 +10961,7 @@ rollback_hint_only_after_queue_migration_failure_test(_Config) ->
             end
         end),
         Logged = capture_log_messages(fun() ->
-            ?assertMatch({error, _}, rqm:start_with_lock({?MODULE, self()}, [], Opts))
+            ?assertMatch({error, _}, rqm_start:start_with_lock({?MODULE, self()}, [], Opts))
         end),
         ok = meck:unload(rqm_gatherer),
         [M || M <- Logged, string:find(M, "can be used for rollback") =/= nomatch]

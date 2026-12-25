@@ -16,7 +16,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | Module | Purpose | Key Responsibilities |
 |--------|---------|---------------------|
 | `rqm_app.erl` | Application entry point | Worker pool setup, schema initialization, configuration validation |
-| `rqm.erl` | Core migration engine | Two-phase migration logic, distributed coordination, rollback handling |
+| `rqm.erl` | Migration API | `start/1` and `validate_migration/1`, the migration awaiting rollback, and marking a rollback completed; the engine is in the `rqm_*` modules below |
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
 | `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
 | `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
@@ -28,6 +28,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_worker.erl` | Queue workers | Each node's queue work: selecting its queues, starting each in the worker pool, and running each queue's migration in a child within its time budget |
 | `rqm_prepare.erl` | Coordinating preparation and restore | Dispatches each node's preparation and collects the results, cleans up after a failed preparation, and dispatches and waits for each node's restore |
 | `rqm_coordinator.erl` | Migration coordinator | The run of a created migration: preparation, every node's queue work and its results, a lost node's failure, the restore, statistics, and a migration that raised |
+| `rqm_start.erl` | Starting a migration | Taking the migration lock, validating, creating the migration record and running it, for `rqm:start/1` and `POST /start` |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -299,11 +300,8 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 ### `rqm.erl` (Core Migration Engine)
 
 **Exported API:**
-- `start/1` - Start migration with options map
+- `start/1` - Start migration with options map, in the calling process (`rqm_start:validate_and_run/2`)
 - `validate_migration/1` - Pre-migration validation without starting
-- `validate_and_start/1` - What `POST /start` calls: takes the migration lock (refusing while a migration or another start holds it), validates once, returns the migration id and starts it in the background, handing it the lock; a migration that cannot take the lock records a failed migration under that id
-- `get_migration_status/0` - Get list of all migrations
-- `get_queue_migration_status/1` - Get detailed status for specific migration
 - `get_rollback_pending_migration_json/0` - Get migration requiring rollback
 - `mark_rollback_completed/1` - Mark a migration `rollback_completed` by its URL-safe id, for `rabbitmqctl eval` after a restore from its snapshots; applies the status endpoint's rule through `rqm_rollback:end_rollback/2`, and returns `{error, {plugin_not_ready, Status}}` while the plugin on the node is not `ready`, so callers wait for `rqm_init_state:status()` to return `ready` first
 
@@ -312,6 +310,11 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_start.erl` (Starting a Migration)
+
+- `validate_and_start/1` - What `POST /start` calls: takes the migration lock (refusing while a migration or another start holds it), validates once, returns the migration id and starts it in the background, handing it the lock; a migration that cannot take the lock records a failed migration under that id
+- `validate_and_run/2` - What `rqm:start/1` calls once it holds the migration lock: validates, creates the migration record and runs it in the calling process
 
 ### `rqm_coordinator.erl` (Migration Coordinator)
 
@@ -385,7 +388,7 @@ The coordinator runs these on every node, as remote calls and dispatches.
 - `create_queue_status/3` - Create queue status record
 - `create_skipped_queue_status/3` - Create skipped queue record
 - `update_queue_status_*` - Various queue status updates
-- `get_migration_status/0` - Get all migrations
+- `get_all_migrations/0` - Get all migrations
 - `get_queue_migration_status/1` - Get specific migration details
 - `get_message_count/1,2` - A queue's message count. A quorum queue's read is always bounded, and raises `{message_count_unavailable, QName, Reason}` if it keeps failing; `/2` bounds a classic queue's too, raising after the given timeout. The worker reads a queue's count with a 30-second bound before it starts the queue's child, so a queue that stops answering after the checks fails just that queue instead of blocking the worker (#268); the child's own reads are bounded by the worker's timeout
 - `classic_queue_info/3` - `rabbit_amqqueue:info/2` for a classic queue, with a timeout; batch ordering uses it with the same 30-second bound, and puts a queue that does not answer last
