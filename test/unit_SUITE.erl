@@ -2394,7 +2394,7 @@ snapshot_not_permitted_on_all_nodes_message_test(_Config) ->
             "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
             [node()]
         ),
-        rqm_checks:format_snapshot_not_permitted_error(BadNodes)
+        rqm_checks_format:format_snapshot_not_permitted_error(BadNodes)
     ).
 
 %% Outside ebs mode the check must not touch EC2 at all. The check fails open,
@@ -2684,7 +2684,7 @@ snapshot_check_failure_precedence_test(_Config) ->
             "https://github.com/amazon-mq/rabbitmq-queue-migration/blob/main/docs/EC2_SETUP.md",
             [node()]
         ),
-        rqm_checks:format_validation_error(Error)
+        rqm_checks_format:format_validation_error(Error)
     ).
 
 %% Through the cluster-wide check, against this node only: the error names the
@@ -2711,12 +2711,12 @@ data_volume_not_found_on_all_nodes_message_test(_Config) ->
             "/dev/sdh, not the NVMe name the operating system shows, and restart the node).",
             [node()]
         ),
-        rqm_checks:format_validation_error(Error)
+        rqm_checks_format:format_validation_error(Error)
     ).
 
 %% Each cause has its own text; several nodes are listed in order.
 data_volume_not_found_message_names_each_cause_test(_Config) ->
-    Message = rqm_checks:format_data_volume_not_found_error([
+    Message = rqm_checks_format:format_data_volume_not_found_error([
         {a@h, #{reason => no_rabbitmq_volumes_found, ebs_volume_device => "/dev/sdf"}},
         {b@h, #{
             reason => {multiple_rabbitmq_volumes_found, ["vol-a", "vol-b"]},
@@ -3811,7 +3811,7 @@ suitability_error_counts_queues_test(_Config) ->
             "Found 2 unsuitable queue(s). Run the compatibility check to see each queue's "
             "reasons, or start with skip_unsuitable_queues to skip them."
         >>,
-        rqm_checks:format_validation_error(
+        rqm_checks_format:format_validation_error(
             {error, {unsuitable_queues, #{problematic_queues => Unsuitable}}}
         )
     ).
@@ -4161,7 +4161,7 @@ queue_count_result_reports_run_over_limit_test(_Config) ->
         #{
             check_type => queue_count,
             status => failed,
-            message => rqm_checks:format_validation_error(
+            message => rqm_checks_format:format_validation_error(
                 {error, {too_many_queues, #{queue_count => 3, max_queues => 2}}}
             )
         },
@@ -4549,7 +4549,7 @@ start_formatted_errors_give_readable_reason_test(_Config) ->
             ?assertEqual(400, maps:get(test_code, Req), Error),
             #{<<"reason">> := Reason} =
                 rabbit_json:decode(iolist_to_binary(maps:get(resp_body, Req))),
-            ?assertEqual(rqm_checks:format_validation_error({error, Error}), Reason, Error),
+            ?assertEqual(rqm_checks_format:format_validation_error({error, Error}), Reason, Error),
             %% Its own text, not the catch-all that prints the raw term.
             ?assertEqual(nomatch, binary:match(Reason, <<"Migration validation failed:">>), Error)
         end,
@@ -4577,7 +4577,7 @@ chain_failures_keep_details_and_text_test(_Config) ->
             Logs = capture_log_messages(fun() ->
                 ?assertEqual(Expected, rqm:validate_migration(#{vhost => <<"/">>}))
             end),
-            Text = rqm_checks:format_validation_error(Expected),
+            Text = rqm_checks_format:format_validation_error(Expected),
             ?assert(
                 lists:member(
                     unicode:characters_to_binary(["rqm: stopping migration: ", Text]),
@@ -4594,14 +4594,14 @@ chain_failures_keep_details_and_text_test(_Config) ->
             "max: 11 queues per node, ratio: 11.00, threshold: 1.60).",
             _/binary
         >>,
-        rqm_checks:format_validation_error({error, {queue_leaders_imbalanced, Details}})
+        rqm_checks_format:format_validation_error({error, {queue_leaders_imbalanced, Details}})
     ),
     ?assertEqual(
         <<
             "Insufficient disk space for migration. Required: 5000MB, Available: 2000MB. "
             "Free up disk space before migration."
         >>,
-        rqm_checks:format_validation_error({error, {insufficient_disk_space, Disk}})
+        rqm_checks_format:format_validation_error({error, {insufficient_disk_space, Disk}})
     ).
 
 %% The check_leader_balance/2 details for eleven leaders on one node and one
@@ -5015,7 +5015,7 @@ plugin_not_ready_error_is_readable_test(_Config) ->
             "On each affected node, run 'rabbitmq-plugins disable rabbitmq_queue_migration' "
             "followed by 'rabbitmq-plugins enable rabbitmq_queue_migration'."
         >>,
-        rqm_checks:format_validation_error(
+        rqm_checks_format:format_validation_error(
             {error,
                 {plugin_not_ready_on_nodes, [
                     {'a@host', starting}, {'b@host', {rpc_error, timeout}}
@@ -5075,7 +5075,7 @@ shovel_supervisor_not_running_test(_Config) ->
                 "and enable rabbitmq_shovel_management again if it was enabled), or restart "
                 "RabbitMQ on that node."
             >>,
-            rqm_checks:format_validation_error(
+            rqm_checks_format:format_validation_error(
                 {error,
                     {shovel_supervisor_not_running, [
                         {'a@host', stopped}, {'b@host', {rpc_error, timeout}}
@@ -5406,7 +5406,7 @@ validation_errors_are_readable_test(_Config) ->
     ],
     lists:foreach(
         fun(Error) ->
-            Text = rqm_checks:format_validation_error({error, Error}),
+            Text = rqm_checks_format:format_validation_error({error, Error}),
             ?assert(is_binary(Text)),
             ?assertEqual(
                 nomatch,
@@ -5423,7 +5423,7 @@ relaxed_checks_error_names_setting_test(_Config) ->
             "quorum_queue.property_equivalence.relaxed_checks_on_redeclaration must be set to true. "
             "It lets applications keep declaring queues as classic after they become quorum queues."
         >>,
-        rqm_checks:format_validation_error({error, relaxed_checks_disabled})
+        rqm_checks_format:format_validation_error({error, relaxed_checks_disabled})
     ).
 
 memory_error_lists_nodes_test(_Config) ->
@@ -5432,7 +5432,7 @@ memory_error_lists_nodes_test(_Config) ->
             "Memory usage exceeds 40% on 2 node(s): a@host, b@host. "
             "Reduce memory usage before migration."
         >>,
-        rqm_checks:format_validation_error(
+        rqm_checks_format:format_validation_error(
             {error,
                 {memory_usage_too_high, #{
                     max_allowed_percent => 40,
@@ -5451,7 +5451,7 @@ snapshot_in_progress_error_names_volume_test(_Config) ->
             "EBS snapshot snap-1 is in progress for volume vol-1 (state: pending). "
             "Wait for it to complete before starting a migration."
         >>,
-        rqm_checks:format_validation_error(
+        rqm_checks_format:format_validation_error(
             {error,
                 {snapshot_in_progress, #{
                     snapshot_id => "snap-1", volume_id => "vol-1", state => "pending"
@@ -5466,7 +5466,7 @@ snapshot_in_progress_error_names_node_test(_Config) ->
             "EBS snapshot snap-1 is in progress for volume vol-1 on node rabbit@b "
             "(state: pending). Wait for it to complete before starting a migration."
         >>,
-        rqm_checks:format_validation_error(
+        rqm_checks_format:format_validation_error(
             {error,
                 {snapshot_in_progress, #{
                     snapshot_id => "snap-1",
@@ -5480,7 +5480,7 @@ snapshot_in_progress_error_names_node_test(_Config) ->
 other_errors_keep_fallback_text_test(_Config) ->
     ?assertEqual(
         <<"Migration validation failed: some_future_error">>,
-        rqm_checks:format_validation_error({error, some_future_error})
+        rqm_checks_format:format_validation_error({error, some_future_error})
     ).
 
 %%--------------------------------------------------------------------
@@ -6585,7 +6585,7 @@ start_refused_while_migration_runs_test(_Config) ->
             "Wait for GET /api/queue-migration/status to report not_running "
             "before starting a migration."
         >>,
-        ?assertEqual(Reason, rqm_checks:format_validation_error({error, in_progress})),
+        ?assertEqual(Reason, rqm_checks_format:format_validation_error({error, in_progress})),
         ?assertMatch(
             #{status := failed, message := Reason},
             rqm_checks:check_migration_not_running_result()
@@ -6663,7 +6663,7 @@ start_refused_when_migration_fails_before_record_test(_Config) ->
     ?assertEqual(0, meck:num_calls(rqm_gatherer, start_link, 0)),
     ?assertEqual(
         <<"The migration failed before it started. See the broker logs, then start the migration again.">>,
-        rqm_checks:format_validation_error(Result)
+        rqm_checks_format:format_validation_error(Result)
     ),
     %% The lock was released.
     ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)).
@@ -6812,7 +6812,7 @@ migration_with_taken_id_refused_test(_Config) ->
     ?assertEqual({ok, not_running}, from_other_process(fun rqm_lock:status/0)),
     ?assertEqual(
         <<"Another migration already has this start's migration ID. Start the migration again.">>,
-        rqm_checks:format_validation_error({error, {migration_exists, MigrationId}})
+        rqm_checks_format:format_validation_error({error, {migration_exists, MigrationId}})
     ).
 
 %% Two status reads that overlap both see that nothing runs, and neither
@@ -6930,7 +6930,7 @@ unanswered_queue_fails_disk_check_test(_Config) ->
                 "size within 30 seconds: queue 'q' in vhost '/'. Check that these queues are "
                 "responsive before migration."
             >>,
-            rqm_checks:format_validation_error(
+            rqm_checks_format:format_validation_error(
                 {error,
                     {insufficient_disk_space, #{
                         reason => queue_size_unknown,
@@ -6993,7 +6993,7 @@ deleted_or_moved_queue_read_again_test(_Config) ->
 %% names at most 20 of each, counting the rest (#317).
 queue_size_refusal_by_cause_test(_Config) ->
     Names = [rabbit_misc:r(<<"/">>, queue, integer_to_binary(N)) || N <- lists:seq(1, 25)],
-    Text = rqm_checks:format_validation_error(
+    Text = rqm_checks_format:format_validation_error(
         {error,
             {insufficient_disk_space, #{
                 reason => queue_size_unknown,
@@ -7810,7 +7810,7 @@ orphaned_in_progress_blocks_start_test(_Config) ->
      || M <- [Finished]
     ],
     ?assertEqual(ok, rqm_checks:check_no_rollback_pending(true)),
-    Message = rqm_checks:format_validation_error(
+    Message = rqm_checks_format:format_validation_error(
         {error, {orphaned_in_progress, [{{1700000000000, 'rabbit@node1'}, <<"orders">>, true}]}}
     ),
     Has = fun(Part) -> binary:match(Message, Part) =/= nomatch end,
@@ -7890,7 +7890,7 @@ earlier_migration_work_blocks_start_test(_Config) ->
         {error, {orphaned_in_progress, [{Orphaned, <<"/">>, false}]}},
         rqm_checks:check_no_rollback_pending(true)
     ),
-    Message = rqm_checks:format_validation_error(
+    Message = rqm_checks_format:format_validation_error(
         {error,
             {earlier_migration_work, #{
                 nodes => ['rabbit@node2'], shovels => [{<<"orders">>, <<"migration_q1_p1">>}]
@@ -8113,7 +8113,7 @@ mark_rollback_completed_test(_Config) ->
 %% suggested only for a migration that recorded snapshots.
 rollback_pending_error_names_migration_test(_Config) ->
     Id = {1700000000000, 'rabbit@node1'},
-    Message = rqm_checks:format_validation_error(
+    Message = rqm_checks_format:format_validation_error(
         {error, {rollback_pending, [{Id, <<"orders">>, true}]}}
     ),
     Has = fun(M, Part) -> binary:match(M, Part) =/= nomatch end,
@@ -8122,7 +8122,7 @@ rollback_pending_error_names_migration_test(_Config) ->
     ?assert(Has(Message, <<"1 earlier migration(s)">>)),
     ?assert(Has(Message, <<"rollback_skipped">>)),
     ?assert(Has(Message, <<"rollback_completed">>)),
-    NoSnapshots = rqm_checks:format_validation_error(
+    NoSnapshots = rqm_checks_format:format_validation_error(
         {error, {rollback_pending, [{Id, <<"orders">>, false}]}}
     ),
     ?assert(Has(NoSnapshots, <<"rollback_skipped">>)),
@@ -8169,7 +8169,7 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
         {ok, _} = rqm_db:update_migration_rollback_pending(None, <<"q1 failed">>),
         NoSnapshots = rqm_checks:check_no_rollback_pending(),
         ?assertEqual({error, {rollback_pending, [{None, <<"/">>, false}]}}, NoSnapshots),
-        ?assertNot(Has(rqm_checks:format_validation_error(NoSnapshots), <<"restore">>)),
+        ?assertNot(Has(rqm_checks_format:format_validation_error(NoSnapshots), <<"restore">>)),
         {ok, changed, _} =
             rqm_db:transition_migration_status(None, [rollback_pending], rollback_skipped),
         Ebs = real_id_migration('ran_in_ebs@host'),
@@ -8179,7 +8179,7 @@ rollback_pending_advice_follows_recorded_snapshots_test(_Config) ->
         {ok, _} = rqm_db:update_migration_rollback_pending(Ebs, <<"q1 failed">>),
         WithSnapshots = rqm_checks:check_no_rollback_pending(),
         ?assertEqual({error, {rollback_pending, [{Ebs, <<"/">>, true}]}}, WithSnapshots),
-        ?assert(Has(rqm_checks:format_validation_error(WithSnapshots), <<"restore">>))
+        ?assert(Has(rqm_checks_format:format_validation_error(WithSnapshots), <<"restore">>))
     after
         application:unset_env(rabbitmq_queue_migration, snapshot_mode)
     end.
@@ -11035,7 +11035,7 @@ local_readiness_reports_unavailable_test(_Config) ->
     ?assertEqual(undefined, whereis(rqm_init_state)),
     NotReady = {error, {plugin_not_ready_on_nodes, [{node(), unavailable}]}},
     ?assertEqual(NotReady, rqm_checks:check_plugin_ready_on_all_nodes()),
-    Text = rqm_checks:format_validation_error(NotReady),
+    Text = rqm_checks_format:format_validation_error(NotReady),
     ?assertNotEqual(nomatch, string:find(Text, atom_to_list(node()))),
     ok = persistent_term:put(?START_FAILURE_KEY, #{started_at => 0, failed_at => 1, error => boom}),
     ?assertEqual(
@@ -11929,7 +11929,7 @@ failed_disk_reading_reported_as_unknown_test(_Config) ->
     ?assertMatch({error, {insufficient_disk_space, #{reason := disk_space_unknown}}}, Result),
     ?assertEqual(
         <<"Unable to determine free disk space on one or more cluster nodes.">>,
-        rqm_checks:format_validation_error(Result)
+        rqm_checks_format:format_validation_error(Result)
     ).
 
 %% A node whose memory reading fails is reported as unknown, naming it, not
@@ -11941,7 +11941,7 @@ failed_memory_reading_reported_as_unknown_test(_Config) ->
     ok = meck:expect(vm_memory_monitor, get_total_memory, fun() -> 100 end),
     Result = rqm_checks:check_memory_usage(),
     ?assertMatch({error, {memory_usage_unknown, #{nodes := [{_, {error, _}}]}}}, Result),
-    Text = rqm_checks:format_validation_error(Result),
+    Text = rqm_checks_format:format_validation_error(Result),
     ?assertMatch({match, _}, re:run(Text, "could not be read on 1 node\\(s\\)")),
     ?assertMatch({match, _}, re:run(Text, atom_to_list(node()))).
 

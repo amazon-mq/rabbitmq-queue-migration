@@ -324,7 +324,7 @@ handle_check_shovel_plugin({error, shovel_plugin_not_enabled}, _Opts) ->
     ),
     {error, shovel_plugin_not_enabled};
 handle_check_shovel_plugin({error, {shovel_supervisor_not_running, _}} = Error, _Opts) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error.
 
 handle_check_khepri_disabled(ok, Opts) ->
@@ -343,7 +343,7 @@ handle_check_no_rollback_pending({error, {Unresolved, _}} = Error, _Opts) when
     Unresolved =:= orphaned_in_progress;
     Unresolved =:= earlier_migration_work
 ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error;
 handle_check_no_rollback_pending({error, {plugin_not_ready_on_nodes, _}} = Error, Opts) ->
     handle_check_plugin_ready_on_all_nodes(Error, Opts).
@@ -352,14 +352,14 @@ handle_check_relaxed_checks_setting({ok, enabled}, Opts) ->
     pre_migration_validation(balanced_queue_leaders, Opts);
 handle_check_relaxed_checks_setting({error, disabled}, _Opts) ->
     Error = {error, relaxed_checks_disabled},
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error.
 
 handle_check_leader_balance({ok, balanced}, Opts) ->
     pre_migration_validation(queue_synchronization, Opts);
 handle_check_leader_balance({error, {imbalanced, Details}}, _Opts) ->
     Error = {error, {queue_leaders_imbalanced, Details}},
-    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error.
 
 handle_check_queue_synchronization(ok, Opts) ->
@@ -395,14 +395,14 @@ handle_check_queue_suitability(
     ProblematicQueues = maps:get(problematic_queues, Details, []),
     ?LOG_INFO(
         "rqm: found ~p unsuitable queue(s), will skip during migration",
-        [rqm_checks:unsuitable_queue_count(ProblematicQueues)]
+        [rqm_checks_format:unsuitable_queue_count(ProblematicQueues)]
     ),
     UpdatedOpts = opts_add_unsuitable_queues(ProblematicQueues, Opts),
     pre_migration_validation(disk_space, UpdatedOpts);
 handle_check_queue_suitability({error, {unsuitable_queues, _}} = Error, _Opts) ->
     ?LOG_ERROR(
         "rqm: stopping migration due to unsuitable queues. ~ts",
-        [rqm_checks:format_validation_error(Error)]
+        [rqm_checks_format:format_validation_error(Error)]
     ),
     Error.
 
@@ -411,10 +411,10 @@ handle_check_disk_space({ok, sufficient}, Opts) ->
 handle_check_disk_space(
     {error, {insufficient_disk_space, #{reason := Reason}}} = Error, _Opts
 ) when Reason =:= disk_space_unknown; Reason =:= queue_size_unknown ->
-    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error;
 handle_check_disk_space({error, {insufficient_disk_space, _}} = Error, _Opts) ->
-    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error.
 
 handle_check_active_alarms(ok, Opts) ->
@@ -436,7 +436,7 @@ handle_check_memory_usage({error, {memory_usage_too_high, Details}}, _Opts) ->
     ),
     {error, {memory_usage_too_high, Details}};
 handle_check_memory_usage({error, {memory_usage_unknown, _}} = Error, _Opts) ->
-    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks:format_validation_error(Error)]),
+    ?LOG_ERROR("rqm: stopping migration: ~ts", [rqm_checks_format:format_validation_error(Error)]),
     Error.
 
 handle_check_plugin_ready_on_all_nodes(ok, Opts) ->
@@ -478,17 +478,17 @@ handle_check_snapshot_permitted(ok, _Nodes, Opts) ->
 handle_check_snapshot_permitted(
     {error, {snapshot_not_permitted_on_nodes, RefusedNodes}} = Error, _Nodes, _Opts
 ) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_snapshot_not_permitted_error(RefusedNodes)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_snapshot_not_permitted_error(RefusedNodes)]),
     Error;
 handle_check_snapshot_permitted(
     {error, {no_aws_credentials_on_nodes, CredentialsNodes}} = Error, _Nodes, _Opts
 ) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_no_aws_credentials_error(CredentialsNodes)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_no_aws_credentials_error(CredentialsNodes)]),
     Error;
 handle_check_snapshot_permitted(
     {error, {data_volume_not_found_on_nodes, NotFound}} = Error, _Nodes, _Opts
 ) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_data_volume_not_found_error(NotFound)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_data_volume_not_found_error(NotFound)]),
     Error.
 
 %% The snapshot checks can take up to 30 seconds each, and pass a node they
@@ -526,7 +526,7 @@ handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
         rqm_checks:check_snapshot_not_in_progress(), Nodes, Opts
     );
 handle_check_eligible_queue_count({error, {too_many_queues, Details}} = Error, _Nodes) ->
-    ?LOG_ERROR("rqm: ~ts", [rqm_checks:format_too_many_queues_error(Details)]),
+    ?LOG_ERROR("rqm: ~ts", [rqm_checks_format:format_too_many_queues_error(Details)]),
     Error;
 handle_check_eligible_queue_count({error, _} = Error, _Nodes) ->
     Error.
@@ -656,7 +656,7 @@ create_migration_record(
         tolerance = Tolerance
     }
 ) ->
-    SkippedCount = rqm_checks:unsuitable_queue_count(UnsuitableQueues),
+    SkippedCount = rqm_checks_format:unsuitable_queue_count(UnsuitableQueues),
     try
         rqm_db:create_migration(
             MigrationId,
@@ -3457,7 +3457,7 @@ format_migration_error(_Class, {migration_failed_no_rollback, {errors, Errors}})
         ErrorCount, AbortedCount, FirstError
     ]);
 format_migration_error(_Class, {queues_over_quorum_length_limit, Over, Unknown}) ->
-    rqm_checks:format_over_quorum_length_limit_error(Over, Unknown);
+    rqm_checks_format:format_over_quorum_length_limit_error(Over, Unknown);
 format_migration_error(_Class, {preparation_failed, Reason}) when is_binary(Reason) ->
     <<"Preparation failed: ", Reason/binary>>;
 format_migration_error(_Class, {preparation_failed, Reason}) ->

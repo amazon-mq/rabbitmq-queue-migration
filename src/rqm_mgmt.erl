@@ -299,8 +299,8 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {unsuitable_queues, Details}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
-                problematic_queue_count => rqm_checks:unsuitable_queue_count(
+                reason => rqm_checks_format:format_validation_error(Error),
+                problematic_queue_count => rqm_checks_format:unsuitable_queue_count(
                     maps:get(problematic_queues, Details, [])
                 )
             }),
@@ -308,7 +308,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {queue_leaders_imbalanced, _}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error)
+                reason => rqm_checks_format:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {insufficient_disk_space, #{reason := Reason}}} = Error when
@@ -316,13 +316,13 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error)
+                reason => rqm_checks_format:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {insufficient_disk_space, Details}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 required_free_mb => maps:get(required_free_mb, Details, 0),
                 available_for_migration_mb => maps:get(available_for_migration_mb, Details, 0)
             }),
@@ -330,7 +330,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {no_eligible_queues, Details}} = Error ->
             TotalQueues = maps:get(total, Details, 0),
             UnsuitableQueues = maps:get(unsuitable, Details, 0),
-            Message = rqm_checks:format_validation_error(Error),
+            Message = rqm_checks_format:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Message,
@@ -341,7 +341,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {no_matching_queues, #{specified := Specified}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 queue_names => Specified
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
@@ -349,7 +349,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
             {unsuitable_named_queues, #{
                 specified := Specified, unsuitable := Count, not_found := NotFound
             }}} = Error ->
-            Reason = rqm_checks:format_validation_error(Error),
+            Reason = rqm_checks_format:format_validation_error(Error),
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => Reason,
@@ -361,14 +361,14 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {unsynchronized_queues, QueueNames}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 unsynchronized_queues => [rqm_mgmt_json:json_text(Name) || Name <- QueueNames]
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context});
         {error, {rollback_pending, Pending}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 rollback_pending_migration_ids => [
                     rqm_util:format_migration_id(Id)
                  || {Id, _VHost, _HasSnapshots} <- Pending
@@ -378,7 +378,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {orphaned_in_progress, Orphaned}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 orphaned_migration_ids => [
                     rqm_util:format_migration_id(Id)
                  || {Id, _VHost, _HasSnapshots} <- Orphaned
@@ -388,7 +388,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {earlier_migration_work, #{nodes := Nodes, shovels := Shovels}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 nodes_with_migration_work => Nodes,
                 migration_shovels => [#{vhost => VHost, name => Name} || {VHost, Name} <- Shovels]
             }),
@@ -396,7 +396,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, {too_many_queues, #{queue_count := QueueCount, max_queues := MaxQueues}}} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error),
+                reason => rqm_checks_format:format_validation_error(Error),
                 queue_count => QueueCount,
                 max_queues => MaxQueues
             }),
@@ -404,7 +404,7 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
         {error, _} = Error ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
-                reason => rqm_checks:format_validation_error(Error)
+                reason => rqm_checks_format:format_validation_error(Error)
             }),
             bad_request(ErrorJson, ReqData, {EndpointType, Context})
     end.
