@@ -80,12 +80,7 @@ min_queues_for_balance_check() ->
 %% @doc Get the minimum free disk space buffer in bytes
 -spec min_disk_space_buffer() -> non_neg_integer().
 min_disk_space_buffer() ->
-    case application:get_env(rabbitmq_queue_migration, min_disk_space_buffer) of
-        {ok, Value} when is_integer(Value), Value > 0 ->
-            Value;
-        _ ->
-            ?MIN_DISK_SPACE_BUFFER
-    end.
+    positive_integer(min_disk_space_buffer, ?MIN_DISK_SPACE_BUFFER).
 
 %% @doc Get the peak disk usage multiplier for migration estimation.
 %% Minimum value is 1.5 to ensure adequate safety margin.
@@ -225,12 +220,7 @@ valid_tolerance_percent(Value) ->
 %% @doc Get the shovel prefetch count
 -spec shovel_prefetch_count() -> pos_integer().
 shovel_prefetch_count() ->
-    case application:get_env(rabbitmq_queue_migration, shovel_prefetch_count) of
-        {ok, Value} when is_integer(Value), Value > 0 ->
-            Value;
-        _ ->
-            ?DEFAULT_SHOVEL_PREFETCH_COUNT
-    end.
+    positive_integer(shovel_prefetch_count, ?DEFAULT_SHOVEL_PREFETCH_COUNT).
 
 %%----------------------------------------------------------------------------
 %% Queue count and size configuration
@@ -239,22 +229,12 @@ shovel_prefetch_count() ->
 %% @doc Get the maximum number of queues allowed for migration
 -spec max_queues_for_migration() -> non_neg_integer().
 max_queues_for_migration() ->
-    case application:get_env(rabbitmq_queue_migration, max_queues_for_migration) of
-        {ok, Value} when is_integer(Value), Value > 0 ->
-            Value;
-        _ ->
-            ?MAX_QUEUES_FOR_MIGRATION
-    end.
+    positive_integer(max_queues_for_migration, ?MAX_QUEUES_FOR_MIGRATION).
 
 %% @doc Get the maximum migration duration in minutes
 -spec max_migration_duration_ms() -> non_neg_integer().
 max_migration_duration_ms() ->
-    case application:get_env(rabbitmq_queue_migration, max_migration_duration_ms) of
-        {ok, Value} when is_integer(Value), Value > 0 ->
-            Value;
-        _ ->
-            ?MAX_MIGRATION_DURATION_MS
-    end.
+    positive_integer(max_migration_duration_ms, ?MAX_MIGRATION_DURATION_MS).
 
 %%----------------------------------------------------------------------------
 %% Configuration Setup
@@ -353,4 +333,13 @@ cleanup_snapshots_on_success() ->
         _ ->
             % Default to true for invalid values
             ?DEFAULT_CLEANUP_SNAPSHOTS_ON_SUCCESS
+    end.
+
+%% The setting Key if it is a positive integer, else Default.
+positive_integer(Key, Default) ->
+    case application:get_env(rabbitmq_queue_migration, Key) of
+        {ok, Value} when is_integer(Value), Value > 0 ->
+            Value;
+        _ ->
+            Default
     end.
