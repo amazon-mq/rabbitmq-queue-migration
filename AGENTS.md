@@ -22,6 +22,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
 | `rqm_allocation.erl` | Batch allocation | Each node's share of a batch, capped at the queues it leads and kept balanced for the leader balance check |
 | `rqm_validation.erl` | Validation chain | The migration options a start runs with, and every check it runs, in order |
+| `rqm_phases.erl` | Queue migration phases | The two phases of a queue's migration: destination declared, bindings copied, messages shovelled and verified, source deleted |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -282,7 +283,7 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 ### Progress Tracking
 
 - **Update Frequency**: Configurable via `progress_update_frequency` (default: 10 messages between status writes)
-- **Verification on completion**: After the shovel reports completion, `rqm:verify_and_update_progress/5` reads the source and destination message counts and writes the actual delivered count via `rqm_db:update_queue_status_progress/3`
+- **Verification on completion**: After the shovel reports completion, `rqm_phases:verify_and_update_progress/5` reads the source and destination message counts and writes the actual delivered count via `rqm_db:update_queue_status_progress/3`
 - **Real-time Updates**: Database updated as queues complete each phase
 - **Percentage Calculation**: `rqm_mgmt_json:calculate_progress_percentage/2` computes `trunc((completed / total) * 100)`
 
@@ -307,16 +308,21 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 
 **Key Internal Functions:**
 - `mcq_qq_migration/3` - Core two-phase migration logic
-- `migrate_to_tmp_qq/3` - Phase 1: Classic → Temporary quorum
-- `tmp_qq_to_qq/3` - Phase 2: Temporary → Final quorum
-- `migrate_empty_queue_fast_path/4` - Optimized path for empty queues
-- `verify_message_counts/5` - Message count verification with tolerances
 
 ### `rqm_lock.erl` (Migration Lock)
 
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_phases.erl` (Queue Migration Phases)
+
+- `migrate_with_messages/4` - Migrate a queue that holds messages through both phases
+- `migrate_empty_queue_fast_path/4` - Optimized path for empty queues
+- `create_migration_shovel_name/2` - The name of a queue's migration shovel for a phase
+- `migrate_to_tmp_qq/3` - Phase 1: Classic → Temporary quorum
+- `tmp_qq_to_qq/3` - Phase 2: Temporary → Final quorum
+- `verify_message_counts/5` - Message count verification with tolerances
 
 ### `rqm_validation.erl` (Validation Chain)
 

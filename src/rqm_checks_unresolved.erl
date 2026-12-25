@@ -136,7 +136,7 @@ migration_shovels() ->
     ],
     lists:usort(FromParameters ++ WithoutParameter).
 
-%% As rqm:create_migration_shovel_name/2 names it, and moving from the queue
+%% As rqm_phases:create_migration_shovel_name/2 names it, and moving from the queue
 %% to its temporary queue (phase one) or back (phase two), as
 %% rqm_shovel:build_definition/4 defines it.
 is_migration_shovel(Name, Value) ->

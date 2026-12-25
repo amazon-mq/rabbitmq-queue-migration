@@ -308,7 +308,7 @@ quorum_length_limits(Queue, Resource) ->
 %% A quorum queue named Resource, declared as the migration declares it from
 %% Queue, with the policy and operator policy RabbitMQ would give it.
 would_be_quorum_queue(Queue, Resource) ->
-    %% The migration keeps the length limit arguments (rqm:convert_args/1),
+    %% The migration keeps the length limit arguments (rqm_phases:convert_args/1),
     %% and no other argument changes which policy applies.
     Args = [
         {<<"x-queue-type">>, longstr, <<"quorum">>}

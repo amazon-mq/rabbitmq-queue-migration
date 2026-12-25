@@ -5706,18 +5706,18 @@ migration_acts_as_one_user_test(_Config) ->
         destination = Source,
         args = []
     },
-    _ = rqm:copy_bindings([Binding], Source, Destination),
+    _ = rqm_phases:copy_bindings([Binding], Source, Destination),
     ?assertEqual(
         1,
         meck:num_calls(rabbit_binding, add, [Binding#binding{destination = Destination}, User])
     ),
     ok = meck:new(rabbit_amqqueue, [no_link]),
     ok = meck:expect(rabbit_amqqueue, delete, 4, {ok, 0}),
-    _ = rqm:delete_source_queue(queue, Source),
+    _ = rqm_phases:delete_source_queue(queue, Source),
     ?assertEqual(1, meck:num_calls(rabbit_amqqueue, delete, [queue, false, false, User])),
     ok = meck:expect(rabbit_amqqueue, declare, 6, {new, queue}),
     Args = [{<<"x-queue-type">>, longstr, <<"quorum">>}],
-    {new, queue} = rqm:declare_quorum_queue(Destination, Args),
+    {new, queue} = rqm_phases:declare_quorum_queue(Destination, Args),
     ?assertEqual(
         1,
         meck:num_calls(rabbit_amqqueue, declare, [Destination, true, false, Args, none, User])
@@ -5894,7 +5894,7 @@ run_shovel_wait(QueueDeadline) ->
     },
     from_other_process(fun() ->
         try
-            rqm:wait_for_shovel_completion(
+            rqm_phases:wait_for_shovel_completion(
                 <<"s">>,
                 <<"/">>,
                 rabbit_misc:r(<<"/">>, queue, <<"q">>),
