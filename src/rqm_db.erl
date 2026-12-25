@@ -595,13 +595,13 @@ queue_error_text(ErrorDetails) ->
         {Class, Reason, _Stack} ->
             rqm_util:unicode_format("~ts: ~tp", [Class, Reason]);
         {timeout, Details} ->
-            rqm_util:unicode_format("Timeout: ~p", [Details]);
+            rqm_util:unicode_format("Timeout: ~tp", [Details]);
         {queue_not_found, Details} ->
-            rqm_util:unicode_format("Queue not found: ~p", [Details]);
+            rqm_util:unicode_format("Queue not found: ~tp", [Details]);
         {node_lost, Node} ->
             rqm_util:unicode_format("Node ~ts was lost during the migration", [Node]);
         Other ->
-            rqm_util:unicode_format("Migration failed: ~p", [Other])
+            rqm_util:unicode_format("Migration failed: ~tp", [Other])
     end.
 
 %% @doc Get queue status by resource and migration ID

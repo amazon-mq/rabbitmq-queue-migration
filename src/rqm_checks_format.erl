@@ -64,7 +64,7 @@ volume_not_found(#{
         [length(VolumeIds), Device, lists:join(", ", VolumeIds)]
     );
 volume_not_found(#{reason := Reason}) ->
-    rqm_util:unicode_format("~tp", [Reason]).
+    rqm_util:term_text(Reason).
 
 -spec format_snapshot_not_permitted_error([node()]) -> binary().
 format_snapshot_not_permitted_error(RefusedNodes) ->
@@ -272,7 +272,7 @@ format_validation_error({error, {not_started, _}}) ->
     <<"The migration failed before it started. See the broker logs, then start the migration again.">>;
 %% Errors without a clause above keep this text.
 format_validation_error({error, Other}) ->
-    rqm_util:unicode_format("Migration validation failed: ~p", [Other]).
+    rqm_util:unicode_format("Migration validation failed: ~tp", [Other]).
 
 %% Names each rollback_pending migration by vhost, start time and id, so a
 %% record left from before an upgrade can be told from a fresh failure. A

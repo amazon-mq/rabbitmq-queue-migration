@@ -53,6 +53,8 @@
     parse_migration_id/1,
     to_unicode/1,
     unicode_format/2,
+    term_text/1,
+    reason_text/1,
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
     close_local_client_connections/0,
@@ -258,6 +260,19 @@ to_unicode(Arg) ->
 -spec unicode_format(string(), [term()]) -> binary().
 unicode_format(Format, Args) ->
     unicode:characters_to_binary(io_lib:format(Format, Args)).
+
+%% @doc A term as text, printed with ~tp.
+-spec term_text(term()) -> binary().
+term_text(Term) ->
+    unicode_format("~tp", [Term]).
+
+%% @doc An error reason as text. A reason already recorded as text, a binary,
+%% is returned as it is; any other term is printed with ~tp.
+-spec reason_text(term()) -> binary().
+reason_text(Reason) when is_binary(Reason) ->
+    Reason;
+reason_text(Reason) ->
+    term_text(Reason).
 
 %% =============================================================================
 %% Listener management functions for EBS snapshot preparation

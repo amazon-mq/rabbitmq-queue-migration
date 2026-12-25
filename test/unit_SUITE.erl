@@ -536,6 +536,7 @@
     failed_queue_keeps_rollback_metadata_test/1,
     failed_queue_without_record_test/1,
     failed_queue_error_keeps_unicode_test/1,
+    timeout_error_keeps_unicode_test/1,
     shovel_timeout_error_message_test/1,
     unsynchronized_queues_message_keeps_unicode_test/1,
     rollback_pending_is_sticky_test/1,
@@ -1147,6 +1148,7 @@ groups() ->
             failed_queue_keeps_rollback_metadata_test,
             failed_queue_without_record_test,
             failed_queue_error_keeps_unicode_test,
+            timeout_error_keeps_unicode_test,
             shovel_timeout_error_message_test
         ]},
         %% Not parallel: the tests share the Mnesia tables, and meck replaces
@@ -8522,6 +8524,17 @@ failed_queue_error_keeps_unicode_test(_Config) ->
     ),
     {ok, #queue_migration_status{error = Error}} = rqm_db:get_queue_status(Resource, MigrationId),
     ?assertEqual(<<"error: {badmatch,<<\"caf\x{E9}\"/utf8>>}"/utf8>>, Error).
+
+%% The other recorded errors print their details with ~tp, as the one above
+%% does (#334).
+timeout_error_keeps_unicode_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"timeout-unicode">>),
+    MigrationId = rqm_util:generate_migration_id(),
+    {ok, _} = rqm_db:update_queue_status_failed(
+        Resource, MigrationId, undefined, 0, 0, {timeout, <<"caf\x{E9}"/utf8>>}
+    ),
+    {ok, #queue_migration_status{error = Error}} = rqm_db:get_queue_status(Resource, MigrationId),
+    ?assertEqual(<<"Timeout: <<\"caf\x{E9}\"/utf8>>"/utf8>>, Error).
 
 %% A shovel timeout, recorded as the child records any failure, is stored as
 %% a readable message that names the expected count (#261).
