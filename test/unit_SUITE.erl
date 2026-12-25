@@ -539,6 +539,7 @@
     timeout_error_keeps_unicode_test/1,
     shovel_timeout_error_message_test/1,
     unsynchronized_queues_message_keeps_unicode_test/1,
+    unsynchronized_queues_message_capped_test/1,
     rollback_pending_is_sticky_test/1,
     interrupt_transition_test/1,
     rollback_completed_transition_test/1,
@@ -920,7 +921,8 @@ groups() ->
             checked_get_stops_retrying_at_deadline_test,
             status_json_converts_latin1_error_test,
             status_json_converts_latin1_queue_name_test,
-            unsynchronized_queues_message_keeps_unicode_test
+            unsynchronized_queues_message_keeps_unicode_test,
+            unsynchronized_queues_message_capped_test
         ]},
         {http_authorization, [parallel], [
             requires_admin_test
@@ -8571,6 +8573,31 @@ unsynchronized_queues_message_keeps_unicode_test(_Config) ->
         >>,
         Message
     ).
+
+%% /check names at most 20 unsynchronized queues and counts the rest, as the
+%% other refusals do (#317, #334).
+unsynchronized_queues_message_capped_test(_Config) ->
+    Names = [integer_to_binary(N) || N <- lists:seq(1, 25)],
+    Records = [
+        #unsuitable_queue{
+            resource = rabbit_misc:r(<<"/">>, queue, Name), reason = unsynchronized, details = #{}
+        }
+     || Name <- Names
+    ],
+    #{message := Message} = rqm_checks:check_queue_synchronization_result(
+        {error, {unsynchronized_queues, Records}}
+    ),
+    Listed = lists:join(", ", [
+        ["queue '", Name, "' in vhost '/'"]
+     || Name <- lists:sublist(Names, 20)
+    ]),
+    Expected = iolist_to_binary([
+        "Unsynchronized queues: ",
+        Listed,
+        " and 5 more. Wait for all mirrors to synchronize before migration, "
+        "or synchronize them with 'rabbitmqctl sync_queue'."
+    ]),
+    ?assertEqual(Expected, Message).
 
 %% =============================================================================
 %% Preparation failure

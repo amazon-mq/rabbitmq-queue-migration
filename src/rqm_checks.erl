@@ -222,19 +222,15 @@ check_queue_synchronization_result(Synchronization) ->
                 message => <<"All mirrored classic queues are fully synchronized">>
             };
         {error, {unsynchronized_queues, UnsuitableRecords}} ->
-            QueueNamesStr = lists:join(<<", ">>, [
-                rabbit_misc:rs(R#unsuitable_queue.resource)
+            QueueNames = rqm_util:capped_queue_list([
+                R#unsuitable_queue.resource
              || R <- UnsuitableRecords
             ]),
-            %% rabbit_misc:rs/1 returns code points, not bytes.
-            Message = unicode:characters_to_binary([
-                <<"Unsynchronized queues: ">>,
-                QueueNamesStr,
-                <<
-                    ". Wait for all mirrors to synchronize before migration, "
-                    "or synchronize them with 'rabbitmqctl sync_queue'."
-                >>
-            ]),
+            Message = rqm_util:unicode_format(
+                "Unsynchronized queues: ~ts. Wait for all mirrors to synchronize before "
+                "migration, or synchronize them with 'rabbitmqctl sync_queue'.",
+                [QueueNames]
+            ),
             #{
                 check_type => queue_synchronization,
                 status => failed,

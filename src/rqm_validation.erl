@@ -189,7 +189,7 @@ handle_check_queue_synchronization({error, {unsynchronized_queues, UnsuitableQue
     ?LOG_ERROR(
         "rqm: stopping migration due to unsynchronized queues: ~ts. "
         "Wait for all mirrors to synchronize before migration.",
-        [lists:join(", ", [rabbit_misc:rs(R#unsuitable_queue.resource) || R <- UnsuitableQueues])]
+        [rqm_util:queue_list([R#unsuitable_queue.resource || R <- UnsuitableQueues])]
     ),
     {error,
         {unsynchronized_queues, [

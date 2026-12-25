@@ -8,6 +8,9 @@
 -include_lib("kernel/include/logger.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 
+%% How many queue names a refusal lists before it counts the rest.
+-define(MAX_LISTED_QUEUES, 20).
+
 -define(MIGRATION_ID_CLOCK, {?MODULE, migration_id_clock}).
 %% The reason given to the client connections a migration closes.
 -define(CLOSE_REASON, "rqm: preparation").
@@ -56,6 +59,8 @@
     term_text/1,
     reason_text/1,
     node_list/1,
+    queue_list/1,
+    capped_queue_list/1,
     suspend_non_http_listeners/0,
     suspend_each_non_http_listener/0,
     close_local_client_connections/0,
@@ -279,6 +284,20 @@ reason_text(Reason) ->
 -spec node_list([node()]) -> unicode:chardata().
 node_list(Nodes) ->
     lists:join(", ", [atom_to_list(N) || N <- Nodes]).
+
+%% @doc Queue names as text, as rabbit_misc:rs/1 gives each, separated by ", ".
+-spec queue_list([rabbit_types:r(queue)]) -> unicode:chardata().
+queue_list(Resources) ->
+    lists:join(", ", [rabbit_misc:rs(R) || R <- Resources]).
+
+%% @doc As queue_list/1, naming at most ?MAX_LISTED_QUEUES queues and
+%% counting the rest, so that a refusal stays readable for many queues (#317).
+-spec capped_queue_list([rabbit_types:r(queue)]) -> unicode:chardata().
+capped_queue_list(Resources) when length(Resources) =< ?MAX_LISTED_QUEUES ->
+    queue_list(Resources);
+capped_queue_list(Resources) ->
+    {Listed, Rest} = lists:split(?MAX_LISTED_QUEUES, Resources),
+    [queue_list(Listed), unicode_format(" and ~b more", [length(Rest)])].
 
 %% =============================================================================
 %% Listener management functions for EBS snapshot preparation
