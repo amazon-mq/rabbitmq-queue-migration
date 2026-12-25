@@ -8567,7 +8567,7 @@ unsynchronized_queues_message_keeps_unicode_test(_Config) ->
 collect_preparation(Results) ->
     {ok, Gatherer} = rqm_gatherer:start_link(),
     lists:foreach(fun(Result) -> report_preparation(Gatherer, Result) end, Results),
-    catch rqm:collect_preparation_results(Gatherer, length(Results), test_lock()).
+    catch rqm_prepare:collect_preparation_results(Gatherer, length(Results), test_lock()).
 
 report_preparation(Gatherer, Result) ->
     ok = rqm_gatherer:fork(Gatherer),
@@ -8609,7 +8609,7 @@ preparation_missing_result_fails_test(_Config) ->
     ok = rqm_gatherer:finish(Gatherer),
     ?assertEqual(
         {error, {migration_preparation, {missing_results, 1}}},
-        catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+        catch rqm_prepare:collect_preparation_results(Gatherer, 2, test_lock())
     ),
     meck:wait(rqm_snapshot, cleanup_snapshot, '_', 5000),
     ?assertEqual([<<"snap-1">>], cleaned_up_snapshots()).
@@ -8628,7 +8628,7 @@ preparation_dispatch_failure_cleans_up_test(_Config) ->
     ?assertMatch(
         {'EXIT', {wait_for_processes_timeout, _}},
         from_other_process(fun() ->
-            catch rqm:dispatch_migration_preparation(
+            catch rqm_prepare:dispatch_migration_preparation(
                 [node()], Gatherer, <<"/">>, 1, test_lock()
             )
         end)
@@ -8832,7 +8832,7 @@ late_preparation_listeners_resumed_under_lock_test(_Config) ->
         from_other_process(fun() ->
             true = global:set_lock(LockId, [node()], 0),
             try
-                catch rqm:collect_preparation_results(Gatherer, 2, {LockId, [node()]})
+                catch rqm_prepare:collect_preparation_results(Gatherer, 2, {LockId, [node()]})
             after
                 global:del_lock(LockId, [node()])
             end
@@ -8908,7 +8908,7 @@ lost_node_fails_preparation_wait_test(_Config) ->
         ?assertEqual(
             {error, {migration_preparation, {node_down, Lost}}},
             from_other_process(fun() ->
-                catch rqm:collect_preparation_results(Gatherer, 1, test_lock())
+                catch rqm_prepare:collect_preparation_results(Gatherer, 1, test_lock())
             end)
         )
     after
@@ -8963,7 +8963,9 @@ peer_lost_during_preparation_test(_Config) ->
             true = global:set_lock(LockId, Nodes),
             Result =
                 try
-                    catch rqm:pre_migration_preparation(LockId, Nodes, <<"/">>, <<"peer-lost">>)
+                    catch rqm_prepare:pre_migration_preparation(
+                        LockId, Nodes, <<"/">>, <<"peer-lost">>
+                    )
                 after
                     global:del_lock(LockId, Nodes)
                 end,
@@ -9094,7 +9096,7 @@ late_node_resumed_before_others_report_test(_Config) ->
     ?assertEqual(
         {error, {migration_preparation, ?PREPARATION_ERROR}},
         from_other_process(fun() ->
-            catch rqm:collect_preparation_results(Gatherer, 3, test_lock())
+            catch rqm_prepare:collect_preparation_results(Gatherer, 3, test_lock())
         end)
     ),
     Late = #{
@@ -9140,7 +9142,7 @@ blocked_late_resume_does_not_hold_up_others_test(_Config) ->
     ?assertEqual(
         {error, {migration_preparation, ?PREPARATION_ERROR}},
         from_other_process(fun() ->
-            catch rqm:collect_preparation_results(Gatherer, 3, test_lock())
+            catch rqm_prepare:collect_preparation_results(Gatherer, 3, test_lock())
         end)
     ),
     ok = rqm_gatherer:in(Gatherer, late_result(blocking_listener)),
@@ -9187,7 +9189,7 @@ coordinator_waits_for_cleanup_lock_test(_Config) ->
             ?assertEqual(
                 {error, {migration_preparation, ?PREPARATION_ERROR}},
                 from_other_process(fun() ->
-                    catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+                    catch rqm_prepare:collect_preparation_results(Gatherer, 2, test_lock())
                 end)
             )
         end),
@@ -9223,7 +9225,7 @@ peer_resumes_own_late_listeners_test(_Config) ->
         ?assertEqual(
             {error, {migration_preparation, ?PREPARATION_ERROR}},
             from_other_process(fun() ->
-                catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+                catch rqm_prepare:collect_preparation_results(Gatherer, 2, test_lock())
             end)
         ),
         Late = #{Other => #{ebs_snapshot_state => <<"none">>}},
@@ -9263,7 +9265,7 @@ reported_node_down_waits_for_others_test(_Config) ->
     ?assertEqual(
         {error, {migration_preparation, {node_down, Reported}}},
         from_other_process(fun() ->
-            catch rqm:collect_preparation_results(Gatherer, 2, test_lock())
+            catch rqm_prepare:collect_preparation_results(Gatherer, 2, test_lock())
         end)
     ),
     ok = rqm_gatherer:in(Gatherer, prepared({<<"snap-slow">>, <<"vol-1">>, <<"i-1">>})),
@@ -9291,7 +9293,7 @@ preparation_cleanup_counts_each_node_once_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
         {#{Down => State, Slow => State}, []},
-        rqm:collect_remaining_preparation(
+        rqm_prepare:collect_remaining_preparation(
             Gatherer, 1, {#{Reported => State}, [Down]}, #{}, Deadline, false, []
         )
     ).
@@ -9332,7 +9334,7 @@ failed_preparation_does_not_wait_test(_Config) ->
             collect -> ok
         after 5000 -> exit(never_told_to_collect)
         end,
-        Self ! {collected, catch rqm:collect_preparation_results(G, 4, test_lock())},
+        Self ! {collected, catch rqm_prepare:collect_preparation_results(G, 4, test_lock())},
         exit(collector_exited)
     end),
     Gatherer =
@@ -9369,14 +9371,14 @@ failed_preparation_does_not_wait_test(_Config) ->
 
 preparation_cleanup_skips_none_mode_test(_Config) ->
     mock_snapshot_cleanup(),
-    ok = rqm:clean_up_preparation_snapshots(#{node() => #{ebs_snapshot_state => <<"none">>}}),
+    ok = rqm_prepare:clean_up_preparation_snapshots(#{node() => #{ebs_snapshot_state => <<"none">>}}),
     ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
 
 %% With cleanup_snapshots_on_success set to false, snapshots are kept.
 preparation_cleanup_honours_setting_test(_Config) ->
     application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
     mock_snapshot_cleanup(),
-    ok = rqm:clean_up_preparation_snapshots(prepared_state(<<"snap-1">>)),
+    ok = rqm_prepare:clean_up_preparation_snapshots(prepared_state(<<"snap-1">>)),
     ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
 
 %% Each node cleans up only its own snapshot; a node that cannot be reached
@@ -9386,7 +9388,7 @@ preparation_cleanup_runs_on_each_node_test(_Config) ->
     State = maps:merge(prepared_state(<<"snap-here">>), #{
         'nonode@nohost' => #{ebs_snapshot_state => {<<"snap-there">>, <<"v">>, <<"i">>}}
     }),
-    ok = rqm:clean_up_preparation_snapshots(State),
+    ok = rqm_prepare:clean_up_preparation_snapshots(State),
     ?assertEqual([<<"snap-here">>], cleaned_up_snapshots()).
 
 prepared_state(SnapshotId) ->
@@ -10713,7 +10715,7 @@ restore_wait_ends_on_lost_node_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
         {incomplete, #{a => restored}, {node_down, b}},
-        rqm:collect_restore_results(G, 2, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 2, #{}, Deadline)
     ).
 
 restore_wait_is_bounded_test(_Config) ->
@@ -10721,7 +10723,7 @@ restore_wait_is_bounded_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 200,
     ?assertEqual(
         {incomplete, #{a => restored}, timeout},
-        rqm:collect_restore_results(G, 2, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 2, #{}, Deadline)
     ),
     ?assertNot(is_process_alive(G)).
 
@@ -10732,7 +10734,8 @@ restore_wait_ignores_reported_lost_node_test(_Config) ->
     ),
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
-        {ok, #{a => restored, b => restored}}, rqm:collect_restore_results(G, 2, #{}, Deadline)
+        {ok, #{a => restored, b => restored}},
+        rqm_prepare:collect_restore_results(G, 2, #{}, Deadline)
     ),
     ?assertNot(is_process_alive(G)).
 
@@ -10751,7 +10754,7 @@ restore_wait_counts_late_report_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
         {incomplete, #{a => restored, b => restored}, {node_down, c}},
-        rqm:collect_restore_results(G, 3, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 3, #{}, Deadline)
     ).
 
 %% Fewer results than nodes, with nothing left to come, is incomplete.
@@ -10759,7 +10762,7 @@ restore_wait_reports_missing_results_test(_Config) ->
     {ok, G} = rqm_gatherer:start_link(),
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
-        {incomplete, #{}, missing_results}, rqm:collect_restore_results(G, 1, #{}, Deadline)
+        {incomplete, #{}, missing_results}, rqm_prepare:collect_restore_results(G, 1, #{}, Deadline)
     ),
     ?assertNot(is_process_alive(G)).
 
@@ -10768,7 +10771,7 @@ restore_wait_stops_gatherer_on_error_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertThrow(
         {error, {post_migration_restore, {exit, boom}}},
-        rqm:collect_restore_results(G, 2, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 2, #{}, Deadline)
     ),
     ?assertNot(is_process_alive(G)).
 
@@ -10814,7 +10817,7 @@ restore_counts_nodes_before_dispatch_test(_Config) ->
         }
     },
     try
-        ok = rqm:start_post_migration_restore_on_each_node(
+        ok = rqm_prepare:start_post_migration_restore_on_each_node(
             [node()], Watch, G, State, <<"/">>
         ),
         _Task = next_task(),
@@ -10829,7 +10832,7 @@ restore_counts_nodes_before_dispatch_test(_Config) ->
         end),
         Deadline = erlang:monotonic_time(millisecond) + 5000,
         ?assertEqual(
-            {ok, #{node() => restored}}, rqm:collect_restore_results(G, 1, #{}, Deadline)
+            {ok, #{node() => restored}}, rqm_prepare:collect_restore_results(G, 1, #{}, Deadline)
         )
     after
         rqm_dispatch:stop_node_watch(Watch),
@@ -10846,7 +10849,7 @@ restore_wait_ends_on_failed_dispatch_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertEqual(
         {incomplete, #{a => restored}, {dispatch_failed, b, boom}},
-        rqm:collect_restore_results(G, 2, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 2, #{}, Deadline)
     ),
     ?assertNot(is_process_alive(G)).
 
@@ -10856,7 +10859,7 @@ restore_wait_raises_on_error_test(_Config) ->
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     ?assertThrow(
         {error, {post_migration_restore, {boom, []}}},
-        rqm:collect_restore_results(G, 1, #{}, Deadline)
+        rqm_prepare:collect_restore_results(G, 1, #{}, Deadline)
     ).
 
 %% The migration's end reaches each node's guard, which resumes what it
@@ -10866,7 +10869,7 @@ end_migration_resumes_through_guard_test(_Config) ->
     try
         Id = migration_id(1),
         {ok, [l1], _} = rqm_listener_guard:suspend({self(), Id}),
-        ok = rqm:end_migration_on_nodes([node()], Id),
+        ok = rqm_prepare:end_migration_on_nodes([node()], Id),
         assert_resumed([l1])
     after
         stop_listener_guard(Guard)
@@ -10969,7 +10972,9 @@ rollback_hint_only_after_queue_migration_failure_test(_Config) ->
 kept_preparation_snapshots_are_named_test(_Config) ->
     ok = application:set_env(rabbitmq_queue_migration, cleanup_snapshots_on_success, false),
     Prepared = #{node() => #{ebs_snapshot_state => {<<"snap-kept">>, <<"vol-1">>, <<"i-1">>}}},
-    Logged = capture_log_messages(fun() -> ok = rqm:clean_up_preparation_snapshots(Prepared) end),
+    Logged = capture_log_messages(fun() ->
+        ok = rqm_prepare:clean_up_preparation_snapshots(Prepared)
+    end),
     ?assertMatch(
         [_],
         [M || M <- Logged, string:find(M, "keeping snapshots: snap-kept") =/= nomatch]
@@ -12311,7 +12316,7 @@ coordinator_cleanup_lists_kept_snapshots_test(_Config) ->
             migration_id => migration_id(1)
         }
     },
-    ok = rqm:clean_up_preparation_snapshots(State),
+    ok = rqm_prepare:clean_up_preparation_snapshots(State),
     ?assertEqual(
         lists:sort([
             prep_entry(), {'nonode@nohost', <<"snap-there">>, <<"v">>, <<"i">>, preparation}
@@ -12319,7 +12324,7 @@ coordinator_cleanup_lists_kept_snapshots_test(_Config) ->
         lists:sort(prep_snapshots_of(1))
     ),
     %% Listed once, however often it is recorded.
-    ok = rqm:clean_up_preparation_snapshots(State),
+    ok = rqm_prepare:clean_up_preparation_snapshots(State),
     ?assertEqual(2, length(prep_snapshots_of(1))),
     ?assertEqual(0, meck:num_calls(rqm_snapshot, cleanup_snapshot, '_')).
 
