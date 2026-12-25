@@ -400,36 +400,18 @@ over_quorum_length_limit_result(Queue, _Limits, Cause) ->
 %% the others by one call timeout at most. Results keep the queues' order: a
 %% queue's info, or `timeout' or `unreachable'.
 queues_info(Queues, Items) ->
-    Ref = make_ref(),
-    Self = self(),
-    Askers = [
-        spawn_monitor(fun() ->
-            Self !
-                {Ref, self(), rqm_checks_queue_set:queue_info(Queue, Items, ?CHECK_CALL_TIMEOUT_MS)}
-        end)
-     || Queue <- Queues
-    ],
-    Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
-    [await_queue_info(Ref, Pid, MRef, Deadline) || {Pid, MRef} <- Askers].
+    Runs = rqm_proc:run_all(
+        [
+            fun() -> rqm_checks_queue_set:queue_info(Queue, Items, ?CHECK_CALL_TIMEOUT_MS) end
+         || Queue <- Queues
+        ],
+        ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS
+    ),
+    [queue_info_result(Run) || Run <- Runs].
 
-await_queue_info(Ref, Pid, MRef, Deadline) ->
-    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
-    receive
-        {Ref, Pid, Info} ->
-            erlang:demonitor(MRef, [flush]),
-            Info;
-        {'DOWN', MRef, process, Pid, _} ->
-            unreachable
-    after Timeout ->
-        exit(Pid, kill),
-        receive
-            {'DOWN', MRef, process, Pid, _} -> ok
-        end,
-        receive
-            {Ref, Pid, Info} -> Info
-        after 0 -> timeout
-        end
-    end.
+queue_info_result({ok, Info}) -> Info;
+queue_info_result({down, _}) -> unreachable;
+queue_info_result(timeout) -> timeout.
 
 %% A queue's limit is the lower of its argument and its policy's, as both
 %% classic and quorum queues apply them.
