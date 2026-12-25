@@ -5674,11 +5674,11 @@ crashed_worker_reports_once_test(_Config) ->
 default_queue_type_set_only_when_completed_test(_Config) ->
     ok = meck:new(rabbit_vhost, [no_link]),
     ok = meck:expect(rabbit_vhost, update_metadata, 3, ok),
-    ok = rqm:maybe_set_default_queue_type(<<"/">>, interrupted, <<"quorum">>),
+    ok = rqm_coordinator:maybe_set_default_queue_type(<<"/">>, interrupted, <<"quorum">>),
     ?assertEqual(0, meck:num_calls(rabbit_vhost, update_metadata, '_')),
-    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, undefined),
+    ok = rqm_coordinator:maybe_set_default_queue_type(<<"/">>, completed, undefined),
     ?assertEqual(0, meck:num_calls(rabbit_vhost, update_metadata, '_')),
-    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
+    ok = rqm_coordinator:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
     ?assertEqual(
         1,
         meck:num_calls(
@@ -5696,7 +5696,7 @@ migration_acts_as_one_user_test(_Config) ->
     ?assertEqual(User, ?RQM_ACTING_USER),
     ok = meck:new(rabbit_vhost, [no_link]),
     ok = meck:expect(rabbit_vhost, update_metadata, 3, ok),
-    ok = rqm:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
+    ok = rqm_coordinator:maybe_set_default_queue_type(<<"/">>, completed, <<"quorum">>),
     ?assertEqual(1, meck:num_calls(rabbit_vhost, update_metadata, ['_', '_', User])),
     ok = meck:new(rabbit_binding, [no_link]),
     ok = meck:expect(rabbit_binding, add, 2, ok),
@@ -10360,20 +10360,22 @@ count_wait_reports_lost_node_test(_Config) ->
     G = gatherer_with(3, [{ok, {node_queues, a, [queue(<<"q1">>)]}}, {error, {node_down, b}}]),
     ?assertEqual(
         {node_lost, b, {node_down, b}, #{a => [queue(<<"q1">>)]}},
-        rqm:wait_for_total_queue_count(G, [a, b, c])
+        rqm_coordinator:wait_for_total_queue_count(G, [a, b, c])
     ).
 
 count_wait_reports_failed_dispatch_test(_Config) ->
     G = gatherer_with(2, [{error, {dispatch_failed, b, {error, boom}}}]),
     ?assertEqual(
         {node_lost, b, {dispatch_failed, b, {error, boom}}, #{}},
-        rqm:wait_for_total_queue_count(G, [a, b])
+        rqm_coordinator:wait_for_total_queue_count(G, [a, b])
     ).
 
 %% A lost node ends the per-queue wait; it is not counted as a queue's result.
 queue_wait_reports_lost_node_test(_Config) ->
     G = gatherer_with(3, [ok, {error, {node_down, b}}, ok]),
-    ?assertEqual({node_lost, b, {node_down, b}}, rqm:wait_for_per_queue_migration_results(G, 3)).
+    ?assertEqual(
+        {node_lost, b, {node_down, b}}, rqm_coordinator:wait_for_per_queue_migration_results(G, 3)
+    ).
 
 queue_statuses(Statuses) ->
     ok = meck:new(rqm_db, [no_link]),
@@ -10446,7 +10448,7 @@ lost_node_queues_from_its_report_test(_Config) ->
     },
     ?assertEqual(
         [queue(<<"b1">>), queue(<<"b3">>)],
-        lists:sort(rqm:mark_lost_node_queues(id, [b], NodeQueues))
+        lists:sort(rqm_coordinator:mark_lost_node_queues(id, [b], NodeQueues))
     ),
     ?assertEqual(
         [{queue(<<"b1">>), {node_lost, b}}, {queue(<<"b3">>), {node_lost, b}}],
@@ -10459,7 +10461,7 @@ lost_node_queues_without_its_report_test(_Config) ->
     queue_statuses([{<<"b1">>, in_progress}, {<<"b2">>, completed}, {<<"a1">>, in_progress}]),
     queue_leaders(#{<<"b1">> => b, <<"b2">> => b, <<"a1">> => b}),
     ?assertEqual(
-        [queue(<<"b1">>)], rqm:mark_lost_node_queues(id, [b], #{a => [queue(<<"a1">>)]})
+        [queue(<<"b1">>)], rqm_coordinator:mark_lost_node_queues(id, [b], #{a => [queue(<<"a1">>)]})
     ),
     ?assertEqual([{queue(<<"b1">>), {node_lost, b}}], failed_queues()).
 
@@ -10468,7 +10470,7 @@ lost_node_queues_without_its_report_test(_Config) ->
 lost_node_queue_of_live_node_kept_test(_Config) ->
     queue_statuses([{<<"b1">>, pending}, {<<"c1">>, pending}, {<<"x1">>, pending}]),
     queue_leaders(#{<<"b1">> => b, <<"c1">> => c}),
-    ?assertEqual([queue(<<"b1">>)], rqm:mark_lost_node_queues(id, [b], #{a => []})),
+    ?assertEqual([queue(<<"b1">>)], rqm_coordinator:mark_lost_node_queues(id, [b], #{a => []})),
     ?assertEqual([{queue(<<"b1">>), {node_lost, b}}], failed_queues()).
 
 %% A queue that ended between the read and the write keeps its status.
@@ -10480,7 +10482,7 @@ lost_node_queue_ended_meanwhile_kept_test(_Config) ->
     end),
     ?assertEqual(
         [queue(<<"b2">>)],
-        rqm:mark_lost_node_queues(id, [b], #{b => [queue(<<"b1">>), queue(<<"b2">>)]})
+        rqm_coordinator:mark_lost_node_queues(id, [b], #{b => [queue(<<"b1">>), queue(<<"b2">>)]})
     ).
 
 %% The migration is marked failed before the lost node's queues, so the other
@@ -10493,7 +10495,7 @@ lost_node_fails_migration_test(_Config) ->
     {ok, G} = rqm_gatherer:start_link(),
     ?assertError(
         {node_lost, b, {node_down, b}},
-        rqm:fail_lost_node(
+        rqm_coordinator:fail_lost_node(
             {migration_id(1), QCG, G}, [node()], b, {node_down, b}, #{b => [queue(<<"b1">>)]}
         )
     ),
@@ -10524,7 +10526,7 @@ two_lost_nodes_test(_Config) ->
     {ok, G} = rqm_gatherer:start_link(),
     ?assertError(
         {node_lost, b, {node_down, b}},
-        rqm:fail_lost_node(
+        rqm_coordinator:fail_lost_node(
             {migration_id(1), QCG, G}, [node(), b, C], b, {node_down, b}, #{b => [queue(<<"b1">>)]}
         )
     ),
@@ -10707,7 +10709,7 @@ dispatch_refused_reports_failed_dispatch_test(_Config) ->
     G = gatherer_with(1, [{error, {dispatch_failed, b, coordinator_lost}}]),
     ?assertEqual(
         {node_lost, b, {dispatch_failed, b, coordinator_lost}, #{}},
-        rqm:wait_for_total_queue_count(G, [b])
+        rqm_coordinator:wait_for_total_queue_count(G, [b])
     ).
 
 restore_wait_ends_on_lost_node_test(_Config) ->
@@ -10908,7 +10910,7 @@ kept_ebs_snapshot_ids_test(_Config) ->
     lists:foreach(
         fun({Lookup, Expected}) ->
             ok = meck:expect(rqm_db, get_migration, fun(id) -> Lookup end),
-            ?assertEqual(Expected, lists:sort(rqm:kept_ebs_snapshot_ids(id)))
+            ?assertEqual(Expected, lists:sort(rqm_coordinator:kept_ebs_snapshot_ids(id)))
         end,
         [
             {{ok, #queue_migration{id = id, snapshots = Kept}}, [<<"snap-1">>, <<"snap-2">>]},
@@ -10928,7 +10930,7 @@ kept_ebs_snapshot_ids_other_modes_test(_Config) ->
     ok = meck:expect(rqm_db, get_migration, fun(id) ->
         {ok, #queue_migration{id = id, snapshots = Recorded}}
     end),
-    ?assertEqual([], rqm:kept_ebs_snapshot_ids(id)).
+    ?assertEqual([], rqm_coordinator:kept_ebs_snapshot_ids(id)).
 
 %% A failure in the queue migration step points at the kept EBS snapshots; a
 %% failed preparation, whose snapshots are deleted, does not (#220).
@@ -12880,7 +12882,7 @@ none_mode_snapshot_entries_test(_Config) ->
 interrupted_skip_reason_is_a_list_test(_Config) ->
     Id = real_id_migration('interrupted_list@host'),
     Q = rabbit_misc:r(<<"/">>, queue, <<"q.interrupted">>),
-    {ok, _, interrupted} = rqm:handle_migration_result(
+    {ok, _, interrupted} = rqm_coordinator:handle_migration_result(
         {interrupted, [{aborted, Q, interrupted}]}, Id, erlang:system_time(second)
     ),
     [#queue_migration_status{status = skipped, error = Error}] =
