@@ -3269,7 +3269,7 @@ preparation_closes_listener_connections_after_wait_test(_Config) ->
         Self ! {listener_connections_closed, Listeners, Asked},
         1
     end),
-    {ok, State} = rqm:prepare_node_connections(<<"/">>, {self(), 1}),
+    {ok, State} = rqm_node_prepare:prepare_node_connections(<<"/">>, {self(), 1}),
     ?assertMatch(#{closed_connections := 2, suspended_listeners := [listener_1]}, State),
     ?assertEqual(
         [wait_ended, {listener_connections_closed, [listener_1], [Asked1, Asked2]}],
@@ -8654,7 +8654,7 @@ failed_connection_close_resumes_listeners_test(_Config) ->
         Self ! {resumed, Listeners},
         {ok, Listeners}
     end),
-    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    ?assertExit(noproc, rqm_node_prepare:prepare_node_connections(<<"/">>, {self(), 1})),
     %% The suspension is the coordinator's, for its migration (#297).
     ?assert(meck:called(rqm_listener_guard, suspend, [{self(), 1}])),
     receive
@@ -8682,7 +8682,7 @@ failed_preparation_leaves_superseded_listeners_test(_Config) ->
         Self ! {resumed, Listeners},
         {ok, Listeners}
     end),
-    ?assertExit(noproc, rqm:prepare_node_connections(<<"/">>, {self(), 1})),
+    ?assertExit(noproc, rqm_node_prepare:prepare_node_connections(<<"/">>, {self(), 1})),
     receive
         {resumed, Resumed} -> ct:fail({resumed, Resumed})
     after 0 ->
@@ -8765,24 +8765,25 @@ restore_resumes_through_guard_test(_Config) ->
         migration_id => migration_id(1)
     },
     ok = meck:expect(rqm_listener_guard, resume, 3, guard_resumes),
-    {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+    {ok, _} = rqm_node_prepare:restore_connection_listeners(ConnectionState),
     ?assert(meck:called(rqm_listener_guard, resume, [Token, migration_id(1), [l1]])),
     receive
         {resumed, Resumed} -> ct:fail({resumed, Resumed})
     after 0 -> ok
     end,
     ok = meck:expect(rqm_listener_guard, resume, 3, {superseded, migration_id(2)}),
-    {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+    {ok, _} = rqm_node_prepare:restore_connection_listeners(ConnectionState),
     receive
         {resumed, Superseded} -> ct:fail({resumed, Superseded})
     after 0 -> ok
     end,
     ok = meck:expect(rqm_listener_guard, resume, 3, {error, boom}),
     ?assertError(
-        {listeners_not_resumed, boom}, rqm:restore_connection_listeners(ConnectionState)
+        {listeners_not_resumed, boom},
+        rqm_node_prepare:restore_connection_listeners(ConnectionState)
     ),
     ok = meck:expect(rqm_listener_guard, resume, 3, not_held),
-    {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+    {ok, _} = rqm_node_prepare:restore_connection_listeners(ConnectionState),
     receive
         {resumed, [l1]} -> ok
     after 0 -> ct:fail(listeners_not_resumed)
@@ -8917,11 +8918,11 @@ lost_node_fails_preparation_wait_test(_Config) ->
 %% A node that goes down while the coordinator waits for its preparation result
 %% fails the start with node_down, through pre_migration_preparation and its
 %% node watch, and the migration lock is released (#289). The other node is a
-%% peer bound to 127.0.0.1, with a stand-in rqm whose preparation forks and
-%% never reports, and a stand-in worker pool. This node prepares at once. As in
-%% a start, the lock is taken on both nodes, so the preparation cleanup holds it
-%% on this node too: the status shows that the cleanup ended, rather than
-%% waiting, with the lock, for the lost node.
+%% peer bound to 127.0.0.1, with a stand-in rqm_node_prepare whose preparation
+%% forks and never reports, and a stand-in worker pool. This node prepares at
+%% once. As in a start, the lock is taken on both nodes, so the preparation
+%% cleanup holds it on this node too: the status shows that the cleanup ended,
+%% rather than waiting, with the lock, for the lost node.
 peer_lost_during_preparation_test(_Config) ->
     {ok, Peer, Other} = peer:start_link(#{
         name => peer:random_name(rqm_lost_peer),
@@ -8936,10 +8937,10 @@ peer_lost_during_preparation_test(_Config) ->
         ]
     }),
     try
-        {module, rqm} = erpc:call(Other, code, load_binary, [
-            rqm, "rqm.erl", compile_source(peer_preparation_stand_in())
+        {module, rqm_node_prepare} = erpc:call(Other, code, load_binary, [
+            rqm_node_prepare, "rqm_node_prepare.erl", compile_source(peer_preparation_stand_in())
         ]),
-        ok = erpc:call(Other, rqm, start_pool, [rqm_config:worker_pool_name()]),
+        ok = erpc:call(Other, rqm_node_prepare, start_pool, [rqm_config:worker_pool_name()]),
         %% Loaded now, so that the peer's dispatch, which has a second under
         %% TEST, does not load them from disk.
         [
@@ -8948,8 +8949,8 @@ peer_lost_during_preparation_test(_Config) ->
         ],
         true = register(rqm_peer_test, self()),
         _ = fake_pool(rqm_config:worker_pool_name()),
-        ok = meck:new(rqm, [passthrough, no_link]),
-        ok = meck:expect(rqm, start_migration_preparation_on_node, fun(Gatherer, _, _) ->
+        ok = meck:new(rqm_node_prepare, [passthrough, no_link]),
+        ok = meck:expect(rqm_node_prepare, start_migration_preparation_on_node, fun(Gatherer, _, _) ->
             ok = rqm_gatherer:fork(Gatherer),
             ok = rqm_gatherer:in(Gatherer, {ok, #{node() => #{ebs_snapshot_state => <<"none">>}}}),
             ok = rqm_gatherer:finish(Gatherer)
@@ -8986,7 +8987,7 @@ peer_lost_during_preparation_test(_Config) ->
     end.
 
 peer_preparation_stand_in() ->
-    "-module(rqm).\n"
+    "-module(rqm_node_prepare).\n"
     "-export([start_migration_preparation_on_node/3, start_pool/1]).\n"
     "start_migration_preparation_on_node(Gatherer, _VHost, _Owner) ->\n"
     "    ok = rqm_gatherer:fork(Gatherer),\n"
@@ -9041,7 +9042,7 @@ cleanup_takes_no_lock_when_nothing_pending_test(_Config) ->
 %% later migration suspended (#258, #292).
 cleanup_without_lock_skips_late_resume_test(_Config) ->
     mock_snapshot_cleanup(),
-    ok = meck:new(rqm, [passthrough, no_link]),
+    ok = meck:new(rqm_node_prepare, [passthrough, no_link]),
     Holder = hold_migration_lock(),
     try
         Logged = capture_log_messages(fun() ->
@@ -9053,7 +9054,7 @@ cleanup_without_lock_skips_late_resume_test(_Config) ->
         ?assertMatch([_], [M || M <- Logged, string:find(M, "could not take") =/= nomatch]),
         %% The cleanup reads the late result at once; give it time to act on it.
         timer:sleep(500),
-        ?assertEqual(0, meck:num_calls(rqm, resume_preparation_listeners, '_'))
+        ?assertEqual(0, meck:num_calls(rqm_node_prepare, resume_preparation_listeners, '_'))
     after
         exit(Holder, kill)
     end.
@@ -9067,7 +9068,7 @@ drained_node_not_resumed_after_failed_preparation_test(_Config) ->
     {ok, PreparationState} = prepared(<<"none">>),
     ?assertMatch(
         {ok, #{resumed := false, reason := draining}},
-        rqm:resume_preparation_listeners(PreparationState)
+        rqm_node_prepare:resume_preparation_listeners(PreparationState)
     ),
     ?assertEqual(0, meck:num_calls(rqm_util, resume_non_http_listeners, '_')),
     ?assertEqual(0, meck:num_calls(rqm_listener_guard, resume, '_')).
@@ -9195,8 +9196,8 @@ coordinator_waits_for_cleanup_lock_test(_Config) ->
     end.
 
 %% Each late node resumes its own listeners: the cleanup asks the node that
-%% prepared late, here a peer bound to 127.0.0.1 with a stand-in rqm, not the
-%% node it runs on (#292).
+%% prepared late, here a peer bound to 127.0.0.1 with a stand-in
+%% rqm_node_prepare, not the node it runs on (#292).
 peer_resumes_own_late_listeners_test(_Config) ->
     {ok, Peer, Other} = peer:start_link(#{
         name => peer:random_name(rqm_late_peer),
@@ -9209,8 +9210,8 @@ peer_resumes_own_late_listeners_test(_Config) ->
         ]
     }),
     try
-        {module, rqm} = erpc:call(Other, code, load_binary, [
-            rqm, "rqm.erl", compile_source(peer_resume_stand_in())
+        {module, rqm_node_prepare} = erpc:call(Other, code, load_binary, [
+            rqm_node_prepare, "rqm_node_prepare.erl", compile_source(peer_resume_stand_in())
         ]),
         true = register(rqm_peer_test, self()),
         mock_snapshot_cleanup(),
@@ -9239,7 +9240,7 @@ peer_resumes_own_late_listeners_test(_Config) ->
     end.
 
 peer_resume_stand_in() ->
-    "-module(rqm).\n"
+    "-module(rqm_node_prepare).\n"
     "-export([resume_preparation_listeners/1]).\n"
     "resume_preparation_listeners(PreparationState) ->\n"
     "    [Coordinator | _] = nodes(connected),\n"
@@ -10072,7 +10073,7 @@ restore_releases_guard_test(_Config) ->
             }
         },
         #{node() := #{connection_preparation_state := ConnectionState}} = State,
-        {ok, _} = rqm:restore_connection_listeners(ConnectionState),
+        {ok, _} = rqm_node_prepare:restore_connection_listeners(ConnectionState),
         assert_resumed([l1]),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed()
@@ -10104,7 +10105,7 @@ late_preparation_left_to_guard_test(_Config) ->
         assert_resumed([l1]),
         ?assertEqual(
             {ok, #{resumed_by => rqm_listener_guard}},
-            rqm:resume_preparation_listeners(late_state(Token))
+            rqm_node_prepare:resume_preparation_listeners(late_state(Token))
         ),
         assert_not_resumed()
     after
@@ -10118,7 +10119,7 @@ late_preparation_resumed_when_guard_does_not_own_test(_Config) ->
     try
         Coordinator = coordinator(),
         {ok, [l1], Token} = rqm_listener_guard:suspend({Coordinator, migration_id(1)}),
-        {ok, _} = rqm:resume_preparation_listeners(late_state(Token)),
+        {ok, _} = rqm_node_prepare:resume_preparation_listeners(late_state(Token)),
         assert_resumed([l1]),
         ok = stop_coordinator(Coordinator),
         assert_not_resumed()
@@ -10135,7 +10136,7 @@ late_resume_after_newer_suspension_test(_Config) ->
         {ok, [l1], Late} = rqm_listener_guard:suspend({Failed, migration_id(1)}),
         Newer = coordinator(),
         {ok, [l1], _} = rqm_listener_guard:suspend({Newer, migration_id(2)}),
-        {ok, _} = rqm:resume_preparation_listeners(late_state(Late)),
+        {ok, _} = rqm_node_prepare:resume_preparation_listeners(late_state(Late)),
         assert_not_resumed(),
         ok = stop_coordinator(Failed),
         assert_not_resumed(),
@@ -10150,9 +10151,9 @@ late_resume_after_newer_suspension_test(_Config) ->
 late_preparation_resumed_without_guard_token_test(_Config) ->
     Guard = start_listener_guard(),
     try
-        {ok, _} = rqm:resume_preparation_listeners(late_state(make_ref())),
+        {ok, _} = rqm_node_prepare:resume_preparation_listeners(late_state(make_ref())),
         assert_resumed([l1]),
-        {ok, _} = rqm:resume_preparation_listeners(late_state(undefined)),
+        {ok, _} = rqm_node_prepare:resume_preparation_listeners(late_state(undefined)),
         assert_resumed([l1])
     after
         stop_listener_guard(Guard)
@@ -10788,7 +10789,7 @@ restore_task_reports_exit_test(_Config) ->
             node => node(), vhost => <<"/">>, suspended_listeners => [l1]
         }
     },
-    ok = rqm:start_post_migration_restore_on_node(G, State, <<"/">>),
+    ok = rqm_node_prepare:start_post_migration_restore_on_node(G, State, <<"/">>),
     Task = next_task(),
     ok = Task(),
     ?assertEqual({value, {error, {exit, gone}}}, rqm_gatherer:out(G)),
@@ -12270,10 +12271,10 @@ prep_snapshot_handed_to_coordinator_cleanup_test(_Config) ->
                 connection_preparation_state => #{guard_token => Token}
             }
         },
-        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        ?assertEqual(ok, rqm_node_prepare:clean_up_preparation_snapshot(State)),
         ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token)),
         ok = rqm_listener_guard:coordinator_done(Owner, false),
-        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        ?assertEqual(ok, rqm_node_prepare:clean_up_preparation_snapshot(State)),
         assert_resumed([l1]),
         timer:sleep(200),
         ?assertEqual([<<"snap-prep">>], cleaned_up_snapshots())
@@ -12517,7 +12518,7 @@ kept_prep_snapshot_handed_to_cleanup_test(_Config) ->
                 connection_preparation_state => #{guard_token => Token}
             }
         },
-        ?assertEqual(ok, rqm:clean_up_preparation_snapshot(State)),
+        ?assertEqual(ok, rqm_node_prepare:clean_up_preparation_snapshot(State)),
         assert_snapshot_deleted(),
         ?assertEqual(unknown, rqm_listener_guard:take_snapshot(Token))
     after
@@ -12833,15 +12834,19 @@ check_shares_timed_out_queues_with_disk_check_test(_Config) ->
 node_snapshot_shapes_test(_Config) ->
     Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
     Tar = {<<"/tmp/a/n.tar.gz">>, <<"/tmp/a/">>, <<"host">>},
-    ?assertEqual(Ebs, rqm:node_snapshot(#{ebs_snapshot_state => Ebs})),
-    ?assertEqual(Tar, rqm:node_snapshot(#{ebs_snapshot_state => Tar})),
+    ?assertEqual(Ebs, rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => Ebs})),
+    ?assertEqual(Tar, rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => Tar})),
     ?assertEqual(
-        {<<"none">>, <<"none">>, <<>>}, rqm:node_snapshot(#{ebs_snapshot_state => <<"none">>})
+        {<<"none">>, <<"none">>, <<>>},
+        rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => <<"none">>})
     ),
-    ?assertEqual(none, rqm:node_snapshot(#{})),
-    ?assertEqual(none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, <<"vol-1">>}})),
+    ?assertEqual(none, rqm_node_prepare:node_snapshot(#{})),
     ?assertEqual(
-        none, rqm:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, undefined, <<"i-1">>}})
+        none, rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, <<"vol-1">>}})
+    ),
+    ?assertEqual(
+        none,
+        rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, undefined, <<"i-1">>}})
     ).
 
 %% In snapshot mode none, the migration record lists the placeholder entry
@@ -12851,13 +12856,13 @@ none_mode_snapshot_entries_test(_Config) ->
     Ebs = {<<"snap-1">>, <<"vol-1">>, <<"i-1">>},
     ?assertEqual(
         [{'a@host', <<"none">>, <<"none">>, <<>>}],
-        rqm:extract_snapshots_from_preparation_state(#{
+        rqm_node_prepare:extract_snapshots_from_preparation_state(#{
             'a@host' => #{ebs_snapshot_state => <<"none">>}
         })
     ),
     ?assertEqual(
         [{'a@host', <<"snap-1">>, <<"vol-1">>, <<"i-1">>}],
-        rqm:extract_snapshots_from_preparation_state(#{
+        rqm_node_prepare:extract_snapshots_from_preparation_state(#{
             'a@host' => #{ebs_snapshot_state => Ebs},
             'b@host' => #{}
         })
