@@ -5202,7 +5202,7 @@ batch_allocation_follows_leaders_test(_Config) ->
     mock_classic_queues([scope_queue(N, #{leader => 'c@host'}) || N <- [<<"m.0">>, <<"m.1">>]]),
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 0}, {'c@host', 1}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(1, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(1, smallest_first))
     ).
 
 %% When every node leads enough queues, the split is the same as 2.0.0's.
@@ -5210,7 +5210,7 @@ batch_allocation_splits_evenly_test(_Config) ->
     mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 5) ++ led_by('c@host', 5)),
     ?assertEqual(
         [{'a@host', 4}, {'b@host', 3}, {'c@host', 3}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
     ).
 
 %% A node's unused share goes to the nodes that lead more queues.
@@ -5218,7 +5218,7 @@ batch_allocation_gives_spare_to_other_nodes_test(_Config) ->
     mock_classic_queues(led_by('b@host', 1) ++ led_by('c@host', 5)),
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 1}, {'c@host', 3}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, largest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, largest_first))
     ).
 
 %% Repeated batches keep passing the leader balance check, which counts the
@@ -5250,7 +5250,7 @@ run_batches(Remaining, Skip, #migration_opts{batch_size = BatchSize} = Opts, Bat
      || Name <- lists:usort([R#unsuitable_queue.resource#resource.name || R <- Skip])
     ],
     mock_classic_queues(lists:append([led_by(N, C) || {N, C} <- Remaining]) ++ Unsuitable),
-    Shares = rqm:compute_node_allocations(?ALLOC_NODES, Opts),
+    Shares = rqm_allocation:compute_node_allocations(?ALLOC_NODES, Opts),
     ?assertEqual(BatchSize, lists:sum([S || {_, S} <- Shares])),
     Left = [{N, C - proplists:get_value(N, Shares)} || {N, C} <- Remaining],
     Held = maps:from_list([
@@ -5273,13 +5273,13 @@ batch_allocation_moves_only_as_needed_test(_Config) ->
     mock_classic_queues(led_by('a@host', 16) ++ led_by('b@host', 10) ++ led_by('c@host', 10)),
     ?assertEqual(
         [{'a@host', 4}, {'b@host', 1}, {'c@host', 1}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(6, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(6, smallest_first))
     ),
     _ = meck:unload(),
     mock_classic_queues(led_by('a@host', 10) ++ led_by('b@host', 12) ++ led_by('c@host', 16)),
     ?assertEqual(
         [{'a@host', 10}, {'b@host', 8}, {'c@host', 10}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(28, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(28, smallest_first))
     ),
     _ = meck:unload(),
     Ten = [list_to_atom("n" ++ integer_to_list(I) ++ "@host") || I <- lists:seq(1, 10)],
@@ -5289,7 +5289,7 @@ batch_allocation_moves_only_as_needed_test(_Config) ->
     ),
     ?assertEqual(
         [{X, 3}, {Y, 5} | [{N, 4} || N <- Others]],
-        rqm:compute_node_allocations(Ten, allocation_opts(40, smallest_first))
+        rqm_allocation:compute_node_allocations(Ten, allocation_opts(40, smallest_first))
     ),
     _ = meck:unload(),
     mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 4) ++ led_by('c@host', 5)),
@@ -5300,7 +5300,7 @@ batch_allocation_moves_only_as_needed_test(_Config) ->
     Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
-        rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, Opts1)
     ).
 
 %% When no move between the shares passes the check, the nodes leading the
@@ -5310,11 +5310,11 @@ batch_allocation_drains_lightest_nodes_test(_Config) ->
     mock_classic_queues(led_by('a@host', 10) ++ led_by('b@host', 10) ++ led_by('c@host', 2)),
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 0}, {'c@host', 2}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(2, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(2, smallest_first))
     ),
     ?assertEqual(
         [{'a@host', 1}, {'b@host', 1}, {'c@host', 2}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(4, smallest_first))
     ),
     _ = meck:unload(),
     Four = ['a@host', 'b@host', 'c@host', 'd@host'],
@@ -5323,13 +5323,13 @@ batch_allocation_drains_lightest_nodes_test(_Config) ->
     ),
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 0}, {'c@host', 1}, {'d@host', 2}],
-        rqm:compute_node_allocations(Four, allocation_opts(3, smallest_first))
+        rqm_allocation:compute_node_allocations(Four, allocation_opts(3, smallest_first))
     ),
     %% A node that leads skipped queues cannot be drained: they stay classic.
     _ = meck:unload(),
     ?assertEqual(
         [{'a@host', 4}, {'b@host', 8}, {'c@host', 3}],
-        rqm:compute_node_allocations(?ALLOC_NODES, skipped_a_opts(5, 15))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, skipped_a_opts(5, 15))
     ).
 
 %% a leads 10 queues, the first SkippedCount of them skipped; b and c lead 8.
@@ -5371,12 +5371,14 @@ batch_allocation_warns_when_unbalanced_test(_Config) ->
         Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
         ?assertEqual(
             [{'a@host', 0}, {'b@host', 2}, {'c@host', 1}],
-            rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
+            rqm_allocation:compute_node_allocations(?ALLOC_NODES, Opts1)
         ),
         ?assertEqual(1, count_unbalanced_warnings()),
         _ = meck:unload(),
         mock_classic_queues(led_by('a@host', 5) ++ led_by('b@host', 5) ++ led_by('c@host', 5)),
-        _ = rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(3, smallest_first)),
+        _ = rqm_allocation:compute_node_allocations(
+            ?ALLOC_NODES, allocation_opts(3, smallest_first)
+        ),
         ?assertEqual(0, count_unbalanced_warnings()),
         %% b leads a skipped queue, so it cannot be drained.
         _ = meck:unload(),
@@ -5390,12 +5392,12 @@ batch_allocation_warns_when_unbalanced_test(_Config) ->
         OptsAB1 = OptsAB0#migration_opts{unsuitable_queues = SkippedAB},
         ?assertEqual(
             [{'a@host', 0}, {'b@host', 2}, {'c@host', 2}],
-            rqm:compute_node_allocations(?ALLOC_NODES, OptsAB1)
+            rqm_allocation:compute_node_allocations(?ALLOC_NODES, OptsAB1)
         ),
         ?assertEqual(1, count_unbalanced_warnings()),
         %% A split that only draining gets to pass logs nothing either.
         _ = meck:unload(),
-        _ = rqm:compute_node_allocations(?ALLOC_NODES, skipped_a_opts(5, 15)),
+        _ = rqm_allocation:compute_node_allocations(?ALLOC_NODES, skipped_a_opts(5, 15)),
         ?assertEqual(0, count_unbalanced_warnings())
     after
         logger:remove_primary_filter(allocation_capture)
@@ -5417,7 +5419,7 @@ batch_allocation_excludes_skipped_queues_test(_Config) ->
     Opts1 = Opts0#migration_opts{unsuitable_queues = Skipped},
     ?assertEqual(
         [{'a@host', 0}, {'b@host', 1}, {'c@host', 0}],
-        rqm:compute_node_allocations(?ALLOC_NODES, Opts1)
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, Opts1)
     ).
 
 batch_allocation_caps_at_eligible_queues_test(_Config) ->
@@ -5429,19 +5431,20 @@ batch_allocation_caps_at_eligible_queues_test(_Config) ->
     ]),
     ?assertEqual(
         [{'a@host', 1}, {'b@host', 0}, {'c@host', 2}],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(10, smallest_first))
     ).
 
 %% Without batch_size, or with queue_names, every node migrates all its queues.
 batch_allocation_without_batch_size_test(_Config) ->
     ?assertEqual(
         [{N, all} || N <- ?ALLOC_NODES],
-        rqm:compute_node_allocations(?ALLOC_NODES, allocation_opts(all, smallest_first))
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, allocation_opts(all, smallest_first))
     ),
     Opts = allocation_opts(1, smallest_first),
     Named = Opts#migration_opts{queue_names = [<<"m.a">>]},
     ?assertEqual(
-        [{N, all} || N <- ?ALLOC_NODES], rqm:compute_node_allocations(?ALLOC_NODES, Named)
+        [{N, all} || N <- ?ALLOC_NODES],
+        rqm_allocation:compute_node_allocations(?ALLOC_NODES, Named)
     ).
 
 %% Every error the validation chain returns that the start endpoint's 400
