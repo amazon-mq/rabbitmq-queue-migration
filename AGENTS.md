@@ -20,6 +20,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_lock.erl` | Migration lock | Takes the global migration lock for a start; whether a migration is running (`migration_running/0`, `status/0`) |
 | `rqm_migration_error.erl` | Migration errors | The error text stored in a failed migration's record; the migration id as the engine's log lines show it |
 | `rqm_dispatch.erl` | Migration dispatch | The node watch that reports a lost node or a failed dispatch, the dispatch processes, and task submission to the worker pool |
+| `rqm_allocation.erl` | Batch allocation | Each node's share of a batch, capped at the queues it leads and kept balanced for the leader balance check |
 | `rqm_db.erl` | State management | Mnesia database operations, progress tracking, rollback state |
 | `rqm_mgmt.erl` | HTTP API | REST endpoints for migration control and status monitoring |
 | `rqm_mgmt_json.erl` | HTTP API JSON | Migration and queue status records as the HTTP API's JSON |
@@ -315,6 +316,10 @@ GET  /api/queue-migration/status/:id      # Specific migration details
 - `status/0` - Get overall migration system status: `{ok, in_progress}` while a migration runs or a start is being checked, `{ok, not_running}` otherwise
 - `migration_running/0` - Whether a migration is running, as a start would find it; status reads share one requester id
 - `get_queue_migrate_lock/1` - Take the migration lock on the given nodes for `rqm:start/1`, under a fresh id
+
+### `rqm_allocation.erl` (Batch Allocation)
+
+- `compute_node_allocations/2` - Each node's share of the run, `[{Node, all | Count}]`: `all` without a batch limit; otherwise the batch split evenly, no node given more than the queues it leads, then rebalanced for the leader balance check, as described under Batch Migration Feature below
 
 ### `rqm_dispatch.erl` (Migration Dispatch)
 
@@ -844,7 +849,7 @@ Performance varies significantly based on:
 ### Batch Migration Feature
 - **Batch Size**: `batch_size` parameter limits number of queues per migration
 - **Batch Order**: `batch_order` parameter controls selection order (smallest_first, largest_first)
-- **Per-node split**: `rqm:compute_node_allocations/2` splits the batch evenly across the nodes, but never gives a node more than the eligible queues it leads; the spare goes to nodes that lead more. A run therefore moves `min(eligible, batch_size)` queues (#185). If that split would leave the leaders too uneven for the next start's leader balance check (which also counts skipped queues), queues are moved one at a time from the lightest node's share to the heaviest node that can give one, until it passes or no move helps; a node the run would leave leading none is taken from only when no other move helps (#188). If no move helps, the nodes leading the fewest queues, all of which the run can take, are drained, since the check ignores a node leading none; if that does not pass either, the even split is kept and a warning is logged (#217). Each node then picks its share in `batch_order` among the queues it leads.
+- **Per-node split**: `rqm_allocation:compute_node_allocations/2` splits the batch evenly across the nodes, but never gives a node more than the eligible queues it leads; the spare goes to nodes that lead more. A run therefore moves `min(eligible, batch_size)` queues (#185). If that split would leave the leaders too uneven for the next start's leader balance check (which also counts skipped queues), queues are moved one at a time from the lightest node's share to the heaviest node that can give one, until it passes or no move helps; a node the run would leave leading none is taken from only when no other move helps (#188). If no move helps, the nodes leading the fewest queues, all of which the run can take, are drained, since the check ignores a node leading none; if that does not pass either, the even split is kept and a warning is logged (#217). Each node then picks its share in `batch_order` among the queues it leads.
 - **Integration Tests**: BatchMigrationTest validates feature works correctly
 - **Bug Fix**: Fixed batch migration using wrong queue list (EligibleQueues2 vs EligibleQueues3)
 
