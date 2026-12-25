@@ -217,7 +217,9 @@ estimate_queues_disk_usage(Queues, TimedOut) ->
 %% asked from its own process. A queue whose process has not answered by the
 %% deadline counts as timed out, and one whose asker crashed as unreachable.
 %% Answers are taken as they arrive, so a late queue does not make the
-%% others wait behind it (#317); results keep the queues' order. A queue in
+%% others wait behind it (#317); results keep the queues' order, and
+%% the warnings for queues that failed or did not answer are logged once
+%% every answer is in. A queue in
 %% TimedOut is not asked, and counts as timed out.
 -spec queues_disk_usage([amqqueue:amqqueue()], [rabbit_types:r(queue)]) ->
     [non_neg_integer() | {unanswered, rabbit_types:r(queue), unanswered_cause()}].
@@ -238,67 +240,34 @@ queues_disk_usage(Queues, TimedOut) ->
         {Index, {unanswered, amqqueue:get_name(Queue), timeout}}
      || {Index, Queue} <- NotAsked
     ]),
-    Ref = make_ref(),
-    Self = self(),
     %% A queue asked again after it could not be asked has only what is left
     %% of one call timeout, so that its answer still arrives before the
     %% deadline below.
     AskDeadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS,
-    Askers = maps:from_list([
-        begin
-            {Pid, MRef} = spawn_monitor(fun() ->
-                Self ! {Ref, self(), get_queue_disk_usage(Queue, AskDeadline)}
-            end),
-            {Pid, {Index, amqqueue:get_name(Queue), MRef}}
-        end
-     || {Index, Queue} <- ToAsk
-    ]),
-    %% Each call has its own timeout, so this deadline only bounds an asker
-    %% that is stuck somewhere else.
-    Deadline = erlang:monotonic_time(millisecond) + ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS,
-    Results = await_disk_usages(Ref, Askers, Deadline, Results0),
+    %% Each call has its own timeout, so this wait only bounds an asker that
+    %% is stuck somewhere else.
+    Runs = rqm_proc:run_all(
+        [fun() -> get_queue_disk_usage(Queue, AskDeadline) end || {_Index, Queue} <- ToAsk],
+        ?CHECK_CALL_TIMEOUT_MS + ?QUEUE_ASK_MARGIN_MS
+    ),
+    Results = lists:foldl(fun disk_usage_result/2, Results0, lists:zip(ToAsk, Runs)),
     [maps:get(Index, Results) || Index <- lists:seq(1, length(Queues))].
 
-await_disk_usages(_Ref, Askers, _Deadline, Results) when map_size(Askers) =:= 0 ->
-    Results;
-await_disk_usages(Ref, Askers, Deadline, Results) ->
-    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
-    receive
-        {Ref, Pid, Usage} when is_map_key(Pid, Askers) ->
-            {Index, _Name, MRef} = maps:get(Pid, Askers),
-            erlang:demonitor(MRef, [flush]),
-            await_disk_usages(Ref, maps:remove(Pid, Askers), Deadline, Results#{Index => Usage});
-        {'DOWN', _, process, Pid, Reason} when is_map_key(Pid, Askers) ->
-            {Index, Name, _} = maps:get(Pid, Askers),
-            ?LOG_WARNING(
-                "rqm: disk: asking queue ~ts for its size failed: ~tp",
-                [rabbit_misc:rs(Name), Reason]
-            ),
-            Results1 = Results#{Index => {unanswered, Name, unreachable}},
-            await_disk_usages(Ref, maps:remove(Pid, Askers), Deadline, Results1)
-    after Timeout ->
-        maps:fold(
-            fun(Pid, Asker, Acc) -> stop_disk_usage_asker(Ref, Pid, Asker, Acc) end, Results, Askers
-        )
-    end.
-
-%% Stops an asker that has not answered by the deadline, and waits for it
-%% to be gone, so that no answer it sent is left in the caller's mailbox. An
-%% answer it sent just before it was stopped is still used.
-stop_disk_usage_asker(Ref, Pid, {Index, Name, MRef}, Results) ->
-    exit(Pid, kill),
-    receive
-        {'DOWN', MRef, process, Pid, _} -> ok
-    end,
-    receive
-        {Ref, Pid, Usage} ->
-            Results#{Index => Usage}
-    after 0 ->
-        ?LOG_WARNING("rqm: disk: queue ~ts did not report its size in time", [
-            rabbit_misc:rs(Name)
-        ]),
-        Results#{Index => {unanswered, Name, timeout}}
-    end.
+disk_usage_result({{Index, _Queue}, {ok, Usage}}, Results) ->
+    Results#{Index => Usage};
+disk_usage_result({{Index, Queue}, {down, Reason}}, Results) ->
+    Name = amqqueue:get_name(Queue),
+    ?LOG_WARNING(
+        "rqm: disk: asking queue ~ts for its size failed: ~tp",
+        [rabbit_misc:rs(Name), Reason]
+    ),
+    Results#{Index => {unanswered, Name, unreachable}};
+disk_usage_result({{Index, Queue}, timeout}, Results) ->
+    Name = amqqueue:get_name(Queue),
+    ?LOG_WARNING("rqm: disk: queue ~ts did not report its size in time", [
+        rabbit_misc:rs(Name)
+    ]),
+    Results#{Index => {unanswered, Name, timeout}}.
 
 estimate_peak_usage(QueueCount, TotalUsage) ->
     % Apply multiplier for peak usage during migration.

@@ -462,6 +462,9 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 
 - `remote_alive/2` - Whether a process is running, asking its node with a bounded call if it is remote; `unreachable` if that node does not answer in time. The listener guard and `rqm_prep_snapshots` use it for the coordinator
 - `await_down/2` - Wait until a deadline for monitored processes to exit, and return the ones still running, with their monitors removed; the caller decides whether to kill them. `rqm_util:close_listener_connections/2` and the late-resume wait of a failed preparation's cleanup (`rqm_prepare`) use it
+- `run/2` - Run a function in a process of its own, killed if it takes longer than a timeout: `{ok, Result}`, `{'EXIT', Reason}` as `catch` gives it, or `timeout`, dropping a result sent just before the kill. `rqm_shovel` reads the shovel supervisor's children with it
+- `run_all/2` - Run functions in processes of their own, all at once, for one timeout from when the last one started, taking each answer as it arrives: `{ok, Result}`, `{down, Reason}` or `timeout` for each, in order, keeping a result sent just before the kill. The disk check asks each queue for its size with it, and the over-length-limit check each queue for its length
+- `stop/3` - Kill a monitored process, wait for it to be gone, and take the `{Pid, Ref, Result}` it sent just before, if any, out of the mailbox; `run/2`, `run_all/2` and the queue worker's `stop_child/3` use it
 
 ### `rqm_gatherer.erl` (Distributed Result Collection)
 

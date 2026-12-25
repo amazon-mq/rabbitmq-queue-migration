@@ -568,14 +568,10 @@ worker_wait_periods() ->
 stop_child(CPid, Ref, Timeout) ->
     MRef = erlang:monitor(process, CPid),
     unlink(CPid),
-    exit(CPid, kill),
-    receive
-        {'DOWN', MRef, process, CPid, _} -> ok
-    end,
-    receive
-        {CPid, Ref, Late} -> Late
-    after 0 -> Timeout
-    end.
+    stopped_child(rqm_proc:stop(CPid, MRef, Ref), Timeout).
+
+stopped_child({ok, Late}, _Timeout) -> Late;
+stopped_child(none, Timeout) -> Timeout.
 
 %% A child can mark its queue failed and be stopped before it reports. Its
 %% reason is then kept rather than replaced by the worker's timeout, and is
