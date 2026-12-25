@@ -7,6 +7,9 @@
 %% running node.
 -module(rqm_checks_plugin).
 
+-include("rqm.hrl").
+-include("rqm_checks.hrl").
+
 -export([
     check_plugin_ready_on_all_nodes/0,
     local_plugin_status/0
@@ -36,7 +39,7 @@ plugin_status_on(Node) when Node =:= node() ->
     local_plugin_status();
 plugin_status_on(Node) ->
     try
-        erpc:call(Node, rqm_init_state, status, [], 5000)
+        erpc:call(Node, rqm_init_state, status, [], ?STATUS_CALL_TIMEOUT_MS)
     catch
         error:{erpc, Reason} -> {rpc_error, Reason};
         Class:Reason -> {rpc_error, {Class, Reason}}

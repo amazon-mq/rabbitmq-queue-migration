@@ -16,3 +16,7 @@
 -define(CHECK_CALL_TIMEOUT_MS, ?THIRTY_SECONDS_MS).
 -define(QUEUE_ASK_MARGIN_MS, 5000).
 -endif.
+
+%% How long a check waits for a node to report a status of its own (the
+%% shovel supervisor, the plugin), in TEST builds too.
+-define(STATUS_CALL_TIMEOUT_MS, 5000).
