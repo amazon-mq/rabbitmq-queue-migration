@@ -453,6 +453,7 @@
     start_formatted_errors_give_readable_reason_test/1,
     chain_failures_keep_details_and_text_test/1,
     status_converts_latin1_vhost_name_test/1,
+    display_id_keeps_unicode_test/1,
     check_all_route_checks_vhost_named_all_test/1,
     check_reads_queue_checks_once_test/1,
     check_reads_queue_set_once_test/1,
@@ -1031,6 +1032,7 @@ groups() ->
             start_formatted_errors_give_readable_reason_test,
             chain_failures_keep_details_and_text_test,
             status_converts_latin1_vhost_name_test,
+            display_id_keeps_unicode_test,
             check_all_route_checks_vhost_named_all_test,
             check_reads_queue_checks_once_test,
             check_reads_queue_set_once_test,
@@ -4514,6 +4516,19 @@ status_converts_latin1_vhost_name_test(_Config) ->
     #{<<"resource">> := #{<<"vhost">> := QVHost}} =
         rabbit_json:decode(rabbit_json:encode(rqm_mgmt_json:queue_status_to_json(Q))),
     ?assertEqual(<<"caf\x{E9}"/utf8>>, QVHost).
+
+%% The display id keeps a UTF-8 vhost, and a node name outside Latin-1, as
+%% UTF-8, and takes a vhost that is not valid UTF-8 as Latin-1 (#334).
+display_id_keeps_unicode_test(_Config) ->
+    Node = list_to_atom([$r, $a, $b, $b, $i, $t, $@, 16#4F60, 16#597D]),
+    ?assertEqual(
+        <<"\x{6CE8}\x{6587} (1970-01-01 00:00:00) on rabbit@\x{4F60}\x{597D}"/utf8>>,
+        rqm_util:format_display_id({0, Node}, <<"\x{6CE8}\x{6587}"/utf8>>)
+    ),
+    ?assertEqual(
+        <<"caf\x{E9} (1970-01-01 00:00:00) on rabbit@host"/utf8>>,
+        rqm_util:format_display_id({0, 'rabbit@host'}, <<"caf", 16#E9>>)
+    ).
 
 %% A start refused for unsynchronized queues gets its 400 even when a queue
 %% name is not valid UTF-8, with the name shown as Latin-1 (#215).
