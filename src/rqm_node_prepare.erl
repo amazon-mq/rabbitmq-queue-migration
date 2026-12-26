@@ -369,8 +369,8 @@ restore_connection_listeners(
             ?LOG_DEBUG("rqm: the listener guard resumes the listeners for vhost ~ts", [VHost]);
         {superseded, NewerMigrationId} ->
             ?LOG_WARNING(
-                "rqm: not resuming listeners for vhost ~ts: migration ~tp has suspended them since",
-                [VHost, NewerMigrationId]
+                "rqm: not resuming listeners for vhost ~ts: migration ~ts has suspended them since",
+                [VHost, rqm_util:format_migration_id(NewerMigrationId)]
             );
         not_held ->
             {ok, _ResumedListeners} = rqm_util:resume_non_http_listeners(SuspendedListeners)

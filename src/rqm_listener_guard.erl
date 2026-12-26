@@ -380,9 +380,9 @@ handle_call({suspend, {Coordinator, MigrationId}}, _From, #state{newest = Newest
     Newest =/= undefined, MigrationId < Newest
 ->
     ?LOG_WARNING(
-        "rqm: not suspending listeners for migration ~tp: a newer migration, ~tp, already "
+        "rqm: not suspending listeners for migration ~ts: a newer migration, ~ts, already "
         "suspended them on this node",
-        [MigrationId, Newest]
+        [rqm_util:format_migration_id(MigrationId), rqm_util:format_migration_id(Newest)]
     ),
     {reply, {error, {superseded, Newest}}, State#state{
         lost = remember({Coordinator, MigrationId}, State)
@@ -393,8 +393,8 @@ handle_call(
     case not is_lost(Owner, State0) andalso is_alive(Coordinator) of
         false ->
             ?LOG_WARNING(
-                "rqm: not suspending listeners for migration ~tp: its coordinator ~tp has ended",
-                [MigrationId, Coordinator]
+                "rqm: not suspending listeners for migration ~ts: its coordinator ~tp has ended",
+                [rqm_util:format_migration_id(MigrationId), Coordinator]
             ),
             {reply, {error, coordinator_lost}, State0#state{lost = remember(Owner, State0)}};
         true ->

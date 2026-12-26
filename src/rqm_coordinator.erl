@@ -54,7 +54,7 @@ run_created_migration(
         "queue_names=~tp, tolerance=~w, allow_message_ttl=~w, "
         "set_default_queue_type=~tp",
         [
-            rqm_migration_error:format_migration_id(MigrationId),
+            rqm_util:format_migration_id(MigrationId),
             VHost,
             SkipUnsuitableQueues,
             BatchSize,
@@ -239,13 +239,13 @@ handle_migration_exception(
     {ErrorCount, AbortedCount} = rqm_migration_error:count_errors_and_aborted(Errors),
     ?LOG_WARNING(
         "rqm: migration ~s failed, rollback is pending! ~p error(s), ~p aborted",
-        [rqm_migration_error:format_migration_id(MigrationId), ErrorCount, AbortedCount]
+        [rqm_util:format_migration_id(MigrationId), ErrorCount, AbortedCount]
     ),
     case rqm_db:get_migration(MigrationId) of
         {ok, #queue_migration{status = rollback_pending}} ->
             ?LOG_INFO(
                 "rqm: migration ~s status is rollback_pending, updating error message for HOTW rollback",
-                [rqm_migration_error:format_migration_id(MigrationId)]
+                [rqm_util:format_migration_id(MigrationId)]
             ),
             ErrorReason = rqm_migration_error:format_migration_error(Class, Ex),
             {ok, _} = rqm_db:update_migration_error(MigrationId, ErrorReason),
@@ -258,17 +258,17 @@ handle_migration_exception(Class, Ex, Stack, MigrationId) ->
     case Ex of
         {badmatch, _} ->
             ?LOG_ERROR("rqm: badmatch error in migration ~s", [
-                rqm_migration_error:format_migration_id(MigrationId)
+                rqm_util:format_migration_id(MigrationId)
             ]);
         {migration_failed_no_rollback, {errors, Errors}} ->
             {ErrorCount, AbortedCount} = rqm_migration_error:count_errors_and_aborted(Errors),
             ?LOG_WARNING(
                 "rqm: migration ~s failed but no rollback is needed! ~p error(s), ~p aborted",
-                [rqm_migration_error:format_migration_id(MigrationId), ErrorCount, AbortedCount]
+                [rqm_util:format_migration_id(MigrationId), ErrorCount, AbortedCount]
             );
         _ ->
             ?LOG_ERROR("rqm: unexpected error in migration ~s: ~tp", [
-                rqm_migration_error:format_migration_id(MigrationId), Ex
+                rqm_util:format_migration_id(MigrationId), Ex
             ])
     end,
     update_migration_failed_safe(Class, Ex, MigrationId).
@@ -276,7 +276,7 @@ handle_migration_exception(Class, Ex, Stack, MigrationId) ->
 log_migration_exception(Class, Ex, Stack, MigrationId) ->
     ?LOG_ERROR(
         "rqm: CRITICAL EXCEPTION in migration ~s: ~tp",
-        [rqm_migration_error:format_migration_id(MigrationId), Class]
+        [rqm_util:format_migration_id(MigrationId), Class]
     ),
     ?LOG_ERROR("~tp:~tp~n~tp", [Class, Ex, Stack]).
 
@@ -287,14 +287,14 @@ update_migration_failed_safe(Class, Ex, MigrationId) ->
             ok;
         {error, not_found} ->
             ?LOG_DEBUG("rqm: migration ~s not found in database (failed before creation)", [
-                rqm_migration_error:format_migration_id(MigrationId)
+                rqm_util:format_migration_id(MigrationId)
             ]),
             ok
     end.
 
 post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus) ->
     ?LOG_INFO("rqm: retrieving final statistics for migration ~s", [
-        rqm_migration_error:format_migration_id(MigrationId)
+        rqm_util:format_migration_id(MigrationId)
     ]),
     {ok, Migration} = rqm_db:get_migration(MigrationId),
     TotalQueues = Migration#queue_migration.total_queues,
@@ -303,7 +303,7 @@ post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus) ->
     ?LOG_INFO(
         "rqm: marking migration ~s as ~tp (~w of ~w queues completed)",
         [
-            rqm_migration_error:format_migration_id(MigrationId),
+            rqm_util:format_migration_id(MigrationId),
             CompletionStatus,
             CompletedQueues,
             TotalQueues
@@ -312,7 +312,7 @@ post_migration_stats(Nodes, MigrationId, MigrationDuration, CompletionStatus) ->
     {ok, _} = rqm_db:update_migration_completed(MigrationId, CompletionStatus),
 
     ?LOG_INFO("rqm: SUMMARY for migration ~s:", [
-        rqm_migration_error:format_migration_id(MigrationId)
+        rqm_util:format_migration_id(MigrationId)
     ]),
     ?LOG_INFO("rqm:   Duration: ~w seconds", [MigrationDuration]),
     ?LOG_INFO("rqm:   Total queues processed: ~w", [TotalQueues]),
@@ -329,21 +329,21 @@ mcq_qq_migration(
 ) ->
     ?LOG_INFO(
         "rqm: starting migration ~s for vhost ~tp on nodes ~tp",
-        [rqm_migration_error:format_migration_id(MigrationId), VHost, Nodes]
+        [rqm_util:format_migration_id(MigrationId), VHost, Nodes]
     ),
     Start = erlang:system_time(second),
 
     ok = store_snapshot_information(MigrationId, PreparationState),
 
     ?LOG_DEBUG("rqm: starting rqm_gatherer for migration ~s", [
-        rqm_migration_error:format_migration_id(MigrationId)
+        rqm_util:format_migration_id(MigrationId)
     ]),
     {ok, Gatherer} = rqm_gatherer:start_link(),
     {ok, QueueCountGatherer} = rqm_gatherer:start_link(),
 
     ?LOG_DEBUG(
         "rqm: dispatching work to ~w nodes for migration ~s",
-        [length(Nodes), rqm_migration_error:format_migration_id(MigrationId)]
+        [length(Nodes), rqm_util:format_migration_id(MigrationId)]
     ),
 
     NodeAllocations = rqm_allocation:compute_node_allocations(Nodes, Opts),
@@ -370,7 +370,7 @@ mcq_qq_migration(
 
         ?LOG_DEBUG(
             "rqm: waiting for all workers to complete migrating ~tp queues (migration ~s)",
-            [TotalQueueCount, rqm_migration_error:format_migration_id(MigrationId)]
+            [TotalQueueCount, rqm_util:format_migration_id(MigrationId)]
         ),
 
         ok = rqm_dispatch:wait_for_monitored_processes(
@@ -408,7 +408,7 @@ fail_lost_node({MigrationId, QueueCountGatherer, Gatherer}, Nodes, Node, Reason,
     ?LOG_ERROR(
         "rqm: migration ~s lost node ~tp (~tp); stopping the migration. Queues already "
         "migrating on other nodes may still finish",
-        [rqm_migration_error:format_migration_id(MigrationId), Node, Reason]
+        [rqm_util:format_migration_id(MigrationId), Node, Reason]
     ),
     %% First, so that no queue starts from here on.
     {ok, _} = rqm_db:update_migration_failed(
@@ -467,13 +467,13 @@ leader_node(Resource) ->
     end.
 
 handle_migration_result({ok, _Results}, MigrationId, Start) ->
-    ?LOG_INFO("rqm: migration ~s completed", [rqm_migration_error:format_migration_id(MigrationId)]),
+    ?LOG_INFO("rqm: migration ~s completed", [rqm_util:format_migration_id(MigrationId)]),
     End = erlang:system_time(second),
     Duration = End - Start,
     {ok, Duration, completed};
 handle_migration_result({interrupted, Results}, MigrationId, Start) ->
     ?LOG_INFO("rqm: migration ~s interrupted", [
-        rqm_migration_error:format_migration_id(MigrationId)
+        rqm_util:format_migration_id(MigrationId)
     ]),
     InterruptedQueues = [Resource || {aborted, Resource, interrupted} <- Results],
     _ = [
@@ -488,20 +488,20 @@ handle_migration_result({interrupted, Results}, MigrationId, Start) ->
 handle_migration_result({error, Errors}, MigrationId, _Start) ->
     ?LOG_WARNING(
         "rqm: checking rollback status for migration ~s",
-        [rqm_migration_error:format_migration_id(MigrationId)]
+        [rqm_util:format_migration_id(MigrationId)]
     ),
     {ok, MigrationRecord} = rqm_db:get_migration(MigrationId),
     case MigrationRecord#queue_migration.status of
         rollback_pending ->
             ?LOG_CRITICAL(
                 "rqm: rollback_pending | migration_id ~s",
-                [rqm_migration_error:format_migration_id(MigrationId)]
+                [rqm_util:format_migration_id(MigrationId)]
             ),
             error({migration_failed_rollback_pending, {errors, Errors}});
         OtherStatus ->
             ?LOG_WARNING(
                 "rqm: migration ~s failed but no rollback needed (status: ~tp)",
-                [rqm_migration_error:format_migration_id(MigrationId), OtherStatus]
+                [rqm_util:format_migration_id(MigrationId), OtherStatus]
             ),
             error({migration_failed_no_rollback, {errors, Errors}})
     end.
@@ -614,11 +614,11 @@ store_snapshot_information(MigrationId, PreparationState) ->
     case Snapshots of
         [] ->
             ?LOG_DEBUG("rqm: no snapshots to store for migration ~s", [
-                rqm_migration_error:format_migration_id(MigrationId)
+                rqm_util:format_migration_id(MigrationId)
             ]);
         _ ->
             ?LOG_DEBUG("rqm: storing ~p snapshots for migration ~s", [
-                length(Snapshots), rqm_migration_error:format_migration_id(MigrationId)
+                length(Snapshots), rqm_util:format_migration_id(MigrationId)
             ]),
             {ok, _} = rqm_db:update_migration_snapshots(MigrationId, Snapshots)
     end,
