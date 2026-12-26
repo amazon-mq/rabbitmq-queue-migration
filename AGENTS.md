@@ -514,6 +514,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `node_list/1` - Node names as text, separated by `, `
 - `queue_list/1` - Queue names as text, separated by `, `
 - `capped_queue_list/1` - As `queue_list/1`, naming at most 20 queues and counting the rest; the readable check reasons and the `/check` synchronization row use it (#317)
+- `datetime_text/1` - A `calendar:datetime()` as `YYYY-MM-DD HH:MM:SS`, as the status endpoints and `format_display_id/2` show times
 - `suspend_non_http_listeners/0` - Suspend AMQP listeners for snapshot preparation
 - `suspend_each_non_http_listener/0` - The same, but a failure also returns the listeners it suspended, so the listener guard can resume just those
 - `resume_non_http_listeners/1` - Resume previously suspended listeners
