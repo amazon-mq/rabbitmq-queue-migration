@@ -240,18 +240,9 @@ await_late_resumes([]) ->
     ok;
 await_late_resumes([{_Pid, _MRef, LastStarted} | _] = Resumes) ->
     Deadline = LastStarted + ?PREPARATION_CLEANUP_TIMEOUT_MS + ?LATE_RESUME_MARGIN_MS,
-    lists:foreach(fun(Resume) -> await_late_resume(Resume, Deadline) end, Resumes).
-
-await_late_resume({Pid, MRef, _Started}, Deadline) ->
-    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
-    receive
-        {'DOWN', MRef, process, Pid, _Reason} ->
-            ok
-    after Timeout ->
-        true = erlang:demonitor(MRef, [flush]),
-        true = exit(Pid, kill),
-        ok
-    end.
+    Monitors = maps:from_list([{MRef, Pid} || {Pid, MRef, _Started} <- Resumes]),
+    Left = rqm_proc:await_down(Monitors, Deadline),
+    lists:foreach(fun(Pid) -> true = exit(Pid, kill) end, Left).
 
 resume_late_preparation_listeners(PreparedLater) ->
     case maps:keys(PreparedLater) of

@@ -461,6 +461,7 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 ### `rqm_proc.erl` (Process Helpers)
 
 - `remote_alive/2` - Whether a process is running, asking its node with a bounded call if it is remote; `unreachable` if that node does not answer in time. The listener guard and `rqm_prep_snapshots` use it for the coordinator
+- `await_down/2` - Wait until a deadline for monitored processes to exit, and return the ones still running, with their monitors removed; the caller decides whether to kill them. `rqm_util:close_listener_connections/2` and the late-resume wait of a failed preparation's cleanup (`rqm_prepare`) use it
 
 ### `rqm_gatherer.erl` (Distributed Result Collection)
 
