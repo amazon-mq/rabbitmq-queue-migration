@@ -930,16 +930,8 @@ remember(Owner, #state{lost = Lost}) ->
 is_alive(Coordinator) ->
     alive_check(Coordinator) =/= false.
 
-alive_check(Coordinator) when node(Coordinator) =:= node() ->
-    is_process_alive(Coordinator);
 alive_check(Coordinator) ->
-    try
-        erpc:call(
-            node(Coordinator), erlang, is_process_alive, [Coordinator], ?ALIVE_CHECK_TIMEOUT_MS
-        )
-    catch
-        _:_ -> unreachable
-    end.
+    rqm_proc:remote_alive(Coordinator, ?ALIVE_CHECK_TIMEOUT_MS).
 
 schedule_recheck(MRef) ->
     _ = erlang:send_after(?RECHECK_INTERVAL_MS, self(), {recheck, MRef}),

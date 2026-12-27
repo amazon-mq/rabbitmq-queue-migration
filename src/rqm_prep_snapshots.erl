@@ -394,20 +394,12 @@ pending_state(MigrationId, Id) ->
             not_found
     end.
 
-coordinator_alive(Coordinator) when node(Coordinator) =:= node() ->
-    is_process_alive(Coordinator);
 coordinator_alive(Coordinator) ->
-    try
-        erpc:call(
-            node(Coordinator),
-            erlang,
-            is_process_alive,
-            [Coordinator],
-            ?COORDINATOR_CHECK_TIMEOUT_MS
-        )
-    catch
-        _:_ -> unknown
-    end.
+    Alive = rqm_proc:remote_alive(Coordinator, ?COORDINATOR_CHECK_TIMEOUT_MS),
+    known_alive(Alive).
+
+known_alive(unreachable) -> unknown;
+known_alive(Alive) when is_boolean(Alive) -> Alive.
 
 read_pending(File) ->
     case file:read_file(File) of

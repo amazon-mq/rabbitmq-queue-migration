@@ -49,6 +49,7 @@ This plugin provides a production-ready solution for migrating mirrored classic 
 | `rqm_snapshot.erl` | Snapshot management | Creates EBS or tar-based snapshots during pre-migration preparation |
 | `rqm_ebs.erl` | AWS EBS operations | Low-level EBS snapshot creation/deletion, volume discovery |
 | `rqm_db_queue.erl` | Queue database queries | Query queues by vhost/type, supports both Mnesia and Khepri |
+| `rqm_proc.erl` | Process helpers | Process checks shared by the plugin's modules, using only OTP calls so that any module can use them |
 | `rqm_gatherer.erl` | Distributed result collection | Coordinates asynchronous task results across cluster nodes |
 | `rqm_listener_guard.erl` | Listener guard | Watches the coordinator of the migration that suspended this node's listeners, and resumes them if that coordinator is lost (after this node's own migration work ends); holds the snapshot this node took during preparation until the migration restores the listeners or is lost |
 | `rqm_prep_snapshots.erl` | Preparation snapshots | Deletes, or keeps and lists, the snapshot a node took for a migration that failed or lost its coordinator before its queue work started (#298, #335). Preparation also notes the snapshot in `rqm_preparation_snapshot` in the node's data directory, removed before the next preparation's snapshot and when the snapshot is deleted. `recover_pending/0`, run when the plugin starts and before it reports ready, handles a note left across a restart: it checks that the coordinator has ended before it reads the record, deletes the snapshot if the record then lists no snapshot for a rollback and the snapshot mode is the one it was taken in, and otherwise keeps it, listing or logging it. Preparation fails if it cannot remove an earlier note (#434) |
@@ -456,6 +457,10 @@ A locally registered gen_server under `rqm_sup`. Preparation suspends listeners 
 - `work_begin/1`, `work_done/1` - Count a dispatch for `{Coordinator, MigrationId}`; `work_begin/1` refuses a dispatch for a migration whose coordinator is lost or has ended it. The resume waits until no work is counted
 
 **Safety rules:** no resume while local work is counted, a lost connection is rechecked (up to 5 minutes) rather than taken as a lost coordinator, a draining node is not resumed, and only the watched suspension is ever resumed.
+
+### `rqm_proc.erl` (Process Helpers)
+
+- `remote_alive/2` - Whether a process is running, asking its node with a bounded call if it is remote; `unreachable` if that node does not answer in time. The listener guard and `rqm_prep_snapshots` use it for the coordinator
 
 ### `rqm_gatherer.erl` (Distributed Result Collection)
 
