@@ -401,32 +401,17 @@ get_all_migrations() ->
 %% @doc Create a queue status record
 -spec create_queue_status(#resource{}, term()) -> {ok, #queue_migration_status{}}.
 create_queue_status(Resource, MigrationId) ->
-    QueueStatus = #queue_migration_status{
-        key = {Resource, MigrationId},
-        queue_resource = Resource,
-        migration_id = MigrationId,
-        started_at = undefined,
-        completed_at = undefined,
-        total_messages = 0,
-        migrated_messages = 0,
-        status = pending,
-        error = undefined
-    },
+    QueueStatus = new_queue_status(Resource, MigrationId, pending),
     mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
 %% @doc Create a skipped queue status record
 -spec create_skipped_queue_status(#resource{}, term(), term()) -> {ok, #queue_migration_status{}}.
 create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
-    QueueStatus = #queue_migration_status{
-        key = {Resource, MigrationId},
-        queue_resource = Resource,
-        migration_id = MigrationId,
+    New = new_queue_status(Resource, MigrationId, skipped),
+    QueueStatus = New#queue_migration_status{
         started_at = os:timestamp(),
         completed_at = os:timestamp(),
-        total_messages = 0,
-        migrated_messages = 0,
-        status = skipped,
         error = SkipReason
     },
     mnesia:dirty_write(QueueStatus),
@@ -436,33 +421,16 @@ create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
 -spec update_queue_status_started(#resource{}, term(), non_neg_integer()) ->
     {ok, #queue_migration_status{}} | {error, not_found}.
 update_queue_status_started(Resource, MigrationId, TotalMessageCount) ->
-    Key = {Resource, MigrationId},
-    case mnesia:dirty_read(queue_migration_status, Key) of
-        [] ->
-            % Create record if it doesn't exist
-            QueueStatus = #queue_migration_status{
-                key = Key,
-                queue_resource = Resource,
-                migration_id = MigrationId,
-                started_at = os:timestamp(),
-                completed_at = undefined,
-                total_messages = TotalMessageCount,
-                migrated_messages = 0,
-                status = in_progress,
-                error = undefined
-            },
-            mnesia:dirty_write(QueueStatus),
-            {ok, QueueStatus};
-        [Status] ->
-            % Update status to in_progress with message count
-            UpdatedStatus = Status#queue_migration_status{
-                started_at = os:timestamp(),
-                total_messages = TotalMessageCount,
-                status = in_progress
-            },
-            mnesia:dirty_write(UpdatedStatus),
-            {ok, UpdatedStatus}
-    end.
+    %% A queue without a record gets one.
+    New = new_queue_status(Resource, MigrationId, in_progress),
+    Status = queue_status_or(New),
+    UpdatedStatus = Status#queue_migration_status{
+        started_at = os:timestamp(),
+        total_messages = TotalMessageCount,
+        status = in_progress
+    },
+    mnesia:dirty_write(UpdatedStatus),
+    {ok, UpdatedStatus}.
 
 %% @doc Update queue migration progress
 -spec update_queue_status_progress(#resource{}, term(), non_neg_integer()) ->
@@ -486,21 +454,8 @@ update_queue_status_progress(Resource, MigrationId, CurrentMigratedMessageCount)
 %% and bindings.
 -spec update_queue_status_completed(#resource{}, term()) -> {ok, #queue_migration_status{}}.
 update_queue_status_completed(Resource, MigrationId) ->
-    Key = {Resource, MigrationId},
-    Status0 =
-        case mnesia:dirty_read(queue_migration_status, Key) of
-            [Status] ->
-                Status;
-            [] ->
-                #queue_migration_status{
-                    key = Key,
-                    queue_resource = Resource,
-                    migration_id = MigrationId,
-                    total_messages = 0,
-                    migrated_messages = 0,
-                    status = completed
-                }
-        end,
+    New = new_queue_status(Resource, MigrationId, completed),
+    Status0 = queue_status_or(New),
     QueueStatus = Status0#queue_migration_status{
         completed_at = os:timestamp(),
         status = completed,
@@ -528,30 +483,18 @@ update_queue_status_failed(
     %% and bindings, its message counts, including the migrated count that
     %% verification measured, and its start time when the caller does not know
     %% it. The caller's counts are used only when there is no record.
-    Key = {Resource, MigrationId},
-    Status0 =
-        case mnesia:dirty_read(queue_migration_status, Key) of
-            [Status] ->
-                Status;
-            [] ->
-                #queue_migration_status{
-                    key = Key,
-                    queue_resource = Resource,
-                    migration_id = MigrationId,
-                    total_messages = TotalMessages,
-                    migrated_messages = MigratedMessages,
-                    status = failed
-                }
-        end,
-    QueueStatus = Status0#queue_migration_status{
+    New = new_queue_status(Resource, MigrationId, failed),
+    Default = New#queue_migration_status{
+        total_messages = TotalMessages, migrated_messages = MigratedMessages
+    },
+    Status0 = queue_status_or(Default),
+    Failed = failed_queue_status(Status0, ErrorMsg),
+    QueueStatus = Failed#queue_migration_status{
         started_at =
             case StartedAt of
                 undefined -> Status0#queue_migration_status.started_at;
                 _ -> StartedAt
-            end,
-        completed_at = os:timestamp(),
-        status = failed,
-        error = ErrorMsg
+            end
     },
     ok = mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
@@ -570,9 +513,7 @@ fail_unfinished_queue(Resource, MigrationId, ErrorDetails) ->
             [#queue_migration_status{status = S} = Status] when
                 S =:= pending; S =:= in_progress
             ->
-                ok = mnesia:write(Status#queue_migration_status{
-                    completed_at = os:timestamp(), status = failed, error = ErrorMsg
-                }),
+                ok = mnesia:write(failed_queue_status(Status, ErrorMsg)),
                 failed;
             _ ->
                 not_unfinished
@@ -581,6 +522,31 @@ fail_unfinished_queue(Resource, MigrationId, ErrorDetails) ->
     case mnesia:transaction(Fail) of
         {atomic, Result} -> {ok, Result};
         {aborted, Reason} -> {error, Reason}
+    end.
+
+%% A queue's status record before it is written: no times, no messages and
+%% no error.
+new_queue_status(Resource, MigrationId, Status) ->
+    #queue_migration_status{
+        key = {Resource, MigrationId},
+        queue_resource = Resource,
+        migration_id = MigrationId,
+        total_messages = 0,
+        migrated_messages = 0,
+        status = Status
+    }.
+
+%% A queue's status record marked failed now, with the error's text.
+failed_queue_status(Status, ErrorMsg) ->
+    Status#queue_migration_status{
+        completed_at = os:timestamp(), status = failed, error = ErrorMsg
+    }.
+
+%% The queue's stored status record, or Default if it has none.
+queue_status_or(#queue_migration_status{key = Key} = Default) ->
+    case mnesia:dirty_read(queue_migration_status, Key) of
+        [Status] -> Status;
+        [] -> Default
     end.
 
 queue_error_text(ErrorDetails) ->
