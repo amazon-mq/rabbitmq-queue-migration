@@ -42,26 +42,32 @@ compute_node_allocations(
         all ->
             [{Node, all} || Node <- Nodes];
         Limit ->
-            AllQueues = rqm_checks_queue_set:migration_queues(VHost, QueueNames),
-            Led = count_by_leader(
-                rqm_checks_queue_set:exclude_skipped(AllQueues, UnsuitableQueues)
-            ),
-            Held = maps:merge(maps:from_keys(Nodes, 0), count_by_leader(AllQueues)),
-            Shares0 = spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0)),
-            Shares =
-                case keep_leaders_balanced(Nodes, Led, Held, Shares0) of
-                    {balanced, Balanced} ->
-                        Balanced;
-                    unbalanced ->
-                        case drain_lightest_nodes(Nodes, Led, Held, Limit) of
-                            {balanced, Drained} ->
-                                Drained;
-                            unbalanced ->
-                                warn_leaders_unbalanced(VHost, Nodes, Held, Shares0),
-                                Shares0
-                        end
-                end,
-            [{N, maps:get(N, Shares)} || N <- Nodes]
+            batch_allocations(Nodes, VHost, QueueNames, UnsuitableQueues, Limit)
+    end.
+
+batch_allocations(Nodes, VHost, QueueNames, UnsuitableQueues, Limit) ->
+    AllQueues = rqm_checks_queue_set:migration_queues(VHost, QueueNames),
+    Led = count_by_leader(rqm_checks_queue_set:exclude_skipped(AllQueues, UnsuitableQueues)),
+    Held = maps:merge(maps:from_keys(Nodes, 0), count_by_leader(AllQueues)),
+    Shares0 = spread_batch(Nodes, Led, Limit, maps:from_keys(Nodes, 0)),
+    Shares = balanced_shares(Nodes, Led, Held, Limit, Shares0, VHost),
+    [{N, maps:get(N, Shares)} || N <- Nodes].
+
+%% The even split moved towards balance, or else with the lightest nodes
+%% drained, or else as it is.
+balanced_shares(Nodes, Led, Held, Limit, Shares0, VHost) ->
+    case keep_leaders_balanced(Nodes, Led, Held, Shares0) of
+        {balanced, Balanced} -> Balanced;
+        unbalanced -> drained_shares(Nodes, Led, Held, Limit, Shares0, VHost)
+    end.
+
+drained_shares(Nodes, Led, Held, Limit, Shares0, VHost) ->
+    case drain_lightest_nodes(Nodes, Led, Held, Limit) of
+        {balanced, Drained} ->
+            Drained;
+        unbalanced ->
+            ok = warn_leaders_unbalanced(VHost, Nodes, Held, Shares0),
+            Shares0
     end.
 
 %% The nodes that hold queues and whose every queue this run can take, fewest
@@ -85,17 +91,19 @@ drain_lightest_nodes(_Nodes, _Led, _Held, _Left, [], _Drained) ->
 drain_lightest_nodes(Nodes, Led, Held, Left, [Node | Drainable], Drained0) ->
     case maps:get(Node, Held) of
         Count when Count =< Left ->
-            Drained = Drained0#{Node => Count},
-            Rest = [N || N <- Nodes, not is_map_key(N, Drained)],
-            RestShares0 = spread_batch(Rest, Led, Left - Count, maps:from_keys(Rest, 0)),
-            case keep_leaders_balanced(Rest, Led, Held, RestShares0) of
-                {balanced, RestShares} ->
-                    {balanced, maps:merge(RestShares, Drained)};
-                unbalanced ->
-                    drain_lightest_nodes(Nodes, Led, Held, Left - Count, Drainable, Drained)
-            end;
-        _ ->
+            drain_rest(Nodes, Led, Held, Left - Count, Drainable, Drained0#{Node => Count});
+        Count when Count > Left ->
             unbalanced
+    end.
+
+%% The rest of the batch split over the nodes not drained, or, if that does
+%% not pass the check, one more node drained.
+drain_rest(Nodes, Led, Held, Left, Drainable, Drained) ->
+    Rest = [N || N <- Nodes, not is_map_key(N, Drained)],
+    RestShares0 = spread_batch(Rest, Led, Left, maps:from_keys(Rest, 0)),
+    case keep_leaders_balanced(Rest, Led, Held, RestShares0) of
+        {balanced, RestShares} -> {balanced, maps:merge(RestShares, Drained)};
+        unbalanced -> drain_lightest_nodes(Nodes, Led, Held, Left, Drainable, Drained)
     end.
 
 warn_leaders_unbalanced(VHost, Nodes, Held, Shares) ->
@@ -146,22 +154,24 @@ keep_leaders_balanced(Nodes, Led, Held, Shares) ->
         false ->
             Givers = [N || N <- Nodes, maps:get(N, Shares) > 0],
             Takers = [N || N <- Nodes, maps:get(N, Led, 0) > maps:get(N, Shares)],
-            Move =
-                case leader_move(Remaining, [N || N <- Givers, Remaining(N) > 0], Takers) of
-                    false -> leader_move(Remaining, Givers, Takers);
-                    KeepsQueues -> KeepsQueues
-                end,
-            case Move of
-                {From, To} ->
-                    Shares1 = Shares#{
-                        From := maps:get(From, Shares) - 1,
-                        To := maps:get(To, Shares) + 1
-                    },
-                    keep_leaders_balanced(Nodes, Led, Held, Shares1);
-                false ->
-                    unbalanced
-            end
+            Move = leader_move_keeping_queues(Remaining, Givers, Takers),
+            apply_leader_move(Move, Nodes, Led, Held, Shares)
     end.
+
+leader_move_keeping_queues(Remaining, Givers, Takers) ->
+    case leader_move(Remaining, [N || N <- Givers, Remaining(N) > 0], Takers) of
+        false -> leader_move(Remaining, Givers, Takers);
+        {_From, _To} = Move -> Move
+    end.
+
+apply_leader_move({From, To}, Nodes, Led, Held, Shares) ->
+    Shares1 = Shares#{
+        From := maps:get(From, Shares) - 1,
+        To := maps:get(To, Shares) + 1
+    },
+    keep_leaders_balanced(Nodes, Led, Held, Shares1);
+apply_leader_move(false, _Nodes, _Led, _Held, _Shares) ->
+    unbalanced.
 
 %% The move from the giver left leading the fewest to the taker left leading
 %% the most, if it narrows the gap between them.
