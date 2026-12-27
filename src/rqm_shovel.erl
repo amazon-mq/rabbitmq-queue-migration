@@ -194,30 +194,32 @@ verify_started(VHost, ShovelName, Attempts, Delay) ->
             verify_started(VHost, ShovelName, Attempts - 1, Delay);
         StatusProplist ->
             Info = proplists:get_value(info, StatusProplist),
-            case Info of
-                %% `rabbit_shovel_status:info()` has `starting` as a bare atom.
-                starting ->
-                    ?LOG_DEBUG("rqm: shovel ~ts verified in state starting", [ShovelName]),
-                    ok;
-                {State, _Opts} when State =:= starting; State =:= running ->
-                    ?LOG_DEBUG("rqm: shovel ~ts verified in state ~p", [ShovelName, State]),
-                    ok;
-                {State, _Opts} ->
-                    ?LOG_ERROR("rqm: shovel ~ts in unexpected state ~p", [ShovelName, State]),
-                    {error, shovel_not_started};
-                _ ->
-                    %% The status entry exists but is not yet populated with a
-                    %% state tuple. This is normal immediately after the shovel is
-                    %% declared; it becomes available within a poll or two.
-                    ?LOG_DEBUG(
-                        "rqm: shovel ~ts status not ready yet, retrying (~p attempts left)", [
-                            ShovelName, Attempts - 1
-                        ]
-                    ),
-                    timer:sleep(Delay),
-                    verify_started(VHost, ShovelName, Attempts - 1, Delay)
-            end
+            verify_started_info(Info, VHost, ShovelName, Attempts, Delay)
     end.
+
+%% `rabbit_shovel_status:info()` has `starting` as a bare atom.
+verify_started_info(starting, _VHost, ShovelName, _Attempts, _Delay) ->
+    ?LOG_DEBUG("rqm: shovel ~ts verified in state starting", [ShovelName]),
+    ok;
+verify_started_info({State, _Opts}, _VHost, ShovelName, _Attempts, _Delay) when
+    State =:= starting; State =:= running
+->
+    ?LOG_DEBUG("rqm: shovel ~ts verified in state ~p", [ShovelName, State]),
+    ok;
+verify_started_info({State, _Opts}, _VHost, ShovelName, _Attempts, _Delay) ->
+    ?LOG_ERROR("rqm: shovel ~ts in unexpected state ~p", [ShovelName, State]),
+    {error, shovel_not_started};
+verify_started_info(_NotReady, VHost, ShovelName, Attempts, Delay) ->
+    %% The status entry exists but is not yet populated with a
+    %% state tuple. This is normal immediately after the shovel is
+    %% declared; it becomes available within a poll or two.
+    ?LOG_DEBUG(
+        "rqm: shovel ~ts status not ready yet, retrying (~p attempts left)", [
+            ShovelName, Attempts - 1
+        ]
+    ),
+    timer:sleep(Delay),
+    verify_started(VHost, ShovelName, Attempts - 1, Delay).
 
 %% @doc Clean up a migration shovel. Never raises.
 -spec cleanup(binary(), binary()) -> ok.
@@ -230,31 +232,30 @@ cleanup(ShovelName, VHost) ->
             ),
             stop_if_running(VHost, ShovelName);
         _FoundOrUnknown ->
-            case
-                in_own_process(fun() ->
-                    rabbit_runtime_parameters:clear(
-                        VHost, <<"shovel">>, ShovelName, ?RQM_ACTING_USER
-                    )
-                end)
-            of
-                ok ->
-                    ?LOG_DEBUG("rqm: cleaned up shovel ~ts", [ShovelName]),
-                    ok;
-                {'EXIT', {noproc, _}} ->
-                    ?LOG_DEBUG("rqm: shovel ~ts already cleaned up (noproc)", [ShovelName]),
-                    stop_if_cleared_but_running(VHost, ShovelName);
-                {'EXIT', Reason} ->
-                    ?LOG_WARNING("rqm: exception cleaning up shovel ~ts: ~tp", [
-                        ShovelName, Reason
-                    ]),
-                    stop_if_cleared_but_running(VHost, ShovelName);
-                Other ->
-                    ?LOG_WARNING("rqm: unexpected result cleaning up shovel ~ts: ~tp", [
-                        ShovelName, Other
-                    ]),
-                    stop_if_cleared_but_running(VHost, ShovelName)
-            end
+            Cleared = in_own_process(fun() ->
+                rabbit_runtime_parameters:clear(
+                    VHost, <<"shovel">>, ShovelName, ?RQM_ACTING_USER
+                )
+            end),
+            cleared(Cleared, VHost, ShovelName)
     end.
+
+cleared(ok, _VHost, ShovelName) ->
+    ?LOG_DEBUG("rqm: cleaned up shovel ~ts", [ShovelName]),
+    ok;
+cleared({'EXIT', {noproc, _}}, VHost, ShovelName) ->
+    ?LOG_DEBUG("rqm: shovel ~ts already cleaned up (noproc)", [ShovelName]),
+    stop_if_cleared_but_running(VHost, ShovelName);
+cleared({'EXIT', Reason}, VHost, ShovelName) ->
+    ?LOG_WARNING("rqm: exception cleaning up shovel ~ts: ~tp", [
+        ShovelName, Reason
+    ]),
+    stop_if_cleared_but_running(VHost, ShovelName);
+cleared(Other, VHost, ShovelName) ->
+    ?LOG_WARNING("rqm: unexpected result cleaning up shovel ~ts: ~tp", [
+        ShovelName, Other
+    ]),
+    stop_if_cleared_but_running(VHost, ShovelName).
 
 %% cleanup/2 runs in after clauses, so it must not raise (#269). A lookup
 %% that raises cannot tell whether the parameter exists, so the clear is
@@ -273,9 +274,11 @@ lookup_for_cleanup(VHost, ShovelName) ->
 %% clear/4 deletes the parameter before it stops the shovel, so a clear that
 %% raised can leave the shovel running with no parameter (#214).
 stop_if_cleared_but_running(VHost, ShovelName) ->
-    case catch rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
+    try rabbit_runtime_parameters:lookup(VHost, <<"shovel">>, ShovelName) of
         not_found -> stop_if_running(VHost, ShovelName);
-        _ -> ok
+        _Parameter -> ok
+    catch
+        _:_ -> ok
     end.
 
 %% @doc Stop a migration shovel that has no parameter, if one is running.
@@ -341,12 +344,8 @@ stop_if_running_here(VHost, ShovelName) ->
         )
     of
         {ok, Children} when is_list(Children) ->
-            case [Pid || {Id, Pid, _, _} <- Children, is_pid(Pid), child_of(Id, Name)] of
-                [] ->
-                    ok;
-                [_ | _] ->
-                    stop_running_child(Name)
-            end;
+            Running = [Pid || {Id, Pid, _, _} <- Children, is_pid(Pid), child_of(Id, Name)],
+            stop_if_child_running(Running, Name);
         {'EXIT', {Reason, _}} when
             Reason =:= noproc;
             Reason =:= normal;
@@ -366,6 +365,11 @@ stop_if_running_here(VHost, ShovelName) ->
             ),
             ok
     end.
+
+stop_if_child_running([], _Name) ->
+    ok;
+stop_if_child_running([_ | _], Name) ->
+    stop_running_child(Name).
 
 %% A dynamic shovel's child id; 3.13 also uses a temporary form.
 %% The dynamic shovels running anywhere in the cluster, as {VHost, Name}, or

@@ -66,22 +66,7 @@ create_snapshot(tar, VHost) ->
     case os:cmd(TarCommand) of
         "SUCCESS" ->
             % Check if archive was actually created
-            case filelib:is_file(ArchiveFile) of
-                true ->
-                    {ok, FileInfo} = file:read_file_info(ArchiveFile),
-                    ArchiveSize = FileInfo#file_info.size,
-                    ?LOG_DEBUG("rqm: fake EBS snapshot created: ~ts (~w bytes)", [
-                        ArchiveFile, ArchiveSize
-                    ]),
-                    {ok, {
-                        rqm_util:to_unicode(ArchiveFile),
-                        SnapshotDir,
-                        rqm_util:to_unicode(rabbit_net:hostname())
-                    }};
-                false ->
-                    ?LOG_ERROR("rqm: tar archive was not created: ~s", [ArchiveFile]),
-                    {error, archive_not_created}
-            end;
+            tar_archive_result(filelib:is_file(ArchiveFile), ArchiveFile, SnapshotDir);
         ErrorOutput ->
             ?LOG_ERROR("rqm: tar command failed: ~s", [ErrorOutput]),
             %% Nothing records a failed snapshot, so remove what tar left
@@ -108,6 +93,21 @@ create_snapshot(ebs, VHost) ->
 create_snapshot(none, _VHost) ->
     ?LOG_DEBUG("rqm: snapshot mode is none, skipping snapshot creation"),
     {ok, <<"none">>}.
+
+tar_archive_result(true, ArchiveFile, SnapshotDir) ->
+    {ok, FileInfo} = file:read_file_info(ArchiveFile),
+    ArchiveSize = FileInfo#file_info.size,
+    ?LOG_DEBUG("rqm: fake EBS snapshot created: ~ts (~w bytes)", [
+        ArchiveFile, ArchiveSize
+    ]),
+    {ok, {
+        rqm_util:to_unicode(ArchiveFile),
+        SnapshotDir,
+        rqm_util:to_unicode(rabbit_net:hostname())
+    }};
+tar_archive_result(false, ArchiveFile, _SnapshotDir) ->
+    ?LOG_ERROR("rqm: tar archive was not created: ~s", [ArchiveFile]),
+    {error, archive_not_created}.
 
 %% @doc Check that this node's AWS credentials may create its migration snapshot:
 %% find its data volume with DescribeVolumes, then send the same CreateSnapshot
@@ -242,23 +242,23 @@ check_volume_snapshots_in_progress(VolumeId, Deadline) ->
     case describe_snapshots(VolumeId, Deadline) of
         {ok, Snapshots} ->
             InProgress = lists:filter(fun is_snapshot_in_progress/1, Snapshots),
-            case InProgress of
-                [] ->
-                    ok;
-                [Snapshot | _] ->
-                    SnapshotId = proplists:get_value(snapshot_id, Snapshot, "unknown"),
-                    State = proplists:get_value(state, Snapshot, "unknown"),
-                    {error,
-                        {snapshot_in_progress, #{
-                            volume_id => VolumeId,
-                            snapshot_id => SnapshotId,
-                            state => State
-                        }}}
-            end;
+            first_in_progress(InProgress, VolumeId);
         {error, Reason} ->
             ?LOG_WARNING("rqm: failed to check snapshots for volume ~s: ~p", [VolumeId, Reason]),
             ok
     end.
+
+first_in_progress([], _VolumeId) ->
+    ok;
+first_in_progress([Snapshot | _], VolumeId) ->
+    SnapshotId = proplists:get_value(snapshot_id, Snapshot, "unknown"),
+    State = proplists:get_value(state, Snapshot, "unknown"),
+    {error,
+        {snapshot_in_progress, #{
+            volume_id => VolumeId,
+            snapshot_id => SnapshotId,
+            state => State
+        }}}.
 
 %% A refused DescribeSnapshots is not retried, and its error keeps EC2's
 %% code (#326).
@@ -314,15 +314,15 @@ discover_data_volume(InstanceVolumes) ->
     ok = rabbitmq_aws:set_region(Region),
     case InstanceVolumes() of
         {ok, {InstanceId, Volumes}} ->
-            case find_rabbitmq_volume(Volumes) of
-                {ok, Volume} ->
-                    {ok, InstanceId, Volume};
-                {error, Reason} ->
-                    {error, {volume_discovery_failed, Reason}}
-            end;
+            data_volume(find_rabbitmq_volume(Volumes), InstanceId);
         {error, Reason} ->
             {error, {volume_discovery_failed, Reason}}
     end.
+
+data_volume({ok, Volume}, InstanceId) ->
+    {ok, InstanceId, Volume};
+data_volume({error, Reason}, _InstanceId) ->
+    {error, {volume_discovery_failed, Reason}}.
 
 %% @doc Find the RabbitMQ data volume among the attached EBS volumes (expect exactly one)
 -spec find_rabbitmq_volume(list()) -> {ok, proplists:proplist()} | {error, term()}.
