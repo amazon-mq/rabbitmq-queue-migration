@@ -394,71 +394,75 @@ wait_for_shovel_completion_stable(
             ),
             ok;
         in_progress ->
-            case erlang:monotonic_time(millisecond) >= WaitDeadline of
-                true ->
-                    ?LOG_ERROR("rqm: timeout waiting for message transfer completion"),
-                    CurrentCounts = #{
-                        src_count => SrcCount,
-                        dest_count => DestCount,
-                        total_count => SrcCount + DestCount
-                    },
-                    error({shovel_timeout, ExpectedTotal, CurrentCounts});
-                false ->
-                    SrcQueueName = amqqueue:get_name(SrcQueue),
-                    DestQueueName = amqqueue:get_name(DestQueue),
-                    ?LOG_DEBUG(
-                        "rqm: shovel in progress - src: ~ts (~w), dest: ~ts (~w)",
-                        [
-                            rabbit_misc:rs(SrcQueueName),
-                            SrcCount,
-                            rabbit_misc:rs(DestQueueName),
-                            DestCount
-                        ]
-                    ),
-                    update_queue_status_progress(FinalResource, DestQueue, Opts),
+            ok = check_wait_deadline(
+                erlang:monotonic_time(millisecond), WaitDeadline, ExpectedTotal, SrcCount, DestCount
+            ),
+            SrcQueueName = amqqueue:get_name(SrcQueue),
+            DestQueueName = amqqueue:get_name(DestQueue),
+            ?LOG_DEBUG(
+                "rqm: shovel in progress - src: ~ts (~w), dest: ~ts (~w)",
+                [
+                    rabbit_misc:rs(SrcQueueName),
+                    SrcCount,
+                    rabbit_misc:rs(DestQueueName),
+                    DestCount
+                ]
+            ),
+            update_queue_status_progress(FinalResource, DestQueue, Opts),
 
-                    timer:sleep(1000),
+            timer:sleep(1000),
 
-                    wait_for_shovel_completion_stable(
-                        ShovelName,
-                        VHost,
-                        FinalResource,
-                        SrcQueue,
-                        DestQueue,
-                        PreMigrationCounts,
-                        WaitDeadline,
-                        NewHistory,
-                        Opts
-                    )
-            end
+            wait_for_shovel_completion_stable(
+                ShovelName,
+                VHost,
+                FinalResource,
+                SrcQueue,
+                DestQueue,
+                PreMigrationCounts,
+                WaitDeadline,
+                NewHistory,
+                Opts
+            )
     end.
+
+check_wait_deadline(Now, WaitDeadline, ExpectedTotal, SrcCount, DestCount) when
+    Now >= WaitDeadline
+->
+    ?LOG_ERROR("rqm: timeout waiting for message transfer completion"),
+    CurrentCounts = #{
+        src_count => SrcCount,
+        dest_count => DestCount,
+        total_count => SrcCount + DestCount
+    },
+    error({shovel_timeout, ExpectedTotal, CurrentCounts});
+check_wait_deadline(_Now, _WaitDeadline, _ExpectedTotal, _SrcCount, _DestCount) ->
+    ok.
 
 % This is the case where the destination count is exactly the expected total,
 % with source count being 0. We're definitely done at this point!
 check_shovel_completion_by_stability(ExpectedTotal, 0, ExpectedTotal, _DestCountHistory) ->
     {completed, source_empty_and_destination_exact_count};
-check_shovel_completion_by_stability(_ExpectedTotal, 0, DestCount, DestCountHistory) ->
-    % Even when source is empty, wait for destination count stability
-    % to handle race conditions with quorum queue count updates
-    case length(DestCountHistory) of
-        N when N >= ?SHOVEL_STABILITY_ITERATIONS ->
-            % Check if destination count has been stable for N iterations
-            case lists:all(fun(Count) -> Count =:= DestCount end, DestCountHistory) of
-                true ->
-                    % Source empty AND destination stable - transfer complete
-                    {completed, source_empty_and_destination_stable};
-                false ->
-                    % Source empty but destination still changing - wait for stability
-                    in_progress
-            end;
-        _ ->
-            % Source empty but not enough destination history yet
-            in_progress
-    end;
+% Even when source is empty, wait for destination count stability
+% to handle race conditions with quorum queue count updates
+check_shovel_completion_by_stability(_ExpectedTotal, 0, DestCount, DestCountHistory) when
+    length(DestCountHistory) >= ?SHOVEL_STABILITY_ITERATIONS
+->
+    % Check if destination count has been stable for N iterations
+    destination_stable(lists:all(fun(Count) -> Count =:= DestCount end, DestCountHistory));
+check_shovel_completion_by_stability(_ExpectedTotal, 0, _DestCount, _DestCountHistory) ->
+    % Source empty but not enough destination history yet
+    in_progress;
 check_shovel_completion_by_stability(_ExpectedTotal, SrcCount, _DestCount, _DestCountHistory) when
     is_integer(SrcCount) andalso SrcCount > 0
 ->
     % Source still has messages - shovel must be in progress.
+    in_progress.
+
+destination_stable(true) ->
+    % Source empty AND destination stable - transfer complete
+    {completed, source_empty_and_destination_stable};
+destination_stable(false) ->
+    % Source empty but destination still changing - wait for stability
     in_progress.
 
 update_queue_status_progress(#resource{} = FinalResource, DestQueue, #migration_opts{
