@@ -48,21 +48,22 @@ check_shovel_plugin() ->
             Results = erpc:multicall(
                 Nodes, ?MODULE, shovel_supervisor_status, [], ?STATUS_CALL_TIMEOUT_MS
             ),
-            case
-                [
-                    {N, S}
-                 || {N, R} <- lists:zip(Nodes, Results),
-                    S <- [shovel_supervisor_answer(R)],
-                    S =/= running,
-                    S =/= not_enabled
-                ]
-            of
-                [] -> ok;
-                BadNodes -> {error, {shovel_supervisor_not_running, BadNodes}}
-            end;
+            BadNodes = [
+                {N, S}
+             || {N, R} <- lists:zip(Nodes, Results),
+                S <- [shovel_supervisor_answer(R)],
+                S =/= running,
+                S =/= not_enabled
+            ],
+            shovel_supervisors_running(BadNodes);
         false ->
             {error, shovel_plugin_not_enabled}
     end.
+
+shovel_supervisors_running([]) ->
+    ok;
+shovel_supervisors_running([_ | _] = BadNodes) ->
+    {error, {shovel_supervisor_not_running, BadNodes}}.
 
 shovel_supervisor_answer({ok, Status}) -> Status;
 shovel_supervisor_answer({error, {erpc, Reason}}) -> {rpc_error, Reason};
@@ -77,12 +78,14 @@ shovel_supervisor_status() ->
     case whereis(rabbit_shovel_sup) of
         undefined ->
             not_enabled;
-        _ ->
-            case whereis(rabbit_shovel_dyn_worker_sup_sup) of
-                undefined -> stopped;
-                Sup -> shovel_supervisor_children(Sup)
-            end
+        _ShovelSup ->
+            dyn_worker_supervisor_status(whereis(rabbit_shovel_dyn_worker_sup_sup))
     end.
+
+dyn_worker_supervisor_status(undefined) ->
+    stopped;
+dyn_worker_supervisor_status(Sup) ->
+    shovel_supervisor_children(Sup).
 
 shovel_supervisor_children(Sup) ->
     try gen_server:call(Sup, which_children, 3000) of
@@ -172,17 +175,17 @@ check_cluster_partitions() ->
                 fun(Result) -> Result =:= {ok, true} end,
                 erpc:multicall(RunningNodes, rabbit, is_booted, [], ?CHECK_CALL_TIMEOUT_MS)
             ),
-            case AllBooted of
-                true ->
-                    {ok, RunningNodes};
-                false ->
-                    {error, nodes_not_booted}
-            end;
+            booted_nodes(AllBooted, RunningNodes);
         {false, _} ->
             {error, nodes_down};
         {_, _Partitions} ->
             {error, partitions_detected}
     end.
+
+booted_nodes(true, RunningNodes) ->
+    {ok, RunningNodes};
+booted_nodes(false, _RunningNodes) ->
+    {error, nodes_not_booted}.
 
 %% @doc Check, on every running node, that EC2 does not refuse the node's
 %% migration snapshot, using a DryRun of the real request, that the node has
