@@ -143,18 +143,20 @@ resource_exists(ReqData, {status_detail, Context}) ->
     MigrationIdUrlEncoded = cowboy_req:binding(migration_id, ReqData),
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
-            case rqm_db:queue_migration_exists(MigrationId) of
-                true ->
-                    State = {migration_id, MigrationId},
-                    {true, ReqData, {status_detail, Context#context{impl = State}}};
-                _ ->
-                    {false, ReqData, {status_detail, Context}}
-            end;
+            migration_exists(
+                rqm_db:queue_migration_exists(MigrationId), MigrationId, ReqData, Context
+            );
         error ->
             {false, ReqData, {status_detail, Context}}
     end;
 resource_exists(ReqData, {EndpointType, Context}) ->
     {true, ReqData, {EndpointType, Context}}.
+
+migration_exists(true, MigrationId, ReqData, Context) ->
+    State = {migration_id, MigrationId},
+    {true, ReqData, {status_detail, Context#context{impl = State}}};
+migration_exists(false, _MigrationId, ReqData, Context) ->
+    {false, ReqData, {status_detail, Context}}.
 
 to_json(ReqData, {rollback_pending, Context}) ->
     case rqm_db:get_rollback_pending_migrations() of
@@ -402,72 +404,84 @@ accept_status_update(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
             {ok, Body, ReqData2} = cowboy_req:read_body(ReqData),
-            case rabbit_json:try_decode(Body) of
-                {ok, #{<<"status">> := StatusBin}} when
-                    StatusBin =:= <<"rollback_completed">>; StatusBin =:= <<"rollback_skipped">>
-                ->
-                    To = binary_to_existing_atom(StatusBin),
-                    case rqm_rollback:end_rollback(MigrationId, To) of
-                        {ok, Change, Migration} ->
-                            log_rollback_skipped(To, Change, Migration, Context),
-                            Json = rabbit_json:encode(#{
-                                updated => Change =:= changed,
-                                migration_id => MigrationIdUrlEncoded,
-                                status => StatusBin
-                            }),
-                            ReqData3 = cowboy_req:set_resp_body(Json, ReqData2),
-                            {true, ReqData3, {EndpointType, Context}};
-                        {error, not_found} ->
-                            rqm_mgmt_reply:not_found_reply(ReqData2, {EndpointType, Context});
-                        {error, {conflict, Status, Why}} ->
-                            Reason = rollback_end_conflict_reason(To, Why, Status),
-                            rqm_mgmt_reply:conflict_reply(
-                                Reason,
-                                MigrationIdUrlEncoded,
-                                Status,
-                                ReqData2,
-                                {EndpointType, Context}
-                            )
-                    end;
-                {error, _} ->
-                    ErrorJson = rabbit_json:encode(#{error => <<"Invalid JSON">>}),
-                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context});
-                {ok, #{<<"status">> := _}} ->
-                    ErrorJson = rabbit_json:encode(#{
-                        error =>
-                            <<"The only statuses that can be set are 'rollback_completed' and 'rollback_skipped'">>
-                    }),
-                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context});
-                {ok, _} ->
-                    ErrorJson = rabbit_json:encode(#{error => <<"Missing 'status' field">>}),
-                    rqm_mgmt_reply:bad_request(ErrorJson, ReqData2, {EndpointType, Context})
-            end;
+            Request = {MigrationId, MigrationIdUrlEncoded},
+            status_update(rabbit_json:try_decode(Body), Request, ReqData2, {EndpointType, Context});
         error ->
             rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context})
     end.
 
+status_update(
+    {ok, #{<<"status">> := StatusBin}}, {MigrationId, _} = Request, ReqData, HandlerState
+) when
+    StatusBin =:= <<"rollback_completed">>; StatusBin =:= <<"rollback_skipped">>
+->
+    To = binary_to_existing_atom(StatusBin),
+    rollback_end_reply(
+        rqm_rollback:end_rollback(MigrationId, To), To, StatusBin, Request, ReqData, HandlerState
+    );
+status_update({error, _}, _Request, ReqData, HandlerState) ->
+    ErrorJson = rabbit_json:encode(#{error => <<"Invalid JSON">>}),
+    rqm_mgmt_reply:bad_request(ErrorJson, ReqData, HandlerState);
+status_update({ok, #{<<"status">> := _}}, _Request, ReqData, HandlerState) ->
+    ErrorJson = rabbit_json:encode(#{
+        error =>
+            <<"The only statuses that can be set are 'rollback_completed' and 'rollback_skipped'">>
+    }),
+    rqm_mgmt_reply:bad_request(ErrorJson, ReqData, HandlerState);
+status_update({ok, _}, _Request, ReqData, HandlerState) ->
+    ErrorJson = rabbit_json:encode(#{error => <<"Missing 'status' field">>}),
+    rqm_mgmt_reply:bad_request(ErrorJson, ReqData, HandlerState).
+
+rollback_end_reply(
+    {ok, Change, Migration},
+    To,
+    StatusBin,
+    {_, MigrationIdUrlEncoded},
+    ReqData,
+    {_, Context} = HandlerState
+) ->
+    log_rollback_skipped(To, Change, Migration, Context),
+    Json = rabbit_json:encode(#{
+        updated => Change =:= changed,
+        migration_id => MigrationIdUrlEncoded,
+        status => StatusBin
+    }),
+    ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
+    {true, ReqData2, HandlerState};
+rollback_end_reply({error, not_found}, _To, _StatusBin, _Request, ReqData, HandlerState) ->
+    rqm_mgmt_reply:not_found_reply(ReqData, HandlerState);
+rollback_end_reply(
+    {error, {conflict, Status, Why}},
+    To,
+    _StatusBin,
+    {_, MigrationIdUrlEncoded},
+    ReqData,
+    HandlerState
+) ->
+    Reason = rollback_end_conflict_reason(To, Why, Status),
+    rqm_mgmt_reply:conflict_reply(Reason, MigrationIdUrlEncoded, Status, ReqData, HandlerState).
+
 accept_interrupt(MigrationIdUrlEncoded, ReqData, {EndpointType, Context}) ->
     case rqm_util:parse_migration_id(MigrationIdUrlEncoded) of
         {ok, MigrationId} ->
-            case rqm_db:transition_migration_status(MigrationId, [in_progress], interrupted) of
-                {ok, _Change, _Migration} ->
-                    Json = rabbit_json:encode(#{
-                        interrupted => true,
-                        migration_id => MigrationIdUrlEncoded
-                    }),
-                    ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
-                    {true, ReqData2, {EndpointType, Context}};
-                {error, not_found} ->
-                    rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context});
-                {error, {conflict, Status}} ->
-                    Reason = conflict_reason(Status, in_progress, "interrupted"),
-                    rqm_mgmt_reply:conflict_reply(
-                        Reason, MigrationIdUrlEncoded, Status, ReqData, {EndpointType, Context}
-                    )
-            end;
+            Result = rqm_db:transition_migration_status(MigrationId, [in_progress], interrupted),
+            interrupt_reply(Result, MigrationIdUrlEncoded, ReqData, {EndpointType, Context});
         error ->
             rqm_mgmt_reply:not_found_reply(ReqData, {EndpointType, Context})
     end.
+
+interrupt_reply({ok, _Change, _Migration}, MigrationIdUrlEncoded, ReqData, HandlerState) ->
+    Json = rabbit_json:encode(#{
+        interrupted => true,
+        migration_id => MigrationIdUrlEncoded
+    }),
+    ReqData2 = cowboy_req:set_resp_body(Json, ReqData),
+    {true, ReqData2, HandlerState};
+interrupt_reply({error, not_found}, _MigrationIdUrlEncoded, ReqData, HandlerState) ->
+    rqm_mgmt_reply:not_found_reply(ReqData, HandlerState);
+interrupt_reply({error, {conflict, Status}}, MigrationIdUrlEncoded, ReqData, HandlerState) ->
+    Reason = conflict_reason(Status, in_progress, "interrupted"),
+    rqm_mgmt_reply:conflict_reply(Reason, MigrationIdUrlEncoded, Status, ReqData, HandlerState).
 
 rollback_end_conflict_reason(To, running, _Status) ->
     rqm_util:unicode_format(
