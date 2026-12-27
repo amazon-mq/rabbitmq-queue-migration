@@ -127,16 +127,19 @@ worker_pool_name() ->
 worker_pool_max() ->
     case application:get_env(rabbitmq_queue_migration, worker_pool_max) of
         {ok, Value} ->
-            case valid_worker_pool_max(Value) of
-                true -> Value;
-                false -> ?DEFAULT_WORKER_POOL_MAX
-            end;
+            valid_or_default(valid_worker_pool_max(Value), Value, ?DEFAULT_WORKER_POOL_MAX);
         undefined ->
             ?DEFAULT_WORKER_POOL_MAX
     end.
 
 valid_worker_pool_max(Value) ->
     is_integer(Value) andalso Value >= 1 andalso Value =< ?DEFAULT_WORKER_POOL_MAX.
+
+%% A configured value if it is valid, else the default.
+valid_or_default(true, Value, _Default) ->
+    Value;
+valid_or_default(false, _Value, Default) ->
+    Default.
 
 %% @doc Calculate the worker pool size based on available schedulers
 -spec calculate_worker_pool_size() -> pos_integer().
@@ -167,10 +170,9 @@ queue_migration_timeout_ms() ->
 progress_update_frequency() ->
     case application:get_env(rabbitmq_queue_migration, progress_update_frequency) of
         {ok, Value} ->
-            case valid_progress_update_frequency(Value) of
-                true -> Value;
-                false -> ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
-            end;
+            valid_or_default(
+                valid_progress_update_frequency(Value), Value, ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
+            );
         undefined ->
             ?DEFAULT_PROGRESS_UPDATE_FREQUENCY
     end.
@@ -199,13 +201,15 @@ message_count_under_tolerance_percent() ->
 tolerance_percent(Key, Default) ->
     case application:get_env(rabbitmq_queue_migration, Key) of
         {ok, Value} ->
-            case valid_tolerance_percent(Value) of
-                true -> float(Value);
-                false -> Default
-            end;
+            tolerance_or_default(valid_tolerance_percent(Value), Value, Default);
         undefined ->
             Default
     end.
+
+tolerance_or_default(true, Value, _Default) ->
+    float(Value);
+tolerance_or_default(false, _Value, Default) ->
+    Default.
 
 %% Whether a value is a valid tolerance percentage.
 -spec valid_tolerance_percent(term()) -> boolean().
