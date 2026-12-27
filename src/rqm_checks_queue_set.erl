@@ -193,11 +193,7 @@ check_balance(Distribution, MaxImbalanceRatio, TotalQueues) ->
             MinCount = lists:min(NonZeroCounts),
             MaxCount = lists:max(NonZeroCounts),
             % Calculate imbalance ratio, avoiding division by zero
-            ImbalanceRatio =
-                case MinCount of
-                    0 -> infinity;
-                    _ -> MaxCount / MinCount
-                end,
+            ImbalanceRatio = imbalance_ratio(MinCount, MaxCount),
             Balanced = within_ratio(NonZeroCounts, MaxImbalanceRatio),
             Details = #{
                 total_queues => TotalQueues,
@@ -213,19 +209,24 @@ check_balance(Distribution, MaxImbalanceRatio, TotalQueues) ->
                 "min=~tp, max=~tp, ratio=~.2f, threshold=~.2f, balanced=~tp",
                 [MinCount, MaxCount, ImbalanceRatio, MaxImbalanceRatio, Balanced]
             ),
-            case Balanced of
-                true ->
-                    {ok, balanced};
-                false ->
-                    ?LOG_WARNING(
-                        "rqm: queue leaders are not well balanced for migration. "
-                        "Consider rebalancing before starting migration. "
-                        "Imbalance ratio: ~.2f (threshold: ~.2f)",
-                        [ImbalanceRatio, MaxImbalanceRatio]
-                    ),
-                    {error, {imbalanced, Details}}
-            end
+            balance_result(Balanced, ImbalanceRatio, MaxImbalanceRatio, Details)
     end.
+
+imbalance_ratio(0, _MaxCount) ->
+    infinity;
+imbalance_ratio(MinCount, MaxCount) ->
+    MaxCount / MinCount.
+
+balance_result(true, _ImbalanceRatio, _MaxImbalanceRatio, _Details) ->
+    {ok, balanced};
+balance_result(false, ImbalanceRatio, MaxImbalanceRatio, Details) ->
+    ?LOG_WARNING(
+        "rqm: queue leaders are not well balanced for migration. "
+        "Consider rebalancing before starting migration. "
+        "Imbalance ratio: ~.2f (threshold: ~.2f)",
+        [ImbalanceRatio, MaxImbalanceRatio]
+    ),
+    {error, {imbalanced, Details}}.
 
 %% @doc Whether a distribution of queue leaders, as check_leader_balance/2
 %% counts them, would pass that check. Logs nothing.
@@ -303,19 +304,8 @@ check_eligible_queue_count(
     Unsuitable = FilteredQueues,
     case Eligible of
         [_ | _] ->
-            case check_queue_count(length(Eligible), BatchSize, QueueNames) of
-                ok ->
-                    %% This check runs on the coordinator over the cluster-wide
-                    %% queue set, so a specified name that matches nothing here
-                    %% is not found anywhere in the cluster and is worth a single
-                    %% warning. Warn only for a start that passed every check
-                    %% before the EBS snapshot checks, not for /check or a start
-                    %% refused earlier.
-                    warn_unmatched_queue_names(Mode, FilteredQueues, QueueNames),
-                    {ok, Opts};
-                {error, _} = Error ->
-                    Error
-            end;
+            CountResult = check_queue_count(length(Eligible), BatchSize, QueueNames),
+            queue_count_result(CountResult, Mode, FilteredQueues, QueueNames, Opts);
         [] when QueueNames =/= undefined, Unsuitable =:= [] ->
             {error,
                 {no_matching_queues, #{
@@ -338,6 +328,18 @@ check_eligible_queue_count(
                     skipped => Skipped
                 }}}
     end.
+
+queue_count_result(ok, Mode, FilteredQueues, QueueNames, Opts) ->
+    %% This check runs on the coordinator over the cluster-wide
+    %% queue set, so a specified name that matches nothing here
+    %% is not found anywhere in the cluster and is worth a single
+    %% warning. Warn only for a start that passed every check
+    %% before the EBS snapshot checks, not for /check or a start
+    %% refused earlier.
+    warn_unmatched_queue_names(Mode, FilteredQueues, QueueNames),
+    {ok, Opts};
+queue_count_result({error, _} = Error, _Mode, _FilteredQueues, _QueueNames, _Opts) ->
+    Error.
 
 %% @doc Check that the number of queues this run will migrate is within
 %% max_queues_for_migration. EligibleCount excludes skipped queues. A run

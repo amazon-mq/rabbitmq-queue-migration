@@ -93,31 +93,32 @@ check_disk_space(VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut) ->
                     message => "Unable to determine current free disk space"
                 }}};
         {CurrentFree, DiskFreeLimit} ->
-            case
-                estimate_migration_disk_usage(
-                    VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut
-                )
-            of
-                {ok, EstimatedUsage} ->
-                    RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
-                    check_disk_space_sufficiency(
-                        CurrentFree,
-                        DiskFreeLimit,
-                        RequiredFree,
-                        EstimatedUsage,
-                        VHost
-                    );
-                {error, {queue_size_unknown, Unanswered}} ->
-                    %% Fail closed: a queue that does not answer now would
-                    %% also stall the migration once clients are disconnected.
-                    {error,
-                        {insufficient_disk_space, #{
-                            reason => queue_size_unknown,
-                            queues => Unanswered,
-                            timeout_ms => ?CHECK_CALL_TIMEOUT_MS
-                        }}}
-            end
+            Estimate = estimate_migration_disk_usage(
+                VHost, QueueNames, UnsuitableQueues, VHostQueues, TimedOut
+            ),
+            estimated_disk_space(Estimate, CurrentFree, DiskFreeLimit, VHost)
     end.
+
+estimated_disk_space({ok, EstimatedUsage}, CurrentFree, DiskFreeLimit, VHost) ->
+    RequiredFree = EstimatedUsage + rqm_config:min_disk_space_buffer(),
+    check_disk_space_sufficiency(
+        CurrentFree,
+        DiskFreeLimit,
+        RequiredFree,
+        EstimatedUsage,
+        VHost
+    );
+estimated_disk_space(
+    {error, {queue_size_unknown, Unanswered}}, _CurrentFree, _DiskFreeLimit, _VHost
+) ->
+    %% Fail closed: a queue that does not answer now would
+    %% also stall the migration once clients are disconnected.
+    {error,
+        {insufficient_disk_space, #{
+            reason => queue_size_unknown,
+            queues => Unanswered,
+            timeout_ms => ?CHECK_CALL_TIMEOUT_MS
+        }}}.
 
 %% Makes both erpc:multicall/5 calls at once, each with the check timeout,
 %% and returns both results. Only RabbitMQ's own functions are called on the
@@ -314,11 +315,14 @@ reread_queue_disk_usage(Queue, AskDeadline) ->
             0;
         {ok, Current} ->
             Left = AskDeadline - erlang:monotonic_time(millisecond),
-            case amqqueue:get_pid(Current) =:= amqqueue:get_pid(Queue) orelse Left =< 0 of
-                true -> {unanswered, QueueName, unreachable};
-                false -> unanswered_cause(QueueName, queue_disk_usage(Current, Left))
-            end
+            Unreachable = amqqueue:get_pid(Current) =:= amqqueue:get_pid(Queue) orelse Left =< 0,
+            reread_disk_usage(Unreachable, QueueName, Current, Left)
     end.
+
+reread_disk_usage(true, QueueName, _Current, _Left) ->
+    {unanswered, QueueName, unreachable};
+reread_disk_usage(false, QueueName, Current, Left) ->
+    unanswered_cause(QueueName, queue_disk_usage(Current, Left)).
 
 unanswered_cause(QueueName, unreachable) ->
     {unanswered, QueueName, unreachable};
@@ -409,23 +413,22 @@ check_disk_space_sufficiency(
                 RequiredFree,
                 AvailableForMigration
             ),
-            ReasonMessage =
-                case Reason of
-                    already_below_limit ->
-                        "Current free space is already below disk free limit";
-                    insufficient_available_space ->
-                        "Not enough space available for migration";
-                    would_exceed_limit_after_migration ->
-                        "Migration would push free space below disk free limit";
-                    _ ->
-                        "Unknown reason for insufficient disk space"
-                end,
+            ReasonMessage = insufficient_space_message(Reason),
             ?LOG_WARNING(
                 "rqm: disk: insufficient space for migration. ~s",
                 [ReasonMessage]
             ),
             {error, {insufficient_disk_space, Details#{reason => Reason}}}
     end.
+
+insufficient_space_message(already_below_limit) ->
+    "Current free space is already below disk free limit";
+insufficient_space_message(insufficient_available_space) ->
+    "Not enough space available for migration";
+insufficient_space_message(would_exceed_limit_after_migration) ->
+    "Migration would push free space below disk free limit";
+insufficient_space_message(unknown_reason) ->
+    "Unknown reason for insufficient disk space".
 
 %% @doc Check if any RabbitMQ alarms are active
 %% Returns ok if no alarms active, {error, alarms_active} otherwise
