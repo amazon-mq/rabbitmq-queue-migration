@@ -116,22 +116,23 @@ checked_get(Action, Path, Deadline) ->
 
 instance_volumes(Get) ->
     case rabbitmq_aws_config:instance_id() of
-        {ok, InstanceId} ->
-            Path =
-                "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
-                    InstanceId ++ ?EC2_VERSION_PARAM,
-            case Get(Path) of
-                {ok, Response} ->
-                    case parse_volumes_response(Response) of
-                        {ok, Volumes} -> {ok, {InstanceId, Volumes}};
-                        Error -> Error
-                    end;
-                Error ->
-                    Error
-            end;
-        Error ->
-            Error
+        {ok, InstanceId} -> instance_volumes(Get, InstanceId);
+        {error, _} = Error -> Error
     end.
+
+instance_volumes(Get, InstanceId) ->
+    Path =
+        "/?Action=DescribeVolumes&Filter.1.Name=attachment.instance-id&Filter.1.Value.1=" ++
+            InstanceId ++ ?EC2_VERSION_PARAM,
+    case Get(Path) of
+        {ok, Response} -> instance_volumes_result(InstanceId, parse_volumes_response(Response));
+        {error, _} = Error -> Error
+    end.
+
+instance_volumes_result(InstanceId, {ok, Volumes}) ->
+    {ok, {InstanceId, Volumes}};
+instance_volumes_result(_InstanceId, {error, _} = Error) ->
+    Error.
 
 -spec create_volume_snapshot(string()) -> {ok, string(), snapshot_metadata()} | {error, term()}.
 %% @doc Create a snapshot of the specified EBS volume with default options.
@@ -198,16 +199,14 @@ error_code(_) ->
 %% @doc Parse the DescribeVolumes XML response into a list of volume information.
 %% @end
 parse_volumes_response([{"DescribeVolumesResponse", VolumeData}]) ->
-    case proplists:get_value("volumeSet", VolumeData, []) of
-        [] ->
-            {ok, []};
-        VolumeSet when is_list(VolumeSet) ->
-            Volumes = lists:map(fun parse_volume/1, VolumeSet),
-            {ok, Volumes};
-        _ ->
-            {error, parse_error}
-    end;
+    parse_volume_set(proplists:get_value("volumeSet", VolumeData, []));
 parse_volumes_response(_) ->
+    {error, parse_error}.
+
+-spec parse_volume_set(term()) -> {'ok', volumes_list()} | {'error', 'parse_error'}.
+parse_volume_set(VolumeSet) when is_list(VolumeSet) ->
+    {ok, lists:map(fun parse_volume/1, VolumeSet)};
+parse_volume_set(_) ->
     {error, parse_error}.
 
 -spec parse_volume(term()) -> volume_info().
@@ -219,28 +218,24 @@ parse_volume({"item", VolumeProps}) ->
     VolumeType = proplists:get_value("volumeType", VolumeProps, ""),
     State = proplists:get_value("status", VolumeProps, ""),
 
-    % Parse attachment info
-    AttachmentSet = proplists:get_value("attachmentSet", VolumeProps, []),
-    Attachment =
-        case AttachmentSet of
-            [{"item", AttachProps}] ->
-                [
-                    {device, proplists:get_value("device", AttachProps, "")},
-                    {state, proplists:get_value("status", AttachProps, "")}
-                ];
-            _ ->
-                []
-        end,
-
     [
         {volume_id, VolumeId},
         {size, Size},
         {volume_type, VolumeType},
         {state, State},
-        {attachment, Attachment},
+        {attachment, parse_attachment_set(proplists:get_value("attachmentSet", VolumeProps, []))},
         {tags, parse_tag_set(proplists:get_value("tagSet", VolumeProps, []))}
     ];
 parse_volume(_) ->
+    [].
+
+-spec parse_attachment_set(term()) -> attachment_info().
+parse_attachment_set([{"item", AttachProps}]) ->
+    [
+        {device, proplists:get_value("device", AttachProps, "")},
+        {state, proplists:get_value("status", AttachProps, "")}
+    ];
+parse_attachment_set(_) ->
     [].
 
 -spec parse_tag_set(term()) -> [{string(), string()}].
@@ -336,26 +331,35 @@ delete_snapshot_request(SnapshotId, Path, Attempts) ->
         {error, {credentials, _}} ->
             {error, credentials};
         {error, Message, Response} ->
-            case categorize_delete_error(SnapshotId, Response) of
-                {error, {in_use, _}} = Error ->
-                    Error;
-                {error, {not_found, _}} = Error when Attempts =:= 1 ->
-                    Error;
-                _ when Attempts =:= 1 ->
-                    ?LOG_ERROR("rqm: DeleteSnapshot for ~ts failed after ~b attempts: ~tp ~tp", [
-                        SnapshotId, ?DELETE_ATTEMPTS, Message, Response
-                    ]),
-                    {error, "AWS service is unavailable"};
-                _ ->
-                    ?LOG_WARNING(
-                        "rqm: DeleteSnapshot for ~ts failed, ~b attempt(s) left: ~tp ~tp", [
-                            SnapshotId, Attempts - 1, Message, Response
-                        ]
-                    ),
-                    timer:sleep(?DELETE_RETRY_WAIT_MS),
-                    delete_snapshot_request(SnapshotId, Path, Attempts - 1)
-            end
+            Failure = {SnapshotId, Path, Message, Response},
+            delete_failed(categorize_delete_error(SnapshotId, Response), Attempts, Failure)
     end.
+
+%% A failed DeleteSnapshot, by its category from categorize_delete_error/2.
+-spec delete_failed({error, term()} | retry, pos_integer(), {string(), string(), term(), term()}) ->
+    {ok, string()} | {error, term()}.
+delete_failed({error, {in_use, _}} = Error, _Attempts, _Failure) ->
+    Error;
+delete_failed({error, {not_found, _}} = Error, 1, _Failure) ->
+    Error;
+delete_failed(retry, 1, {SnapshotId, _Path, Message, Response}) ->
+    ?LOG_ERROR("rqm: DeleteSnapshot for ~ts failed after ~b attempts: ~tp ~tp", [
+        SnapshotId, ?DELETE_ATTEMPTS, Message, Response
+    ]),
+    {error, "AWS service is unavailable"};
+delete_failed({error, {not_found, _}}, Attempts, Failure) ->
+    retry_delete(Attempts, Failure);
+delete_failed(retry, Attempts, Failure) ->
+    retry_delete(Attempts, Failure).
+
+retry_delete(Attempts, {SnapshotId, Path, Message, Response}) ->
+    ?LOG_WARNING(
+        "rqm: DeleteSnapshot for ~ts failed, ~b attempt(s) left: ~tp ~tp", [
+            SnapshotId, Attempts - 1, Message, Response
+        ]
+    ),
+    timer:sleep(?DELETE_RETRY_WAIT_MS),
+    delete_snapshot_request(SnapshotId, Path, Attempts - 1).
 
 %% rabbitmq_aws:get/2 does not refresh missing or expired credentials. Only
 %% rabbitmq_aws:api_get_request/2 does, in the calling process;
@@ -365,16 +369,18 @@ delete_snapshot_request(SnapshotId, Path, Attempts) ->
 -spec ec2_get(string(), string()) -> term().
 ec2_get(SnapshotId, Path) ->
     case rabbitmq_aws:get("ec2", Path) of
-        {error, {credentials, _}} ->
-            RefreshPath =
-                "/?Action=DescribeSnapshots&Filter.1.Name=snapshot-id&Filter.1.Value.1=" ++
-                    SnapshotId ++ ?EC2_VERSION_PARAM,
-            case rabbitmq_aws:api_get_request("ec2", RefreshPath) of
-                {error, credentials} -> {error, {credentials, refresh_failed}};
-                _ -> rabbitmq_aws:get("ec2", Path)
-            end;
-        Result ->
-            Result
+        {error, {credentials, _}} -> refresh_and_get(SnapshotId, Path);
+        Result -> Result
+    end.
+
+refresh_and_get(SnapshotId, Path) ->
+    RefreshPath =
+        "/?Action=DescribeSnapshots&Filter.1.Name=snapshot-id&Filter.1.Value.1=" ++
+            SnapshotId ++ ?EC2_VERSION_PARAM,
+    case rabbitmq_aws:api_get_request("ec2", RefreshPath) of
+        {error, credentials} -> {error, {credentials, refresh_failed}};
+        {ok, _} -> rabbitmq_aws:get("ec2", Path);
+        {error, _} -> rabbitmq_aws:get("ec2", Path)
     end.
 
 -spec checked_get(string(), string(), pos_integer(), integer() | infinity) ->
@@ -390,18 +396,19 @@ checked_get_in_time(Action, Path, Attempts, Deadline) ->
         {error, {credentials, _}} ->
             checked_get_loading_credentials(Action, Path, ?CREDENTIALS_ATTEMPTS, Deadline);
         Result ->
-            case checked_get_result(Result) of
-                {ok, _} = Ok ->
-                    Ok;
-                {error, {ec2_error, ErrorData}} = Error ->
-                    case error_code(ErrorData) of
-                        {ok, "UnauthorizedOperation"} -> Error;
-                        _ -> retry_checked_get(Error, Action, Path, Attempts, Deadline)
-                    end;
-                {error, _} = Error ->
-                    retry_checked_get(Error, Action, Path, Attempts, Deadline)
-            end
+            checked_get_answer(checked_get_result(Result), Action, Path, Attempts, Deadline)
     end.
+
+%% EC2 refuses an UnauthorizedOperation for good, so it is not retried.
+checked_get_answer({ok, _} = Ok, _Action, _Path, _Attempts, _Deadline) ->
+    Ok;
+checked_get_answer({error, {ec2_error, ErrorData}} = Error, Action, Path, Attempts, Deadline) ->
+    case error_code(ErrorData) of
+        {ok, "UnauthorizedOperation"} -> Error;
+        _ -> retry_checked_get(Error, Action, Path, Attempts, Deadline)
+    end;
+checked_get_answer({error, _} = Error, Action, Path, Attempts, Deadline) ->
+    retry_checked_get(Error, Action, Path, Attempts, Deadline).
 
 retry_checked_get(Error, _Action, _Path, 1, _Deadline) ->
     Error;
@@ -447,23 +454,31 @@ checked_get_loading_credentials_in_time(Action, Path, Attempts, Deadline) ->
         {ok, Response} ->
             {ok, Response};
         {error, credentials} = Error when Attempts > 1 ->
-            case ends_in_time(Deadline, ?DESCRIBE_RETRY_WAIT_MS + ?API_GET_REQUEST_MS) of
-                true ->
-                    ?LOG_WARNING("rqm: no AWS credentials for ~s, ~b attempt(s) left", [
-                        Action, Attempts - 1
-                    ]),
-                    timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
-                    checked_get_loading_credentials(Action, Path, Attempts - 1, Deadline);
-                false ->
-                    Error
-            end;
+            retry_loading_credentials(Error, Action, Path, Attempts, Deadline);
         {error, credentials} = Error ->
             Error;
         {error, _} ->
-            case ends_in_time(Deadline, ?EC2_REQUEST_MS) of
-                true -> checked_get_result(rabbitmq_aws:get("ec2", Path));
-                false -> {error, {deadline_reached, Action}}
-            end
+            checked_get_with_credentials(Action, Path, Deadline)
+    end.
+
+retry_loading_credentials(Error, Action, Path, Attempts, Deadline) ->
+    case ends_in_time(Deadline, ?DESCRIBE_RETRY_WAIT_MS + ?API_GET_REQUEST_MS) of
+        true ->
+            ?LOG_WARNING("rqm: no AWS credentials for ~s, ~b attempt(s) left", [
+                Action, Attempts - 1
+            ]),
+            timer:sleep(?DESCRIBE_RETRY_WAIT_MS),
+            checked_get_loading_credentials(Action, Path, Attempts - 1, Deadline);
+        false ->
+            Error
+    end.
+
+%% Ask once more, with the credentials api_get_request/2 loaded, for EC2's
+%% error.
+checked_get_with_credentials(Action, Path, Deadline) ->
+    case ends_in_time(Deadline, ?EC2_REQUEST_MS) of
+        true -> checked_get_result(rabbitmq_aws:get("ec2", Path));
+        false -> {error, {deadline_reached, Action}}
     end.
 
 checked_get_result({ok, {_Headers, Response}}) ->
