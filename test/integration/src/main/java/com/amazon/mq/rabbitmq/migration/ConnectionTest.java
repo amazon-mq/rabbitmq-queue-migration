@@ -1,9 +1,14 @@
 package com.amazon.mq.rabbitmq.migration;
 
 import com.amazon.mq.rabbitmq.AmqpEndpoint;
+import com.rabbitmq.client.AMQP;
+import com.rabbitmq.client.AuthenticationFailureException;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.ShutdownSignalException;
 import com.rabbitmq.http.client.Client;
+import com.rabbitmq.http.client.HttpClientException;
+import com.rabbitmq.http.client.HttpException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,27 +43,29 @@ public class ConnectionTest {
             e.getMessage());
         allSuccessful = false;
 
-        if (e.getCause() instanceof com.rabbitmq.client.ShutdownSignalException) {
-          com.rabbitmq.client.ShutdownSignalException sse =
-              (com.rabbitmq.client.ShutdownSignalException) e.getCause();
-          String reason = sse.getReason().toString();
-
-          if (reason.contains("vhost") && reason.contains("not found")) {
-            logger.error("Virtual host '{}' does not exist", endpoint.getVirtualHost());
-            logger.info("Create it with: rabbitmqctl add_vhost {}", endpoint.getVirtualHost());
-            logger.info(
-                "Grant permissions with: rabbitmqctl set_permissions -p {} {} \".*\" \".*\" \".*\"",
-                endpoint.getVirtualHost(),
-                endpoint.getUsername());
-          } else if (reason.contains("ACCESS_REFUSED")) {
-            logger.error("Authentication failed for user '{}'", endpoint.getUsername());
-            logger.info(
-                "Check username/password or create user with: rabbitmqctl add_user {} <password>",
-                endpoint.getUsername());
-            logger.info(
-                "Set admin tag with: rabbitmqctl set_user_tags {} administrator",
-                endpoint.getUsername());
-          }
+        // A refused login is an AuthenticationFailureException. A vhost that
+        // does not exist, and one the user has no permissions on, both close
+        // the connection with 530 NOT_ALLOWED.
+        if (e instanceof AuthenticationFailureException) {
+          logger.error("Authentication failed for user '{}'", endpoint.getUsername());
+          logger.info(
+              "Check username/password or create user with: rabbitmqctl add_user {} <password>",
+              endpoint.getUsername());
+          logger.info(
+              "Set admin tag with: rabbitmqctl set_user_tags {} administrator",
+              endpoint.getUsername());
+        } else if (e.getCause() instanceof ShutdownSignalException sse
+            && sse.getReason() instanceof AMQP.Connection.Close close
+            && close.getReplyCode() == AMQP.NOT_ALLOWED) {
+          logger.error(
+              "Virtual host '{}' does not exist, or user '{}' has no permissions on it",
+              endpoint.getVirtualHost(),
+              endpoint.getUsername());
+          logger.info("Create it with: rabbitmqctl add_vhost {}", endpoint.getVirtualHost());
+          logger.info(
+              "Grant permissions with: rabbitmqctl set_permissions -p {} {} \".*\" \".*\" \".*\"",
+              endpoint.getVirtualHost(),
+              endpoint.getUsername());
         }
       }
     }
@@ -84,18 +91,18 @@ public class ConnectionTest {
         logger.error(
             "❌ Management API connection failed to {}: {}", client.toString(), e.getMessage());
 
-        String errorMsg = e.getMessage().toLowerCase();
-        if (errorMsg.contains("401") || errorMsg.contains("unauthorized")) {
+        int status = e instanceof HttpClientException http ? http.status() : 0;
+        if (status == 401) {
           logger.error("Authentication failed for management API");
           logger.info(
               "Ensure user 'guest' has administrator tag: rabbitmqctl set_user_tags guest"
                   + " administrator");
-        } else if (errorMsg.contains("connection refused")) {
+        } else if (e instanceof HttpException http && http.isConnectionError()) {
           logger.error("Management plugin may not be enabled");
           logger.info("Enable it with: rabbitmq-plugins enable rabbitmq_management");
-        } else if (errorMsg.contains("404")) {
+        } else if (status == 404) {
           logger.error("Management API endpoint not found - check the port and URL");
-        } else if (errorMsg.contains("406")) {
+        } else if (status == 406) {
           logger.error("Content negotiation issue - this may be a version compatibility problem");
         }
       }
