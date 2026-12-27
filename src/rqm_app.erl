@@ -57,11 +57,13 @@ start(_Type, _StartArgs) ->
         {ok, Pid} ->
             {ok, Pid};
         {failed, Reason} ->
-            case broker_booting() of
-                true -> start_unavailable(StartedAt, Reason);
-                false -> {error, Reason}
-            end
+            start_failed(broker_booting(), StartedAt, Reason)
     end.
+
+start_failed(true, StartedAt, Reason) ->
+    start_unavailable(StartedAt, Reason);
+start_failed(false, _StartedAt, Reason) ->
+    {error, Reason}.
 
 -spec stop(term()) -> ok.
 stop(_State) ->

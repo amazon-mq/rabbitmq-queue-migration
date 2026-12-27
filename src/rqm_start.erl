@@ -114,23 +114,15 @@ run_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts) ->
 %% the start go, so that the id the start endpoint returns has a status.
 %% If that id already has a record, the start is refused instead: its id
 %% would name another migration (#314).
-run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, LetStartGo) ->
+run_validated_migration(LockId, Nodes, #migration_opts{} = Opts, LetStartGo) ->
     try
         case global:set_lock(LockId, Nodes, ?START_LOCK_RETRIES) of
             true ->
                 %% Create the migration's record before letting the start
                 %% go, so that a start is never answered with an id whose
                 %% record belongs to another migration (#212).
-                case create_migration_record(LockId, Opts) of
-                    ok ->
-                        LetStartGo(ok),
-                        handle_migration_result(
-                            rqm_coordinator:run_created_migration(LockId, Nodes, Opts), VHost
-                        );
-                    {error, _} = Error ->
-                        LetStartGo(Error),
-                        handle_migration_result(Error, VHost)
-                end;
+                Created = create_migration_record(LockId, Opts),
+                run_created(Created, LockId, Nodes, Opts, LetStartGo);
             false ->
                 not_started(record_not_started(Opts), LetStartGo)
         end
@@ -139,6 +131,16 @@ run_validated_migration(LockId, Nodes, #migration_opts{vhost = VHost} = Opts, Le
             log_start_exception(Class, Reason, Stack),
             {error, {exception, Class, Reason}}
     end.
+
+%% In run_validated_migration/4's try, so that a raise is handled there.
+run_created(ok, LockId, Nodes, #migration_opts{vhost = VHost} = Opts, LetStartGo) ->
+    LetStartGo(ok),
+    handle_migration_result(
+        rqm_coordinator:run_created_migration(LockId, Nodes, Opts), VHost
+    );
+run_created({error, _} = Error, _LockId, _Nodes, #migration_opts{vhost = VHost}, LetStartGo) ->
+    LetStartGo(Error),
+    handle_migration_result(Error, VHost).
 
 record_not_started(
     #migration_opts{

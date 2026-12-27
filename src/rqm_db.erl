@@ -261,18 +261,19 @@ transition_migration_status(MigrationId, From, To) ->
                 {error, not_found};
             [#queue_migration{status = To} = Migration] ->
                 {ok, unchanged, Migration};
-            [#queue_migration{status = Status} = Migration0] ->
-                case lists:member(Status, From) of
-                    true ->
-                        Migration1 = set_status(Migration0, To),
-                        ok = mnesia:write(Migration1),
-                        {ok, changed, Migration1};
-                    false ->
-                        {error, {conflict, Status}}
-                end
+            [#queue_migration{status = Status} = Migration] ->
+                transition_from(lists:member(Status, From), Migration, To)
         end
     end,
     update_transaction(F, MigrationId).
+
+%% In transition_migration_status/3's transaction.
+transition_from(true, Migration0, To) ->
+    Migration1 = set_status(Migration0, To),
+    ok = mnesia:write(Migration1),
+    {ok, changed, Migration1};
+transition_from(false, #queue_migration{status = Status}, _To) ->
+    {error, {conflict, Status}}.
 
 %% Run F in a transaction that updates migration MigrationId; raise if it
 %% aborts.

@@ -152,16 +152,16 @@ parse_queue_names(Json, Opts) ->
         undefined ->
             {ok, Opts};
         Names when is_list(Names) ->
-            case lists:all(fun is_binary/1, Names) of
-                true ->
-                    QueueNames = [rqm_util:to_unicode(N) || N <- Names],
-                    {ok, Opts#{queue_names => QueueNames}};
-                false ->
-                    invalid_option(<<"queue_names">>, <<"must be a list of strings">>)
-            end;
+            queue_names_option(lists:all(fun is_binary/1, Names), Names, Opts);
         _ ->
             invalid_option(<<"queue_names">>, <<"must be a list of queue names">>)
     end.
+
+queue_names_option(true, Names, Opts) ->
+    QueueNames = [rqm_util:to_unicode(N) || N <- Names],
+    {ok, Opts#{queue_names => QueueNames}};
+queue_names_option(false, _Names, _Opts) ->
+    invalid_option(<<"queue_names">>, <<"must be a list of strings">>).
 
 parse_tolerance(Json, Opts) ->
     case maps:get(<<"tolerance">>, Json, undefined) of
