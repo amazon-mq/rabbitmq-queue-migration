@@ -82,13 +82,15 @@ rollback_end_from(rollback_skipped, false, MigrationId) ->
 unfinished_interrupt_from(MigrationId) ->
     case rqm_db:get_migration(MigrationId) of
         {ok, #queue_migration{status = interrupted} = Migration} ->
-            case rqm_db:is_unfinished(Migration) of
-                true -> [interrupted];
-                false -> []
-            end;
+            unfinished_interrupt(rqm_db:is_unfinished(Migration));
         _ ->
             []
     end.
+
+unfinished_interrupt(true) ->
+    [interrupted];
+unfinished_interrupt(false) ->
+    [].
 
 %% A migration the one-time fix of records left by an earlier plugin version
 %% marked failed can also be marked either way, since the fix cannot tell

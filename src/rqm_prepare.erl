@@ -143,15 +143,19 @@ collect_preparation_results(Gatherer, Count, Lock, Acc) ->
             %% A node that went down after it reported still fails the
             %% migration, but the cleanup must go on waiting for every node
             %% that has not reported yet.
-            {Remaining, Down} =
-                case Error of
-                    {node_down, Node} when is_map_key(Node, Acc) -> {Count, []};
-                    {node_down, Node} -> {Count - 1, [Node]};
-                    _ -> {Count - 1, []}
-                end,
+            {Remaining, Down} = still_preparing(Error, Count, Acc),
             ok = start_preparation_cleanup(Gatherer, Remaining, Acc, Down, Lock),
             throw({error, {migration_preparation, Error}})
     end.
+
+%% How many nodes the cleanup still waits for after a failed node's result,
+%% and the nodes that went down before they reported.
+still_preparing({node_down, Node}, Count, Acc) when is_map_key(Node, Acc) ->
+    {Count, []};
+still_preparing({node_down, Node}, Count, _Acc) ->
+    {Count - 1, [Node]};
+still_preparing(_OtherError, Count, _Acc) ->
+    {Count - 1, []}.
 
 %% Returns once the cleanup has taken the migration lock, or failed to, or,
 %% when it waits for no node, has decided not to: this process releases
