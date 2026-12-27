@@ -110,11 +110,13 @@ queue_suitability(VHost, Opts, VHostQueues) ->
             % Collect ALL issues instead of stopping at the first one
             {AllIssues, Unanswered} = collect_all_suitability_issues(Queues, Opts),
             TimedOut = [Name || {Name, timeout} <- Unanswered],
-            case AllIssues of
-                [] -> {ok, TimedOut};
-                _ -> {{error, {unsuitable_queues, #{problematic_queues => AllIssues}}}, TimedOut}
-            end
+            suitability_result(AllIssues, TimedOut)
     end.
+
+suitability_result([], TimedOut) ->
+    {ok, TimedOut};
+suitability_result([_ | _] = AllIssues, TimedOut) ->
+    {{error, {unsuitable_queues, #{problematic_queues => AllIssues}}}, TimedOut}.
 
 %% @doc Collect all suitability issues from all queues, and the queues that
 %% did not answer the check of their count

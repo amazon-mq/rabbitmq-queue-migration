@@ -86,22 +86,26 @@ check_no_orphaned_in_progress(LockHeld) ->
         [] ->
             check_no_earlier_migration_work(LockHeld);
         Migrations ->
-            case orphans_detectable(LockHeld) of
-                true -> {error, {orphaned_in_progress, unresolved_migrations(Migrations)}};
-                false -> ok
-            end
+            orphaned_in_progress(orphans_detectable(LockHeld), Migrations)
     end.
+
+orphaned_in_progress(true, Migrations) ->
+    {error, {orphaned_in_progress, unresolved_migrations(Migrations)}};
+orphaned_in_progress(false, _Migrations) ->
+    ok.
 
 check_no_earlier_migration_work(LockHeld) ->
     case {nodes_with_migration_work(), migration_shovels()} of
         {[], []} ->
             ok;
         {Nodes, Shovels} ->
-            case orphans_detectable(LockHeld) of
-                true -> {error, {earlier_migration_work, #{nodes => Nodes, shovels => Shovels}}};
-                false -> ok
-            end
+            earlier_migration_work(orphans_detectable(LockHeld), Nodes, Shovels)
     end.
+
+earlier_migration_work(true, Nodes, Shovels) ->
+    {error, {earlier_migration_work, #{nodes => Nodes, shovels => Shovels}}};
+earlier_migration_work(false, _Nodes, _Shovels) ->
+    ok.
 
 %% A node that does not answer may have work, so it is listed too.
 nodes_with_migration_work() ->
