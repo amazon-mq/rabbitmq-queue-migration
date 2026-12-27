@@ -205,20 +205,21 @@ migration_id_clock() ->
             global:trans(
                 {?MIGRATION_ID_CLOCK, self()},
                 fun() ->
-                    case persistent_term:get(?MIGRATION_ID_CLOCK, undefined) of
-                        undefined ->
-                            Clock = atomics:new(1, [{signed, true}]),
-                            ok = persistent_term:put(?MIGRATION_ID_CLOCK, Clock),
-                            Clock;
-                        Clock ->
-                            Clock
-                    end
+                    created_migration_id_clock(persistent_term:get(?MIGRATION_ID_CLOCK, undefined))
                 end,
                 [node()]
             );
         Clock ->
             Clock
     end.
+
+%% The clock, created if no other caller created it first.
+created_migration_id_clock(undefined) ->
+    Clock = atomics:new(1, [{signed, true}]),
+    ok = persistent_term:put(?MIGRATION_ID_CLOCK, Clock),
+    Clock;
+created_migration_id_clock(Clock) ->
+    Clock.
 
 next_migration_timestamp(Clock) ->
     Last = atomics:get(Clock, 1),
@@ -686,13 +687,16 @@ connection_tree(Proc) ->
 is_supervisor(Pid) ->
     case erlang:process_info(Pid, dictionary) of
         {dictionary, Dict} ->
-            case lists:keyfind('$initial_call', 1, Dict) of
-                {_, {supervisor, _, _}} -> true;
-                _ -> false
-            end;
+            is_supervisor_call(lists:keyfind('$initial_call', 1, Dict));
         undefined ->
             false
     end.
+
+%% A process's '$initial_call' is any {M, F, A}, or false if it has none.
+is_supervisor_call({_, {supervisor, _, _}}) ->
+    true;
+is_supervisor_call(_) ->
+    false.
 
 supervisor_children(Sup) ->
     try gen_server:call(Sup, which_children, ?CHILDREN_TIMEOUT_MS) of
@@ -865,16 +869,18 @@ ranch_call(Fun, #listener{ip_address = Addr, port = Port} = Listener) ->
         Fun(RanchRef)
     catch
         error:badarg:Stack ->
-            case is_known_ranch_ref(RanchRef) of
-                true ->
-                    erlang:raise(error, badarg, Stack);
-                false ->
-                    case shares_known_ranch_listener(Listener) of
-                        true -> shared;
-                        false -> {error, {unknown_ranch_ref, RanchRef}}
-                    end
-            end
+            unknown_ranch_ref(is_known_ranch_ref(RanchRef), RanchRef, Listener, Stack)
     end.
+
+unknown_ranch_ref(true, _RanchRef, _Listener, Stack) ->
+    erlang:raise(error, badarg, Stack);
+unknown_ranch_ref(false, RanchRef, Listener, _Stack) ->
+    shared_or_unknown(shares_known_ranch_listener(Listener), RanchRef).
+
+shared_or_unknown(true, _RanchRef) ->
+    shared;
+shared_or_unknown(false, RanchRef) ->
+    {error, {unknown_ranch_ref, RanchRef}}.
 
 shares_known_ranch_listener(#listener{
     node = Node, protocol = Protocol, ip_address = Addr, port = Port
