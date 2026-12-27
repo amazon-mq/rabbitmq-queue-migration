@@ -145,14 +145,7 @@ restore_connection_listeners_after_failure(#{vhost := VHost} = ConnectionPrepara
     Token = maps:get(guard_token, ConnectionPreparationState, undefined),
     case rqm_listener_guard:release_if_current(Token) of
         true ->
-            case catch restore_connection_listeners(ConnectionPreparationState) of
-                {ok, _} ->
-                    ok;
-                Error ->
-                    ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
-                        VHost, Error
-                    ])
-            end;
+            restore_listeners_after_failure(VHost, ConnectionPreparationState);
         false ->
             ?LOG_WARNING(
                 "rqm: not resuming listeners for vhost ~ts after a failed preparation: "
@@ -160,6 +153,25 @@ restore_connection_listeners_after_failure(#{vhost := VHost} = ConnectionPrepara
                 [VHost]
             )
     end.
+
+%% A failed restore is logged as `catch' gives it.
+restore_listeners_after_failure(VHost, ConnectionPreparationState) ->
+    try restore_connection_listeners(ConnectionPreparationState) of
+        {ok, _} ->
+            ok
+    catch
+        throw:Value ->
+            log_not_restored(VHost, Value);
+        error:Reason:Stack ->
+            log_not_restored(VHost, {'EXIT', {Reason, Stack}});
+        exit:Reason ->
+            log_not_restored(VHost, {'EXIT', Reason})
+    end.
+
+log_not_restored(VHost, Error) ->
+    ?LOG_ERROR("rqm: normal operations NOT restored for vhost ~ts, ~tp", [
+        VHost, Error
+    ]).
 
 start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHost) when
     is_map(NodePreparationState)
@@ -204,14 +216,14 @@ cleanup_node_snapshots(NodePreparationState) ->
             ?LOG_DEBUG("rqm: snapshot cleanup disabled, skipping cleanup"),
             ok;
         true ->
-            case node_snapshot(NodePreparationState) of
-                none ->
-                    ?LOG_DEBUG("rqm: no snapshots to clean up for node ~tp", [node()]),
-                    ok;
-                {SnapshotId, _VolumeId, _InstanceId} ->
-                    cleanup_single_snapshot(SnapshotId)
-            end
+            cleanup_node_snapshot(node_snapshot(NodePreparationState))
     end.
+
+cleanup_node_snapshot(none) ->
+    ?LOG_DEBUG("rqm: no snapshots to clean up for node ~tp", [node()]),
+    ok;
+cleanup_node_snapshot({SnapshotId, _VolumeId, _InstanceId}) ->
+    cleanup_single_snapshot(SnapshotId).
 
 %% The snapshot a node's preparation state holds, as rqm_snapshot:create_snapshot/1
 %% returned it: an EBS snapshot's id, volume and instance, or a tar archive's

@@ -212,13 +212,15 @@ schedule_next_attempt() ->
 setup() ->
     case marker_table_creatable() of
         ok ->
-            case try_setup_schema() of
-                ok -> fail_unfinished_from_earlier_version();
-                {error, _} = Error -> Error
-            end;
+            schema_set_up(try_setup_schema());
         {error, _} = Error ->
             Error
     end.
+
+schema_set_up(ok) ->
+    fail_unfinished_from_earlier_version();
+schema_set_up({error, _} = Error) ->
+    Error.
 
 %% The marker table is created only while every cluster node is running and
 %% connected. Two sides of a partition that each created it would each give
@@ -229,11 +231,13 @@ marker_table_creatable() ->
         true ->
             ok;
         false ->
-            case rqm_checks_cluster:check_cluster_partitions() of
-                {ok, _} -> ok;
-                {error, Reason} -> {error, {marker_table_not_created, Reason}}
-            end
+            cluster_whole(rqm_checks_cluster:check_cluster_partitions())
     end.
+
+cluster_whole({ok, _RunningNodes}) ->
+    ok;
+cluster_whole({error, Reason}) ->
+    {error, {marker_table_not_created, Reason}}.
 
 fail_unfinished_from_earlier_version() ->
     Result =
