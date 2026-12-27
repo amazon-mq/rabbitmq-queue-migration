@@ -63,26 +63,24 @@
 %% setting says. Returns kept if the setting keeps it or the delete fails.
 -spec delete(binary() | snapshot_state()) -> ok | kept.
 delete(SnapshotState) ->
-    case snapshot_id(SnapshotState) of
-        <<"none">> ->
-            ok;
-        Id ->
-            case rqm_config:cleanup_snapshots_on_success() of
-                false ->
-                    ?LOG_WARNING(
-                        "rqm: cleanup_snapshots_on_success is false, keeping snapshot ~ts", [Id]
-                    ),
-                    kept;
-                true ->
-                    case rqm_snapshot:cleanup_snapshot(Id) of
-                        ok ->
-                            ?LOG_INFO("rqm: deleted the preparation snapshot ~ts", [Id]),
-                            ok = clear_pending(pending_file(), Id);
-                        {error, Reason} ->
-                            ?LOG_WARNING("rqm: failed to clean up snapshot ~ts: ~tp", [Id, Reason]),
-                            kept
-                    end
-            end
+    delete_id(snapshot_id(SnapshotState)).
+
+delete_id(<<"none">>) ->
+    ok;
+delete_id(Id) ->
+    delete_id(rqm_config:cleanup_snapshots_on_success(), Id).
+
+delete_id(false, Id) ->
+    ?LOG_WARNING("rqm: cleanup_snapshots_on_success is false, keeping snapshot ~ts", [Id]),
+    kept;
+delete_id(true, Id) ->
+    case rqm_snapshot:cleanup_snapshot(Id) of
+        ok ->
+            ?LOG_INFO("rqm: deleted the preparation snapshot ~ts", [Id]),
+            ok = clear_pending(pending_file(), Id);
+        {error, Reason} ->
+            ?LOG_WARNING("rqm: failed to clean up snapshot ~ts: ~tp", [Id, Reason]),
+            kept
     end.
 
 %% Run by a node's listener guard, in a process of its own, for the snapshot
@@ -107,10 +105,7 @@ dispose(Verdict, {Coordinator, MigrationId} = Owner, SnapshotState, Why) ->
     ok.
 
 dispose1(delete, {_Coordinator, MigrationId}, SnapshotState, _Why) ->
-    case delete(SnapshotState) of
-        ok -> ok;
-        kept -> record_kept(MigrationId, [entry(node(), SnapshotState)])
-    end;
+    record_if_kept(MigrationId, SnapshotState, delete(SnapshotState));
 dispose1(keep, {_Coordinator, MigrationId}, SnapshotState, Why) ->
     ?LOG_WARNING(
         "rqm: keeping the snapshot ~ts taken for migration ~ts: ~ts",
@@ -131,7 +126,7 @@ decide(check, Coordinator, MigrationId) ->
         )
     of
         false -> delete;
-        _ -> keep
+        true -> keep
     catch
         _:_ -> keep
     end;
@@ -145,7 +140,7 @@ decide(Verdict, _Coordinator, _MigrationId) ->
 queue_work_may_have_started(MigrationId) ->
     try rqm_db:get_migration(MigrationId) of
         {ok, #queue_migration{snapshots = Snapshots}} when is_list(Snapshots) ->
-            lists:any(fun(S) -> not is_preparation_entry(S) end, Snapshots);
+            has_queue_work_snapshot(Snapshots);
         {ok, #queue_migration{}} ->
             false;
         {error, not_found} ->
@@ -160,6 +155,12 @@ entry(Node, SnapshotState) when is_binary(SnapshotState) ->
     {Node, SnapshotState, rqm_util:to_unicode(SnapshotState), <<>>, preparation};
 entry(Node, {SnapshotId, VolumeId, InstanceId}) ->
     {Node, SnapshotId, VolumeId, InstanceId, preparation}.
+
+%% Whether the snapshots include one the coordinator recorded before queue
+%% work, rather than one kept after preparation.
+-spec has_queue_work_snapshot([tuple()]) -> boolean().
+has_queue_work_snapshot(Snapshots) ->
+    lists:any(fun(S) -> not is_preparation_entry(S) end, Snapshots).
 
 -spec is_preparation_entry(tuple()) -> boolean().
 is_preparation_entry({_Node, _Id, _Volume, _Instance, preparation}) -> true;
@@ -180,6 +181,13 @@ has_restorable_snapshots(Snapshots) ->
         end,
         Snapshots
     ).
+
+%% Lists the snapshot in the migration record if the delete kept it.
+-spec record_if_kept(term(), binary() | snapshot_state(), ok | kept) -> ok.
+record_if_kept(_MigrationId, _SnapshotState, ok) ->
+    ok;
+record_if_kept(MigrationId, SnapshotState, kept) ->
+    record_kept(MigrationId, [entry(node(), SnapshotState)]).
 
 %% Adds the entries to the migration record, so that its status lists them.
 -spec record_kept(term(), [tuple()]) -> ok.
@@ -223,15 +231,15 @@ snapshot_id({SnapshotId, _VolumeId, _InstanceId}) ->
 %% earlier migration's note could otherwise name this one's archive.
 -spec clear_pending() -> ok | {error, term()}.
 clear_pending() ->
-    case pending_file() of
-        undefined ->
-            ok;
-        File ->
-            case file:delete(File) of
-                ok -> ok;
-                {error, enoent} -> ok;
-                {error, Reason} -> {error, {preparation_note_not_removed, File, Reason}}
-            end
+    remove_note(pending_file()).
+
+remove_note(undefined) ->
+    ok;
+remove_note(File) ->
+    case file:delete(File) of
+        ok -> ok;
+        {error, enoent} -> ok;
+        {error, Reason} -> {error, {preparation_note_not_removed, File, Reason}}
     end.
 
 %% Notes the snapshot this node took for migration Owner during its
@@ -251,13 +259,14 @@ save_pending(File, {Coordinator, _MigrationId} = Owner, Mode, SnapshotState) whe
     Tmp = File ++ ".tmp",
     Bin = term_to_binary({?PENDING_FORMAT, Owner, Mode, SnapshotState}),
     case file:write_file(Tmp, Bin) of
-        ok ->
-            case file:rename(Tmp, File) of
-                ok -> ok;
-                {error, Reason} -> log_not_saved(File, SnapshotState, Reason)
-            end;
-        {error, Reason} ->
-            log_not_saved(File, SnapshotState, Reason)
+        ok -> rename_note(Tmp, File, SnapshotState);
+        {error, Reason} -> log_not_saved(File, SnapshotState, Reason)
+    end.
+
+rename_note(Tmp, File, SnapshotState) ->
+    case file:rename(Tmp, File) of
+        ok -> ok;
+        {error, Reason} -> log_not_saved(File, SnapshotState, Reason)
     end.
 
 log_not_saved(File, SnapshotState, Reason) ->
@@ -318,10 +327,7 @@ recover_pending(File, {Coordinator, MigrationId}, Mode, SnapshotState) ->
                 "rqm: migration ~ts ended before its queue work started, during a restart of this node",
                 [FormattedId]
             ),
-            case delete_in_mode(Mode, SnapshotState) of
-                ok -> ok;
-                kept -> record_kept(MigrationId, [entry(node(), SnapshotState)])
-            end,
+            ok = record_if_kept(MigrationId, SnapshotState, delete_in_mode(Mode, SnapshotState)),
             delete_file(File)
     end.
 
@@ -379,19 +385,19 @@ pending_state(Node, MigrationId, Id) ->
 pending_state(MigrationId, Id) ->
     case rqm_db:get_migration(MigrationId) of
         {ok, #queue_migration{snapshots = Snapshots}} when is_list(Snapshots) ->
-            case lists:any(fun(S) -> not is_preparation_entry(S) end, Snapshots) of
-                true ->
-                    started;
-                false ->
-                    case [I || {_, I, _, _, preparation} <- Snapshots, I =:= Id] of
-                        [] -> not_started;
-                        _ -> listed
-                    end
-            end;
+            snapshots_state(has_queue_work_snapshot(Snapshots), Snapshots, Id);
         {ok, #queue_migration{}} ->
             not_started;
         {error, not_found} ->
             not_found
+    end.
+
+snapshots_state(true, _Snapshots, _Id) ->
+    started;
+snapshots_state(false, Snapshots, Id) ->
+    case lists:member(Id, [I || {_, I, _, _, preparation} <- Snapshots]) of
+        true -> listed;
+        false -> not_started
     end.
 
 coordinator_alive(Coordinator) ->
@@ -417,15 +423,17 @@ clear_pending(undefined, _Id) ->
 clear_pending(File, Id) ->
     try read_pending(File) of
         {ok, _Owner, _Mode, SnapshotState} ->
-            case snapshot_id(SnapshotState) of
-                Id -> delete_file(File);
-                _ -> ok
-            end;
+            clear_if_noted(File, Id, snapshot_id(SnapshotState));
         none ->
             ok
     catch
         _:_ -> ok
     end.
+
+clear_if_noted(File, Id, Id) ->
+    delete_file(File);
+clear_if_noted(_File, _Id, _NotedId) ->
+    ok.
 
 delete_file(undefined) ->
     ok;
