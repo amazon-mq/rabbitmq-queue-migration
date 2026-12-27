@@ -335,7 +335,7 @@ stop_from_other_node(VHost, ShovelName, [Node | Rest]) ->
 stop_if_running_here(VHost, ShovelName) ->
     Name = {VHost, ShovelName},
     case
-        with_timeout(
+        rqm_proc:run(
             fun() -> mirrored_supervisor:which_children(rabbit_shovel_dyn_worker_sup_sup) end,
             ?CHILDREN_TIMEOUT_MS
         )
@@ -373,7 +373,7 @@ stop_if_running_here(VHost, ShovelName) ->
 -spec running_dynamic_shovels() -> {ok, [{binary(), binary()}]} | unknown.
 running_dynamic_shovels() ->
     case
-        with_timeout(
+        rqm_proc:run(
             fun() -> mirrored_supervisor:which_children(rabbit_shovel_dyn_worker_sup_sup) end,
             ?CHILDREN_TIMEOUT_MS
         )
@@ -411,33 +411,6 @@ stop_running_child(Name = {_, ShovelName}) ->
             )
     end,
     ok.
-
-%% Run Fun in a process of its own, killed if it takes longer than Timeout.
-with_timeout(Fun, Timeout) ->
-    Caller = self(),
-    Ref = make_ref(),
-    {Pid, MRef} = spawn_monitor(fun() -> Caller ! {Ref, catch Fun()} end),
-    receive
-        {Ref, Result} ->
-            erlang:demonitor(MRef, [flush]),
-            case Result of
-                {'EXIT', _} -> Result;
-                _ -> {ok, Result}
-            end;
-        {'DOWN', MRef, process, Pid, Reason} ->
-            {'EXIT', Reason}
-    after Timeout ->
-        exit(Pid, kill),
-        receive
-            {'DOWN', MRef, process, Pid, _} -> ok
-        end,
-        %% Its result can have arrived just before it was killed.
-        receive
-            {Ref, _} -> ok
-        after 0 -> ok
-        end,
-        timeout
-    end.
 
 %% The shovel plugin takes a cluster-wide lock, shared by every dynamic shovel,
 %% in the calling process to start or stop a shovel, and does not release it
