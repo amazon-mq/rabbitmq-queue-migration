@@ -146,16 +146,7 @@ start_node_queues(
     case QueueCount > 0 of
         true ->
             % Update total queue count in the migration record and create queue status records
-            case rqm_db:update_migration_with_queues(MigrationId, QueuesToMigrate, VHost) of
-                {atomic, {ok, UpdatedQueueCount}} ->
-                    ?LOG_DEBUG("rqm: updated migration record with ~w queues", [
-                        UpdatedQueueCount
-                    ]);
-                Other ->
-                    ?LOG_WARNING("rqm: unexpected result when updating migration record: ~tp", [
-                        Other
-                    ])
-            end,
+            ok = record_node_queues(MigrationId, QueuesToMigrate, VHost),
             ok = rqm_gatherer:in(QueueCountGatherer, NodeQueues),
             % Process the eligible queues
             process_queues_for_migration(QueuesToMigrate, Gatherer, Opts);
@@ -166,6 +157,14 @@ start_node_queues(
     %% to ensure rqm_gatherer:fork(Gatherer) is called before finishing the
     %% QueueCountGatherer
     ok = rqm_gatherer:finish(QueueCountGatherer).
+
+record_node_queues(MigrationId, QueuesToMigrate, VHost) ->
+    case rqm_db:update_migration_with_queues(MigrationId, QueuesToMigrate, VHost) of
+        {atomic, {ok, UpdatedQueueCount}} ->
+            ?LOG_DEBUG("rqm: updated migration record with ~w queues", [UpdatedQueueCount]);
+        Other ->
+            ?LOG_WARNING("rqm: unexpected result when updating migration record: ~tp", [Other])
+    end.
 
 process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;
@@ -201,12 +200,14 @@ migration_abort_reason(MigrationId) ->
         true ->
             proceed;
         false ->
-            case rqm_db:get_migration_status_value(MigrationId) of
-                interrupted -> {aborted, interrupted};
-                rollback_pending -> {aborted, rollback_pending};
-                _ -> {aborted, migration_stopped}
-            end
+            stopped_reason(rqm_db:get_migration_status_value(MigrationId))
     end.
+
+%% Any status but interrupted and rollback_pending, or no record, stops the
+%% work as migration_stopped.
+stopped_reason(interrupted) -> {aborted, interrupted};
+stopped_reason(rollback_pending) -> {aborted, rollback_pending};
+stopped_reason(_Status) -> {aborted, migration_stopped}.
 
 %% No work starts on a queue unless its migration is still in_progress.
 migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts) ->
@@ -265,108 +266,7 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
     {ok, Status} = rqm_db:update_queue_status_started(Resource, MigrationId, TotalMessageCount),
 
     Fun = fun() ->
-        ok = kill_child_with_worker(PPid, self()),
-        % Note:
-        % In testing, it has been observed that some shovels exit with the following reason
-        % when they are stopping:
-        %
-        % exit:{{{badmatch,[]},[{mirrored_supervisor,child,2,...
-        %
-        % This is caught in the "catch" clause of this function.
-        ?LOG_DEBUG(
-            "rqm: worker starting for ~ts (migration ~s)",
-            [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId)]
-        ),
-        % Checked again: since migrate_queue/3 checked, this worker stored the
-        % queue's original metadata, read its message count and wrote its
-        % started record, and the migration can have been interrupted or
-        % failed meanwhile.
-        _ =
-            try
-                case migration_abort_reason(MigrationId) of
-                    {aborted, interrupted} ->
-                        ?LOG_INFO(
-                            "rqm: skipping migration work for ~ts - migration interrupted",
-                            [rabbit_misc:rs(Resource)]
-                        ),
-                        PPid ! {self(), Ref, {aborted, Resource, interrupted}};
-                    {aborted, rollback_pending} ->
-                        ?LOG_WARNING(
-                            "rqm: aborting migration work for ~ts - rollback pending",
-                            [rabbit_misc:rs(Resource)]
-                        ),
-                        PPid ! {self(), Ref, {aborted, Resource, rollback_pending}};
-                    {aborted, migration_stopped} ->
-                        ?LOG_WARNING(
-                            "rqm: aborting migration work for ~ts - status changed during startup",
-                            [rabbit_misc:rs(Resource)]
-                        ),
-                        PPid ! {self(), Ref, {aborted, Resource, migration_stopped}};
-                    proceed ->
-                        try
-                            % Check for zero-message optimization
-                            {ok, QuorumQ} =
-                                case TotalMessageCount of
-                                    0 ->
-                                        ?LOG_DEBUG(
-                                            "rqm: ~ts has zero messages, using fast-path migration",
-                                            [rabbit_misc:rs(Resource)]
-                                        ),
-                                        rqm_phases:migrate_empty_queue_fast_path(
-                                            ClassicQ, Resource, Status, Opts
-                                        );
-                                    _ ->
-                                        % Existing two-phase migration process
-                                        rqm_phases:migrate_with_messages(
-                                            ClassicQ, Resource, Status, Opts
-                                        )
-                                end,
-                            PPid ! {self(), Ref, {ok, Resource, qstr(QuorumQ)}}
-                        catch
-                            Class:Reason:Stack ->
-                                ?LOG_ERROR(
-                                    "rqm: exception in ~ts (migration ~s): ~tp:~tp",
-                                    [
-                                        rabbit_misc:rs(Resource),
-                                        rqm_util:format_migration_id(MigrationId),
-                                        Class,
-                                        Reason
-                                    ]
-                                ),
-                                ?LOG_ERROR("~tp", [Stack]),
-
-                                case Reason of
-                                    {queue_not_found, _} ->
-                                        ?LOG_WARNING("rqm: ~ts was deleted during migration", [
-                                            rabbit_misc:rs(Resource)
-                                        ]);
-                                    {timeout, _} ->
-                                        ?LOG_WARNING("rqm: timeout occurred for ~ts", [
-                                            rabbit_misc:rs(Resource)
-                                        ]);
-                                    _ ->
-                                        ?LOG_ERROR("rqm: unexpected error for ~ts: ~tp", [
-                                            rabbit_misc:rs(Resource), Reason
-                                        ])
-                                end,
-
-                                ok = fail_queue(
-                                    Resource, MigrationId, Status, Class, Reason, Stack
-                                ),
-                                PPid ! {self(), Ref, {error, Resource, {Class, Reason, Stack}}}
-                        end
-                end
-            catch
-                CrashClass:CrashReason:CrashStack ->
-                    PPid !
-                        {
-                            self(),
-                            Ref,
-                            worker_crashed(
-                                Resource, MigrationId, Status, CrashClass, CrashReason, CrashStack
-                            )
-                        }
-            end
+        child(ClassicQ, Resource, Status, TotalMessageCount, Opts, {PPid, Ref})
     end,
 
     ?LOG_DEBUG("rqm: spawning worker process for ~ts", [rabbit_misc:rs(Resource)]),
@@ -406,6 +306,110 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
             Result
     end.
+
+%% The child that migrates a queue. It reports exactly one result to the
+%% worker, Parent, unless the worker kills it first.
+child(ClassicQ, Resource, Status, TotalMessageCount, Opts, Parent) ->
+    #migration_opts{migration_id = MigrationId} = Opts,
+    {PPid, _Ref} = Parent,
+    ok = kill_child_with_worker(PPid, self()),
+    % Note:
+    % In testing, it has been observed that some shovels exit with the following reason
+    % when they are stopping:
+    %
+    % exit:{{{badmatch,[]},[{mirrored_supervisor,child,2,...
+    %
+    % This is caught in the "catch" clause of this function.
+    ?LOG_DEBUG(
+        "rqm: worker starting for ~ts (migration ~s)",
+        [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId)]
+    ),
+    % Checked again: since migrate_queue/3 checked, this worker stored the
+    % queue's original metadata, read its message count and wrote its
+    % started record, and the migration can have been interrupted or
+    % failed meanwhile.
+    _ =
+        try
+            child_work(
+                migration_abort_reason(MigrationId),
+                ClassicQ,
+                Resource,
+                Status,
+                TotalMessageCount,
+                Opts,
+                Parent
+            )
+        catch
+            CrashClass:CrashReason:CrashStack ->
+                reply(
+                    Parent,
+                    worker_crashed(
+                        Resource, MigrationId, Status, CrashClass, CrashReason, CrashStack
+                    )
+                )
+        end.
+
+child_work({aborted, interrupted}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+    ?LOG_INFO(
+        "rqm: skipping migration work for ~ts - migration interrupted",
+        [rabbit_misc:rs(Resource)]
+    ),
+    reply(Parent, {aborted, Resource, interrupted});
+child_work({aborted, rollback_pending}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+    ?LOG_WARNING(
+        "rqm: aborting migration work for ~ts - rollback pending",
+        [rabbit_misc:rs(Resource)]
+    ),
+    reply(Parent, {aborted, Resource, rollback_pending});
+child_work({aborted, migration_stopped}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+    ?LOG_WARNING(
+        "rqm: aborting migration work for ~ts - status changed during startup",
+        [rabbit_misc:rs(Resource)]
+    ),
+    reply(Parent, {aborted, Resource, migration_stopped});
+child_work(proceed, ClassicQ, Resource, Status, TotalMessageCount, Opts, Parent) ->
+    #migration_opts{migration_id = MigrationId} = Opts,
+    try
+        {ok, QuorumQ} = migrate_by_count(TotalMessageCount, ClassicQ, Resource, Status, Opts),
+        reply(Parent, {ok, Resource, qstr(QuorumQ)})
+    catch
+        Class:Reason:Stack ->
+            ?LOG_ERROR(
+                "rqm: exception in ~ts (migration ~s): ~tp:~tp",
+                [
+                    rabbit_misc:rs(Resource),
+                    rqm_util:format_migration_id(MigrationId),
+                    Class,
+                    Reason
+                ]
+            ),
+            ?LOG_ERROR("~tp", [Stack]),
+            ok = log_failure_reason(Resource, Reason),
+            ok = fail_queue(Resource, MigrationId, Status, Class, Reason, Stack),
+            reply(Parent, {error, Resource, {Class, Reason, Stack}})
+    end.
+
+% Check for zero-message optimization
+migrate_by_count(0, ClassicQ, Resource, Status, Opts) ->
+    ?LOG_DEBUG(
+        "rqm: ~ts has zero messages, using fast-path migration",
+        [rabbit_misc:rs(Resource)]
+    ),
+    rqm_phases:migrate_empty_queue_fast_path(ClassicQ, Resource, Status, Opts);
+migrate_by_count(_TotalMessageCount, ClassicQ, Resource, Status, Opts) ->
+    % Existing two-phase migration process
+    rqm_phases:migrate_with_messages(ClassicQ, Resource, Status, Opts).
+
+log_failure_reason(Resource, {queue_not_found, _}) ->
+    ?LOG_WARNING("rqm: ~ts was deleted during migration", [rabbit_misc:rs(Resource)]);
+log_failure_reason(Resource, {timeout, _}) ->
+    ?LOG_WARNING("rqm: timeout occurred for ~ts", [rabbit_misc:rs(Resource)]);
+log_failure_reason(Resource, Reason) ->
+    ?LOG_ERROR("rqm: unexpected error for ~ts: ~tp", [rabbit_misc:rs(Resource), Reason]).
+
+%% Sent from the child to the worker.
+reply({PPid, Ref}, Result) ->
+    PPid ! {self(), Ref, Result}.
 
 %% A crash that the migration steps did not handle. Status is undefined when
 %% the crash came before the queue status record was written.
