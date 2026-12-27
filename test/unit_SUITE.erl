@@ -10694,6 +10694,8 @@ watch_reports_missing_pool_test(_Config) ->
     end.
 
 %% Each node is reported once, for its first failure, and a later node too.
+%% The second dispatch starts only after the first is reported, so the two
+%% exits have a known order (#535).
 watch_reports_each_node_once_test(_Config) ->
     Pool = fake_pool(rqm_config:worker_pool_name()),
     Lost = 'rqm_lost_node@nowhere',
@@ -10702,8 +10704,13 @@ watch_reports_each_node_once_test(_Config) ->
     try
         ?assertEqual({value, {error, {node_down, Lost}}}, rqm_gatherer:out(G)),
         {_, _} = rqm_dispatch:spawn_dispatch(Watch, node(), {erlang, exit, [first]}),
-        {_, _} = rqm_dispatch:spawn_dispatch(Watch, node(), {erlang, exit, [second]}),
         ?assertEqual({value, {error, {dispatch_failed, node(), first}}}, rqm_gatherer:out(G)),
+        {Second, MRef} = rqm_dispatch:spawn_dispatch(Watch, node(), {erlang, exit, [second]}),
+        %% Second may have exited before spawn_dispatch/3 monitored it, which
+        %% gives noproc.
+        receive
+            {'DOWN', MRef, process, Second, _} -> ok
+        end,
         ok = stop_fake_pool(Pool),
         assert_no_value(G)
     after
