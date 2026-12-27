@@ -217,12 +217,12 @@ migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = 
             ]),
             {aborted, Resource, interrupted};
         {aborted, rollback_pending} ->
-            ?LOG_ERROR("rqm: aborting migration for ~ts - rollback pending", [
+            ?LOG_WARNING("rqm: aborting migration for ~ts - rollback pending", [
                 rabbit_misc:rs(Resource)
             ]),
             {aborted, Resource, rollback_pending};
         {aborted, migration_stopped} ->
-            ?LOG_ERROR(
+            ?LOG_WARNING(
                 "rqm: aborting migration for ~ts - overall migration no longer in progress",
                 [rabbit_misc:rs(Resource)]
             ),
