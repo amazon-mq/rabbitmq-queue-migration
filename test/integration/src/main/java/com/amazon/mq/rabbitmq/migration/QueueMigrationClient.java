@@ -2,6 +2,7 @@ package com.amazon.mq.rabbitmq.migration;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -184,14 +185,13 @@ public class QueueMigrationClient {
       logger.info("Received HTTP response: status={}", response.statusCode());
     } catch (IOException e) {
       logger.error("IOException during HTTP request: {}", e.getMessage());
-      // Java HTTP client sometimes throws EOF on error responses
-      // Treat as a failed request
-      String msg = e.getMessage();
-      if (msg != null && msg.contains("EOF")) {
+      // Java HTTP client sometimes throws EOF on error responses: an
+      // EOFException somewhere in the cause chain. Treat as a failed request.
+      if (causedByEof(e)) {
         throw new IOException(
             "Migration start failed (likely unsuitable queues or validation error)", e);
       }
-      throw new IOException("Failed to send migration start request: " + msg, e);
+      throw new IOException("Failed to send migration start request: " + e.getMessage(), e);
     }
 
     int statusCode = response.statusCode();
@@ -875,5 +875,14 @@ public class QueueMigrationClient {
     public boolean isSkipped() {
       return "skipped".equals(status);
     }
+  }
+
+  private static boolean causedByEof(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      if (t instanceof EOFException) {
+        return true;
+      }
+    }
+    return false;
   }
 }
