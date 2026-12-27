@@ -45,7 +45,9 @@ check_shovel_plugin() ->
     case lists:member(rabbitmq_shovel, ActivePlugins) of
         true ->
             Nodes = rabbit_nodes:list_running(),
-            Results = erpc:multicall(Nodes, ?MODULE, shovel_supervisor_status, [], 5000),
+            Results = erpc:multicall(
+                Nodes, ?MODULE, shovel_supervisor_status, [], ?STATUS_CALL_TIMEOUT_MS
+            ),
             case
                 [
                     {N, S}
