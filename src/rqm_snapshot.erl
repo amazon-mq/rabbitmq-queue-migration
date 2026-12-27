@@ -439,12 +439,6 @@ cleanup_snapshot(ebs, SnapshotId) when is_binary(SnapshotId) ->
     end;
 %% @doc No cleanup needed when mode is none
 cleanup_snapshot(none, _SnapshotId) ->
-    ok;
-%% @doc Fallback for invalid snapshot modes
-cleanup_snapshot(InvalidMode, SnapshotId) ->
-    ?LOG_WARNING("rqm: invalid snapshot mode ~p for cleanup, skipping snapshot ~p", [
-        InvalidMode, SnapshotId
-    ]),
     ok.
 
 %% Helper function to check if volume is mounted to /dev/sdh
