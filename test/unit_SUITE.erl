@@ -7780,9 +7780,9 @@ migration_record_written_with_sync_writes_test(_Config) ->
         ok = rqm_db:create_skipped_queue_statuses(Id, #{
             Q1 => [unsynchronized], Q2 => [message_ttl, queue_expires]
         }),
-        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_')),
-        ?assertEqual(0, meck:num_calls(mnesia, transaction, '_')),
-        ?assertEqual(0, meck:num_calls(mnesia, dirty_write, '_')),
+        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_', self())),
+        ?assertEqual(0, meck:num_calls(mnesia, transaction, '_', self())),
+        ?assertEqual(0, meck:num_calls(mnesia, dirty_write, '_', self())),
         ?assertMatch({ok, #queue_migration{status = in_progress}}, rqm_db:get_migration(Id)),
         ?assertMatch(
             [#queue_migration_status{status = skipped, error = [unsynchronized]}],
@@ -7794,8 +7794,8 @@ migration_record_written_with_sync_writes_test(_Config) ->
         ),
         Q3 = rabbit_misc:r(<<"/">>, queue, <<"interrupted">>),
         {ok, _} = rqm_db:create_skipped_queue_status(Q3, Id, [interrupted]),
-        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_')),
-        ?assertEqual(1, meck:num_calls(mnesia, dirty_write, '_'))
+        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_', self())),
+        ?assertEqual(1, meck:num_calls(mnesia, dirty_write, '_', self()))
     after
         meck:unload(mnesia)
     end.

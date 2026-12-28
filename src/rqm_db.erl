@@ -423,7 +423,9 @@ create_queue_status(Resource, MigrationId) ->
     mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
-%% @doc Create a skipped queue status record
+%% @doc Create a skipped queue status record, without waiting for the other
+%% nodes to log it. Records written before preparation use
+%% create_skipped_queue_statuses/2 instead (#548).
 -spec create_skipped_queue_status(#resource{}, term(), term()) -> {ok, #queue_migration_status{}}.
 create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
     New = new_queue_status(Resource, MigrationId, skipped),
