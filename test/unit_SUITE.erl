@@ -122,6 +122,7 @@
     pending_snapshot_of_other_mode_kept_test/1,
     kept_prep_snapshot_handed_to_cleanup_test/1,
     node_snapshot_shapes_test/1,
+    transaction_log_sync_test/1,
     none_mode_snapshot_entries_test/1,
     interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
@@ -738,6 +739,7 @@ groups() ->
             pending_snapshot_of_other_mode_kept_test,
             pending_note_not_removed_fails_test,
             node_snapshot_shapes_test,
+            transaction_log_sync_test,
             none_mode_snapshot_entries_test,
             interrupted_skip_reason_is_a_list_test
         ]},
@@ -12918,6 +12920,30 @@ node_snapshot_shapes_test(_Config) ->
     ?assertEqual(
         none,
         rqm_node_prepare:node_snapshot(#{ebs_snapshot_state => {<<"snap-1">>, undefined, <<"i-1">>}})
+    ).
+
+%% Preparation syncs Mnesia's transaction log by asking the log itself: a
+%% synced log returns ok, and a log that does not answer in time, or one
+%% that is not open, fails the preparation instead of blocking it (#539).
+transaction_log_sync_test(Config) ->
+    Log = rqm_test_transaction_log,
+    File = filename:join(?config(priv_dir, Config), "rqm_test_transaction_log.LOG"),
+    {ok, Log} = disk_log:open([{name, Log}, {file, File}]),
+    try
+        ok = disk_log:alog(Log, record),
+        ?assertEqual(ok, rqm_node_prepare:sync_disk_log(Log, 5000)),
+        ok = disk_log:block(Log, true),
+        ?assertError(
+            {transaction_log_sync_failed, timeout},
+            rqm_node_prepare:sync_disk_log(Log, 200)
+        ),
+        ok = disk_log:unblock(Log)
+    after
+        ok = disk_log:close(Log)
+    end,
+    ?assertError(
+        {transaction_log_sync_failed, no_such_log},
+        rqm_node_prepare:sync_disk_log(Log, 5000)
     ).
 
 %% In snapshot mode none, the migration record lists the placeholder entry
