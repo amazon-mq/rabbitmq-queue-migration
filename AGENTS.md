@@ -386,7 +386,8 @@ The coordinator runs these on every node, as remote calls and dispatches.
 - `update_migration_status/2` - Update migration status
 - `update_migration_skipped_count/1` - Update skipped queue count
 - `create_queue_status/2` - Create queue status record
-- `create_skipped_queue_status/3` - Create skipped queue record
+- `create_skipped_queue_status/3` - Create skipped queue record, without waiting for the other nodes to log it; for records written after preparation
+- `create_skipped_queue_statuses/2` - Create the skipped queue records of a migration's unsuitable queues before its preparation, in one sync transaction, so that every node's preparation snapshot holds them (#548)
 - `update_queue_status_*` - Various queue status updates
 - `get_all_migrations/0` - Get all migrations
 - `get_queue_migration_status/1` - Get specific migration details

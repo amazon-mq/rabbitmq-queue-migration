@@ -48,6 +48,7 @@
 -export([
     create_queue_status/2,
     create_skipped_queue_status/3,
+    create_skipped_queue_statuses/2,
     update_queue_status_started/3,
     update_queue_status_progress/3,
     update_queue_status_completed/2,
@@ -223,7 +224,10 @@ create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance
         tolerance = Tolerance
     }).
 
-%% Write a migration record unless its id already has one.
+%% Write a migration record unless its id already has one. A sync
+%% transaction returns once every node with a copy has logged the record, so
+%% each node's preparation snapshot, taken after its log is synced, holds it
+%% (#548).
 create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
     F = fun() ->
         case mnesia:read(queue_migration, MigrationId, write) of
@@ -231,7 +235,7 @@ create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
             [] -> mnesia:write(MigrationRecord)
         end
     end,
-    case mnesia:transaction(F) of
+    case mnesia:sync_transaction(F) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> error({migration_create_aborted, MigrationId, Reason})
     end.
@@ -419,7 +423,9 @@ create_queue_status(Resource, MigrationId) ->
     mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
 
-%% @doc Create a skipped queue status record
+%% @doc Create a skipped queue status record, without waiting for the other
+%% nodes to log it. Records written before preparation use
+%% create_skipped_queue_statuses/2 instead (#548).
 -spec create_skipped_queue_status(#resource{}, term(), term()) -> {ok, #queue_migration_status{}}.
 create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
     New = new_queue_status(Resource, MigrationId, skipped),
@@ -430,6 +436,32 @@ create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
     },
     mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
+
+%% @doc Create the skipped queue status records of a migration's unsuitable
+%% queues, given each queue's skip reasons, before its preparation. They are
+%% written in one sync transaction, which returns once every node with a copy
+%% has logged them, so that each node's preparation snapshot holds them, as
+%% it holds the migration record (#548). The table lock makes the
+%% transaction take one lock, however many records it writes.
+-spec create_skipped_queue_statuses(term(), #{#resource{} => [term()]}) -> ok.
+create_skipped_queue_statuses(MigrationId, ReasonsByQueue) ->
+    Now = os:timestamp(),
+    F = fun() ->
+        ok = mnesia:write_lock_table(queue_migration_status),
+        maps:foreach(
+            fun(Resource, Reasons) ->
+                New = new_queue_status(Resource, MigrationId, skipped),
+                ok = mnesia:write(New#queue_migration_status{
+                    started_at = Now, completed_at = Now, error = Reasons
+                })
+            end,
+            ReasonsByQueue
+        )
+    end,
+    case mnesia:sync_transaction(F) of
+        {atomic, ok} -> ok;
+        {aborted, Reason} -> error({skipped_queue_records_aborted, MigrationId, Reason})
+    end.
 
 %% @doc Update queue status to in_progress with message count
 -spec update_queue_status_started(#resource{}, term(), non_neg_integer()) ->

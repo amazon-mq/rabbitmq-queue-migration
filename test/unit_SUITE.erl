@@ -192,6 +192,7 @@
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
     migration_record_keeps_existing_migration_test/1,
+    migration_record_written_with_sync_writes_test/1,
     % URL-safe base64 encoding tests
     base64url_encode_basic_test/1,
     base64url_encode_with_padding_test/1,
@@ -1209,6 +1210,7 @@ groups() ->
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
             migration_record_keeps_existing_migration_test,
+            migration_record_written_with_sync_writes_test,
             rollback_pending_json_is_bare_binary_test
         ]},
         {skipped_status_json, [parallel], [
@@ -4343,7 +4345,7 @@ node_applies_batch_size_test(_Config) ->
 skipped_records_written_before_preparation_test(_Config) ->
     ok = meck:new(rqm_db, [no_link]),
     ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) -> {ok, created} end),
-    ok = meck:expect(rqm_db, create_skipped_queue_status, fun(_, _, _) -> {ok, skipped} end),
+    ok = meck:expect(rqm_db, create_skipped_queue_statuses, fun(_, _) -> ok end),
     ok = meck:expect(rqm_db, get_migration, fun(_) -> {error, not_found} end),
     ok = meck:expect(rqm_db, update_migration_failed, fun(_, _) -> {ok, failed} end),
     %% Preparation starts by starting a gatherer; make that fail.
@@ -4352,7 +4354,11 @@ skipped_records_written_before_preparation_test(_Config) ->
     Opts0 = eligible_count_opts(undefined, [<<"m.a">>, <<"m.b">>]),
     Opts = node_opts(Opts0#migration_opts{skip_unsuitable_queues = true}),
     ?assertMatch({error, _}, rqm_start:start_with_lock({?MODULE, self()}, [], Opts)),
-    ?assertEqual(2, meck:num_calls(rqm_db, create_skipped_queue_status, '_')),
+    ?assertMatch(
+        [{_, {rqm_db, create_skipped_queue_statuses, [_, Reasons]}, ok}] when
+            map_size(Reasons) =:= 2,
+        [C || {_, {_, create_skipped_queue_statuses, _}, _} = C <- meck:history(rqm_db)]
+    ),
     ?assertMatch([{_, {rqm_db, create_migration, _}, _} | _], meck:history(rqm_db)).
 
 node_opts(Opts) ->
@@ -7760,6 +7766,39 @@ real_id_migration(Node) ->
 migration_status(Id) ->
     {ok, #queue_migration{status = Status}} = rqm_db:get_migration(Id),
     Status.
+
+%% The migration record, and the skipped records written before preparation,
+%% are written in sync transactions, which return once every node with a
+%% copy has logged them, so that every node's preparation snapshot holds them
+%% (#548). A skipped record written later, as for an interrupt, need not wait.
+migration_record_written_with_sync_writes_test(_Config) ->
+    ok = meck:new(mnesia, [passthrough, no_link]),
+    try
+        Id = new_migration(sync_writes),
+        Q1 = rabbit_misc:r(<<"/">>, queue, <<"skipped-1">>),
+        Q2 = rabbit_misc:r(<<"/">>, queue, <<"skipped-2">>),
+        ok = rqm_db:create_skipped_queue_statuses(Id, #{
+            Q1 => [unsynchronized], Q2 => [message_ttl, queue_expires]
+        }),
+        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_', self())),
+        ?assertEqual(0, meck:num_calls(mnesia, transaction, '_', self())),
+        ?assertEqual(0, meck:num_calls(mnesia, dirty_write, '_', self())),
+        ?assertMatch({ok, #queue_migration{status = in_progress}}, rqm_db:get_migration(Id)),
+        ?assertMatch(
+            [#queue_migration_status{status = skipped, error = [unsynchronized]}],
+            mnesia:dirty_read(queue_migration_status, {Q1, Id})
+        ),
+        ?assertMatch(
+            [#queue_migration_status{status = skipped, error = [message_ttl, queue_expires]}],
+            mnesia:dirty_read(queue_migration_status, {Q2, Id})
+        ),
+        Q3 = rabbit_misc:r(<<"/">>, queue, <<"interrupted">>),
+        {ok, _} = rqm_db:create_skipped_queue_status(Q3, Id, [interrupted]),
+        ?assertEqual(2, meck:num_calls(mnesia, sync_transaction, '_', self())),
+        ?assertEqual(1, meck:num_calls(mnesia, dirty_write, '_', self()))
+    after
+        meck:unload(mnesia)
+    end.
 
 %% A new migration never replaces the record of one with the same id (#212).
 migration_record_keeps_existing_migration_test(_Config) ->
