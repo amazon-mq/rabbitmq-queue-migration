@@ -223,7 +223,10 @@ create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance
         tolerance = Tolerance
     }).
 
-%% Write a migration record unless its id already has one.
+%% Write a migration record unless its id already has one. A sync
+%% transaction returns once every node with a copy has logged the record, so
+%% each node's preparation snapshot, taken after its log is synced, holds it
+%% (#548).
 create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
     F = fun() ->
         case mnesia:read(queue_migration, MigrationId, write) of
@@ -231,7 +234,7 @@ create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
             [] -> mnesia:write(MigrationRecord)
         end
     end,
-    case mnesia:transaction(F) of
+    case mnesia:sync_transaction(F) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> error({migration_create_aborted, MigrationId, Reason})
     end.
@@ -428,7 +431,10 @@ create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
         completed_at = os:timestamp(),
         error = SkipReason
     },
-    mnesia:dirty_write(QueueStatus),
+    %% A sync write: the skipped records written before preparation are then
+    %% logged on every node with a copy before its preparation snapshot, as
+    %% the migration record is (#548).
+    ok = mnesia:sync_dirty(fun() -> mnesia:write(QueueStatus) end),
     {ok, QueueStatus}.
 
 %% @doc Update queue status to in_progress with message count

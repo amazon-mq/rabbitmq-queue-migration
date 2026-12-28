@@ -192,6 +192,7 @@
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
     migration_record_keeps_existing_migration_test/1,
+    migration_record_written_with_sync_writes_test/1,
     % URL-safe base64 encoding tests
     base64url_encode_basic_test/1,
     base64url_encode_with_padding_test/1,
@@ -1209,6 +1210,7 @@ groups() ->
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
             migration_record_keeps_existing_migration_test,
+            migration_record_written_with_sync_writes_test,
             rollback_pending_json_is_bare_binary_test
         ]},
         {skipped_status_json, [parallel], [
@@ -7760,6 +7762,25 @@ real_id_migration(Node) ->
 migration_status(Id) ->
     {ok, #queue_migration{status = Status}} = rqm_db:get_migration(Id),
     Status.
+
+%% The migration record, and the skipped records written before preparation,
+%% are written with sync writes, which return once every node with a copy
+%% has logged them, so that every node's preparation snapshot holds them
+%% (#548).
+migration_record_written_with_sync_writes_test(_Config) ->
+    ok = meck:new(mnesia, [passthrough, no_link]),
+    try
+        Id = new_migration(sync_writes),
+        Q = rabbit_misc:r(<<"/">>, queue, <<"skipped">>),
+        {ok, _} = rqm_db:create_skipped_queue_status(Q, Id, [unsynchronized]),
+        ?assertEqual(1, meck:num_calls(mnesia, sync_transaction, '_')),
+        ?assertEqual(0, meck:num_calls(mnesia, transaction, '_')),
+        ?assertEqual(1, meck:num_calls(mnesia, sync_dirty, '_')),
+        ?assertEqual(0, meck:num_calls(mnesia, dirty_write, '_')),
+        ?assertMatch({ok, #queue_migration{status = in_progress}}, rqm_db:get_migration(Id))
+    after
+        meck:unload(mnesia)
+    end.
 
 %% A new migration never replaces the record of one with the same id (#212).
 migration_record_keeps_existing_migration_test(_Config) ->
