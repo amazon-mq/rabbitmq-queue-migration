@@ -430,6 +430,8 @@ function fmt_migration_status(status, orphaned) {
         return '<span class="status-red">Rollback Pending</span>';
     } else if (status === 'rollback_skipped') {
         return '<span class="status-yellow">Rollback Skipped</span>';
+    } else if (status === 'rollback_completed') {
+        return '<span class="status-green">Rollback Completed</span>';
     } else {
         return '<span>' + status + '</span>';
     }
