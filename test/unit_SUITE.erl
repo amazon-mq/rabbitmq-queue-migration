@@ -99,6 +99,8 @@
 %% Test cases
 -export([
     prep_snapshot_deleted_when_done_before_queue_work_test/1,
+    restore_takes_snapshot_from_guard_test/1,
+    late_resume_leaves_snapshot_to_guard_test/1,
     prep_snapshot_kept_when_done_after_queue_work_test/1,
     prep_snapshot_checked_with_coordinator_node_test/1,
     prep_snapshot_kept_after_lost_connection_test/1,
@@ -715,6 +717,8 @@ groups() ->
         %% Not parallel: meck replaces modules node-wide.
         {preparation_snapshots, [], [
             prep_snapshot_deleted_when_done_before_queue_work_test,
+            restore_takes_snapshot_from_guard_test,
+            late_resume_leaves_snapshot_to_guard_test,
             prep_snapshot_kept_when_done_after_queue_work_test,
             prep_snapshot_checked_with_coordinator_node_test,
             prep_snapshot_kept_after_lost_connection_test,
@@ -12205,6 +12209,58 @@ prep_snapshot_deleted_when_done_before_queue_work_test(_Config) ->
     after
         stop_listener_guard(Guard)
     end.
+
+%% The post-migration restore takes its snapshot over from the guard before
+%% it cleans it up, so the guard no longer holds it, and a later end of the
+%% migration does not handle it a second time (#541).
+restore_takes_snapshot_from_guard_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    ok = meck:new(rqm_dispatch, [passthrough, no_link]),
+    ok = meck:expect(rqm_dispatch, submit_to_worker_pool, fun(F) ->
+        F(),
+        ok
+    end),
+    try
+        {_Coordinator, Owner, Token} = prep_suspend_and_register(1),
+        NodeState = #{
+            connection_preparation_state => maps:get(
+                connection_preparation_state, maps:get(node(), late_state(Token))
+            ),
+            ebs_snapshot_state => ?PREP_SNAPSHOT
+        },
+        {ok, Gatherer} = rqm_gatherer:start_link(),
+        ok = rqm_gatherer:fork(Gatherer),
+        ok = rqm_node_prepare:start_post_migration_restore_on_node(Gatherer, NodeState, <<"/">>),
+        ?assertMatch({value, {ok, _}}, rqm_gatherer:out(Gatherer)),
+        assert_resumed([l1]),
+        ?assertEqual([<<"snap-prep">>], cleaned_up_snapshots()),
+        ?assertEqual(handled, rqm_listener_guard:take_snapshot(Token)),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_snapshot_not_deleted_again()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% A failed preparation's late resume leaves the snapshot with the guard,
+%% which deletes it when the migration ends before its queue work.
+late_resume_leaves_snapshot_to_guard_test(_Config) ->
+    Guard = start_listener_guard(),
+    mock_snapshot_cleanup(),
+    try
+        {_Coordinator, Owner, Token} = prep_suspend_and_register(1),
+        {ok, _} = rqm_node_prepare:resume_preparation_listeners(late_state(Token)),
+        assert_resumed([l1]),
+        ok = rqm_listener_guard:coordinator_done(Owner, false),
+        assert_snapshot_deleted()
+    after
+        stop_listener_guard(Guard)
+    end.
+
+%% The guard handles a snapshot in a process of its own: give it time.
+assert_snapshot_not_deleted_again() ->
+    timer:sleep(500),
+    ?assertEqual([<<"snap-prep">>], cleaned_up_snapshots()).
 
 %% One whose queue work may have started keeps it, for a rollback.
 prep_snapshot_kept_when_done_after_queue_work_test(_Config) ->

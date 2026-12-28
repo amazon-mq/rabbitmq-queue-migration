@@ -191,6 +191,11 @@ start_post_migration_restore_on_node(RestoreGatherer, NodePreparationState, VHos
                 ConnectionPreparationState
             ),
 
+            %% The migration handles its snapshot from here, so the listener
+            %% guard no longer holds it (#541). Whatever the guard answers,
+            %% the snapshot is cleaned up as the settings say, as before the
+            %% guard held it.
+            _ = rqm_listener_guard:take_snapshot(guard_token(ConnectionPreparationState)),
             ok = cleanup_node_snapshots(NodePreparationState),
 
             Result = {ok, #{node() => ConnectionRestorationState}},
