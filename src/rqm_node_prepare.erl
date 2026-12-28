@@ -422,11 +422,27 @@ restore_connection_listeners(#{
     preparation_timestamp := integer()
 }.
 
+%% Mnesia logs each commit to its transaction log asynchronously, and the log
+%% holds writes in memory for up to 2 seconds before writing them to its file.
+%% Write and sync them now, or a snapshot taken right after the migration record
+%% was created can miss it, and a cluster restored from the snapshot comes back
+%% without it. A RAM node keeps no transaction log, and its records are on the
+%% disc nodes, which sync their own.
+-spec sync_transaction_log() -> ok.
+
+sync_transaction_log() ->
+    case mnesia:system_info(use_dir) of
+        true -> ok = mnesia:sync_log();
+        false -> ok
+    end.
+
 -spec quiesce_and_flush_node(rabbit_types:vhost()) ->
     {ok, ebs_preparation_state()}.
 
 quiesce_and_flush_node(VHost) ->
     ?LOG_DEBUG("rqm: quiescing and flushing node ~tp for vhost ~ts", [node(), VHost]),
+
+    ok = sync_transaction_log(),
 
     % Sync filesystem to ensure all data is written to disk
     % This is the most critical step for EBS snapshot consistency
