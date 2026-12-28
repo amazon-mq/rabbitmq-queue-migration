@@ -645,9 +645,9 @@ create_skipped_queue_records(MigrationId, UnsuitableQueues) ->
         #{},
         UnsuitableQueues
     ),
-    maps:foreach(
-        fun(Resource, Reasons) ->
-            {ok, _} = rqm_db:create_skipped_queue_status(Resource, MigrationId, Reasons)
-        end,
-        ReasonsByQueue
-    ).
+    write_skipped_queue_records(MigrationId, ReasonsByQueue).
+
+write_skipped_queue_records(_MigrationId, ReasonsByQueue) when map_size(ReasonsByQueue) =:= 0 ->
+    ok;
+write_skipped_queue_records(MigrationId, ReasonsByQueue) ->
+    rqm_db:create_skipped_queue_statuses(MigrationId, ReasonsByQueue).

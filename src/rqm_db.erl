@@ -48,6 +48,7 @@
 -export([
     create_queue_status/2,
     create_skipped_queue_status/3,
+    create_skipped_queue_statuses/2,
     update_queue_status_started/3,
     update_queue_status_progress/3,
     update_queue_status_completed/2,
@@ -431,11 +432,34 @@ create_skipped_queue_status(Resource, MigrationId, SkipReason) ->
         completed_at = os:timestamp(),
         error = SkipReason
     },
-    %% A sync write: the skipped records written before preparation are then
-    %% logged on every node with a copy before its preparation snapshot, as
-    %% the migration record is (#548).
-    ok = mnesia:sync_dirty(fun() -> mnesia:write(QueueStatus) end),
+    mnesia:dirty_write(QueueStatus),
     {ok, QueueStatus}.
+
+%% @doc Create the skipped queue status records of a migration's unsuitable
+%% queues, given each queue's skip reasons, before its preparation. They are
+%% written in one sync transaction, which returns once every node with a copy
+%% has logged them, so that each node's preparation snapshot holds them, as
+%% it holds the migration record (#548). The table lock makes the
+%% transaction take one lock, however many records it writes.
+-spec create_skipped_queue_statuses(term(), #{#resource{} => [term()]}) -> ok.
+create_skipped_queue_statuses(MigrationId, ReasonsByQueue) ->
+    Now = os:timestamp(),
+    F = fun() ->
+        ok = mnesia:write_lock_table(queue_migration_status),
+        maps:foreach(
+            fun(Resource, Reasons) ->
+                New = new_queue_status(Resource, MigrationId, skipped),
+                ok = mnesia:write(New#queue_migration_status{
+                    started_at = Now, completed_at = Now, error = Reasons
+                })
+            end,
+            ReasonsByQueue
+        )
+    end,
+    case mnesia:sync_transaction(F) of
+        {atomic, ok} -> ok;
+        {aborted, Reason} -> error({skipped_queue_records_aborted, MigrationId, Reason})
+    end.
 
 %% @doc Update queue status to in_progress with message count
 -spec update_queue_status_started(#resource{}, term(), non_neg_integer()) ->
