@@ -12,6 +12,9 @@
 -include("rqm.hrl").
 -include_lib("kernel/include/logger.hrl").
 
+%% How long a preparation waits for Mnesia's transaction log to sync.
+-define(LOG_SYNC_TIMEOUT_MS, 30000).
+
 -export([
     start_migration_preparation_on_node/3,
     start_post_migration_restore_on_node/3,
@@ -24,7 +27,8 @@
 -export([
     prepare_node_connections/2,
     restore_connection_listeners/1,
-    node_snapshot/1
+    node_snapshot/1,
+    sync_disk_log/2
 ]).
 -endif.
 
@@ -422,20 +426,6 @@ restore_connection_listeners(#{
     preparation_timestamp := integer()
 }.
 
-%% Mnesia logs each commit to its transaction log asynchronously, and the log
-%% holds writes in memory for up to 2 seconds before writing them to its file.
-%% Write and sync them now, or a snapshot taken right after the migration record
-%% was created can miss it, and a cluster restored from the snapshot comes back
-%% without it. A RAM node keeps no transaction log, and its records are on the
-%% disc nodes, which sync their own.
--spec sync_transaction_log() -> ok.
-
-sync_transaction_log() ->
-    case mnesia:system_info(use_dir) of
-        true -> ok = mnesia:sync_log();
-        false -> ok
-    end.
-
 -spec quiesce_and_flush_node(rabbit_types:vhost()) ->
     {ok, ebs_preparation_state()}.
 
@@ -464,6 +454,32 @@ quiesce_and_flush_node(VHost) ->
 
     ?LOG_DEBUG("rqm: node ~tp successfully quiesced and flushed for vhost ~ts", [node(), VHost]),
     {ok, EbsPreparationState}.
+
+%% Mnesia logs each commit to its transaction log asynchronously, and the log
+%% holds writes in memory for up to 2 seconds before writing them to its file.
+%% Write and sync them now, or a snapshot taken right after the migration record
+%% was created can miss it, and a cluster restored from the snapshot comes back
+%% without it (#539). A RAM node keeps no transaction log. The sync asks the log
+%% directly, in a process of its own with a time limit, as OTP's disk_log does
+%% not answer a sync that follows a failed write of its cache, and a sync
+%% through mnesia_monitor would leave that process waiting on it too.
+-spec sync_transaction_log() -> ok.
+
+sync_transaction_log() ->
+    case mnesia:system_info(use_dir) of
+        true -> sync_disk_log(latest_log, ?LOG_SYNC_TIMEOUT_MS);
+        false -> ok
+    end.
+
+-spec sync_disk_log(disk_log:log(), timeout()) -> ok.
+
+sync_disk_log(Log, Timeout) ->
+    case rqm_proc:run(fun() -> disk_log:sync(Log) end, Timeout) of
+        {ok, ok} -> ok;
+        {ok, {error, Reason}} -> error({transaction_log_sync_failed, Reason});
+        {'EXIT', Reason} -> error({transaction_log_sync_failed, Reason});
+        timeout -> error({transaction_log_sync_failed, timeout})
+    end.
 
 %% @doc Extract snapshot information from preparation state
 -spec extract_snapshots_from_preparation_state(map()) -> [{atom(), binary(), binary(), binary()}].
