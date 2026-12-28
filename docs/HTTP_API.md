@@ -529,7 +529,7 @@ curl -u guest:guest \
 **Response Fields:**
 - `migration` - Migration record (same as status list), with:
   - `orphaned` - `true` when the migration is `in_progress`, or `interrupted` without `completed_at`, while no migration is running and every cluster node is up and connected: its coordinator stopped, and it will not finish (see Coordinator Stopped in the troubleshooting guide). `false` otherwise, including while a node is down or partitioned
-  - `snapshots` - The snapshots the migration's preparation took, recorded when its queue work starts, and listed as in [Get Rollback Pending Migration](#get-rollback-pending-migration). After a completed migration, they are deleted unless `cleanup_snapshots_on_success` is `false`, but are still listed. A preparation that fails, or loses its coordinator, lists only the snapshots it kept, with `kept_after_preparation` (see [SNAPSHOTS.md](SNAPSHOTS.md))
+  - `snapshots` - The snapshots the migration's preparation took, recorded when its queue work starts, and listed as in [Get Rollback Pending Migration](#get-rollback-pending-migration). After a migration that ends `completed`, or `interrupted` with `completed_at` set, they are deleted unless `cleanup_snapshots_on_success` is `false`, but are still listed. A preparation that fails, or loses its coordinator, lists only the snapshots it kept, with `kept_after_preparation` (see [SNAPSHOTS.md](SNAPSHOTS.md))
 - `queues` - Array of per-queue status records
 
 **Queue Status Fields:**
