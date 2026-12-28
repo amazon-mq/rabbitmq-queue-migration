@@ -545,6 +545,10 @@
     unsynchronized_queues_message_keeps_unicode_test/1,
     unsynchronized_queues_message_capped_test/1,
     rollback_pending_is_sticky_test/1,
+    skip_unstarted_queue_test/1,
+    unstarted_queue_skipped_after_failure_test/1,
+    started_queue_skipped_after_failure_test/1,
+    dispatch_cut_short_records_rest_test/1,
     interrupt_transition_test/1,
     rollback_completed_transition_test/1,
     transition_of_missing_migration_test/1,
@@ -1148,7 +1152,10 @@ groups() ->
             killed_child_clears_existing_shovels_test,
             slow_shovel_clear_is_not_killed_test,
             failed_status_write_reports_once_test,
-            aborted_worker_reports_once_test
+            aborted_worker_reports_once_test,
+            unstarted_queue_skipped_after_failure_test,
+            started_queue_skipped_after_failure_test,
+            dispatch_cut_short_records_rest_test
         ]},
         %% Not parallel: the tests share one Mnesia table.
         {queue_status_records, [], [
@@ -1176,6 +1183,7 @@ groups() ->
         ]},
         {migration_records, [], [
             rollback_pending_is_sticky_test,
+            skip_unstarted_queue_test,
             rollback_completed_after_pending_test,
             interrupt_transition_test,
             rollback_completed_transition_test,
@@ -6605,7 +6613,68 @@ aborted_worker_reports_once_test(_Config) ->
     ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> interrupted end),
     Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
     ?assertEqual([{aborted, Resource, interrupted}], run_worker(Resource)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    %% Recorded by the worker too, since the migration can still fail after
+    %% the interrupt, and the coordinator then does not record it (#542).
+    ?assertEqual(1, meck:num_calls(rqm_db, skip_unstarted_queue, [Resource, '_', interrupted])).
+
+%% A queue whose migration failed before it started is recorded skipped by
+%% its worker, whether the migration is rollback_pending or failed, as after
+%% a lost node (#542). A queue already ended is left alone, and a failure to
+%% record it still reports the queue aborted.
+unstarted_queue_skipped_after_failure_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> false end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Id = {erlang:system_time(), node()},
+    ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> rollback_pending end),
+    ?assertEqual([{aborted, Resource, rollback_pending}], run_worker(Resource, Id)),
+    ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> failed end),
+    ?assertEqual([{aborted, Resource, migration_stopped}], run_worker(Resource, Id)),
+    ?assertEqual(
+        [[Resource, Id, migration_failed], [Resource, Id, migration_failed]],
+        skip_unstarted_calls()
+    ),
+    ok = meck:expect(rqm_db, skip_unstarted_queue, fun(_, _, _) -> {ok, not_pending} end),
+    ?assertEqual([{aborted, Resource, migration_stopped}], run_worker(Resource, Id)),
+    ok = meck:expect(rqm_db, skip_unstarted_queue, fun(_, _, _) -> {error, refused} end),
+    ?assertEqual([{aborted, Resource, migration_stopped}], run_worker(Resource, Id)),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')),
+    ?assertEqual(0, meck:num_calls(rqm_db, update_migration_rollback_pending, '_')).
+
+%% A queue whose migration fails after its worker wrote it in_progress, but
+%% before any work on it, is recorded skipped by the worker's child (#542).
+started_queue_skipped_after_failure_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(rqm_db, is_current_status, 2, meck:seq([true, false])),
+    ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> rollback_pending end),
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Id = {erlang:system_time(), node()},
+    ?assertEqual([{aborted, Resource, rollback_pending}], run_worker(Resource, Id)),
+    ?assertEqual([[Resource, Id, migration_failed]], skip_unstarted_calls()),
     ?assertEqual(0, meck:num_calls(rqm_db, update_queue_status_failed, '_')).
+
+%% A dispatch whose gatherer the coordinator stopped, as after a lost node,
+%% records the queues it had not handed to a worker, and still fails as
+%% before (#542). While the migration is in_progress it records none.
+dispatch_cut_short_records_rest_test(_Config) ->
+    mock_worker_db(),
+    ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> false end),
+    ok = meck:expect(rqm_db, get_migration_status_value, fun(_) -> failed end),
+    Id = {erlang:system_time(), node()},
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = Id},
+    Resources = [rabbit_misc:r(<<"/">>, queue, N) || N <- [<<"a">>, <<"b">>]],
+    Queues = [amqqueue:new(R, none, true, false, none, [], <<"/">>, #{}) || R <- Resources],
+    {ok, Gatherer} = rqm_gatherer:start_link(),
+    ok = rqm_gatherer:stop(Gatherer),
+    ?assertExit(_, rqm_worker:process_queues_for_migration(Queues, Gatherer, Opts)),
+    ?assertEqual([[R, Id, migration_failed] || R <- Resources], skip_unstarted_calls()),
+    ok = meck:expect(rqm_db, is_current_status, fun(_, in_progress) -> true end),
+    ?assertExit(_, rqm_worker:process_queues_for_migration(Queues, Gatherer, Opts)),
+    ?assertEqual(2, length(skip_unstarted_calls())).
+
+skip_unstarted_calls() ->
+    [A || {_, {rqm_db, skip_unstarted_queue, A}, _} <- meck:history(rqm_db)].
 
 wait_for_message_queue_len(N) ->
     case erlang:process_info(self(), message_queue_len) of
@@ -6632,6 +6701,7 @@ mock_worker_db(MeckOpts) ->
     end),
     ok = meck:expect(rqm_db, update_queue_status_failed, fun(_, _, _, _, _, _) -> {ok, failed} end),
     ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {ok, pending} end),
+    ok = meck:expect(rqm_db, skip_unstarted_queue, fun(_, _, _) -> {ok, skipped} end),
     ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
         {ok, #queue_migration_status{
             key = {R, M}, queue_resource = R, migration_id = M, status = in_progress
@@ -6649,8 +6719,11 @@ mock_worker_db(MeckOpts) ->
 %% Runs one queue's migration as a worker pool task would, and returns every
 %% value the gatherer received, or fails if the gatherer never hears back.
 run_worker(Resource) ->
+    run_worker(Resource, {erlang:system_time(), node()}).
+
+run_worker(Resource, MigrationId) ->
     Q = amqqueue:new(Resource, none, true, false, none, [], <<"/">>, #{}),
-    Opts = #migration_opts{vhost = <<"/">>, migration_id = {erlang:system_time(), node()}},
+    Opts = #migration_opts{vhost = <<"/">>, migration_id = MigrationId},
     {ok, Gatherer} = rqm_gatherer:start_link(),
     ok = rqm_gatherer:fork(Gatherer),
     _ = spawn(fun() -> catch rqm_worker:do_migration(Q, Gatherer, Opts) end),
@@ -7753,6 +7826,42 @@ rollback_pending_is_sticky_test(_Config) ->
     ?assertEqual(rollback_pending, migration_status(Id)),
     {ok, _} = rqm_db:update_migration_error(Id, <<"updated">>),
     {ok, #queue_migration{status = rollback_pending, error = <<"updated">>}} =
+        rqm_db:get_migration(Id).
+
+%% A queue its migration stopped before any work on it, pending or already
+%% written in_progress, is recorded skipped and counted once; a queue that
+%% ended or has no record is left as it is (#542). The migration stays
+%% rollback_pending.
+skip_unstarted_queue_test(_Config) ->
+    Id = new_migration(skip_unstarted),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"q1 failed">>),
+    Pending = rabbit_misc:r(<<"/">>, queue, <<"pending">>),
+    Done = rabbit_misc:r(<<"/">>, queue, <<"done">>),
+    Missing = rabbit_misc:r(<<"/">>, queue, <<"missing">>),
+    Started = rabbit_misc:r(<<"/">>, queue, <<"started">>),
+    ok = mnesia:dirty_write(#queue_migration_status{
+        key = {Pending, Id}, queue_resource = Pending, migration_id = Id, status = pending
+    }),
+    ok = mnesia:dirty_write(#queue_migration_status{
+        key = {Started, Id}, queue_resource = Started, migration_id = Id, status = in_progress
+    }),
+    ?assertEqual({ok, skipped}, rqm_db:skip_unstarted_queue(Started, Id, interrupted)),
+    [#queue_migration_status{status = skipped, error = [interrupted]}] =
+        mnesia:dirty_read(queue_migration_status, {Started, Id}),
+    ok = mnesia:dirty_write(#queue_migration_status{
+        key = {Done, Id}, queue_resource = Done, migration_id = Id, status = completed
+    }),
+    ?assertEqual({ok, skipped}, rqm_db:skip_unstarted_queue(Pending, Id, migration_failed)),
+    ?assertEqual({ok, not_pending}, rqm_db:skip_unstarted_queue(Pending, Id, migration_failed)),
+    ?assertEqual({ok, not_pending}, rqm_db:skip_unstarted_queue(Done, Id, migration_failed)),
+    ?assertEqual({ok, not_pending}, rqm_db:skip_unstarted_queue(Missing, Id, migration_failed)),
+    [#queue_migration_status{status = skipped, error = [migration_failed], completed_at = At}] =
+        mnesia:dirty_read(queue_migration_status, {Pending, Id}),
+    ?assertNotEqual(undefined, At),
+    [#queue_migration_status{status = completed}] =
+        mnesia:dirty_read(queue_migration_status, {Done, Id}),
+    ?assertEqual([], mnesia:dirty_read(queue_migration_status, {Missing, Id})),
+    {ok, #queue_migration{status = rollback_pending, skipped_queues = 2}} =
         rqm_db:get_migration(Id).
 
 %% The interrupt endpoint's transition: only an in_progress migration is

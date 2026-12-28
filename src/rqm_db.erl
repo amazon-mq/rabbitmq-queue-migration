@@ -53,6 +53,7 @@
     update_queue_status_completed/2,
     update_queue_status_failed/6,
     fail_unfinished_queue/3,
+    skip_unstarted_queue/3,
     get_queue_status/2,
     get_queue_statuses_for_migration/1,
     store_original_queue_metadata/4
@@ -533,6 +534,41 @@ fail_unfinished_queue(Resource, MigrationId, ErrorDetails) ->
         end
     end,
     ok_transaction(Fail).
+
+%% @doc Marks the queue's record skipped with SkipReason, and counts it in
+%% the migration's skipped queues, but only if the queue is still pending or
+%% in_progress, checked in the same transaction: a queue that has ended keeps
+%% its status. For a queue its migration stopped before any work was done on
+%% it, which only the caller knows: a worker writes in_progress before it
+%% checks the migration a last time (#542).
+-spec skip_unstarted_queue(#resource{}, term(), atom()) ->
+    {ok, skipped | not_pending} | {error, term()}.
+skip_unstarted_queue(Resource, MigrationId, SkipReason) ->
+    Key = {Resource, MigrationId},
+    Skip = fun() ->
+        case mnesia:read(queue_migration_status, Key, write) of
+            [#queue_migration_status{status = S} = Status] when
+                S =:= pending; S =:= in_progress
+            ->
+                ok = mnesia:write(skipped_queue_status(Status, SkipReason)),
+                {ok, _} = update_migration(MigrationId, fun count_one_more_skipped/1),
+                skipped;
+            [#queue_migration_status{}] ->
+                not_pending;
+            [] ->
+                not_pending
+        end
+    end,
+    ok_transaction(Skip).
+
+skipped_queue_status(Status, SkipReason) ->
+    Now = os:timestamp(),
+    Status#queue_migration_status{
+        started_at = Now, completed_at = Now, status = skipped, error = [SkipReason]
+    }.
+
+count_one_more_skipped(#queue_migration{skipped_queues = Count} = M) ->
+    M#queue_migration{skipped_queues = Count + 1}.
 
 %% A queue's status record before it is written: no times, no messages and
 %% no error.

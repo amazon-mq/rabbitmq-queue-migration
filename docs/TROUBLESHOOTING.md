@@ -544,7 +544,7 @@ A node lost after its own queues had finished still fails the migration. This is
 
 **What the plugin does:**
 
-- It stops the migration at once. It does not wait for the other nodes: queues they had not started yet are not migrated.
+- It stops the migration at once. It does not wait for the other nodes: queues they had not started yet are not migrated, and are marked `skipped` with reason `migration_failed`.
 - It ends the migration `failed`. Every node of the migration that is not connected by then is taken as lost too.
 - It marks each lost node's unfinished queues failed. These are the queues the node reported taking. If the node was lost before it reported them, they are the unfinished queues it leads. A queue that ended meanwhile keeps its status.
 - It clears the migration shovels of the queues it marked failed. It then releases the migration lock.
@@ -568,7 +568,7 @@ A node lost after its own queues had finished still fails the migration. This is
 
 **What Happens:**
 - Queues actively migrating finish; they can still fail
-- Queues not yet started are marked "skipped" with reason "interrupted" when the migration ends `interrupted`. If a queue that was in flight fails instead, the migration ends `rollback_pending` and the queues that had not started keep their earlier status (`pending`), except that one a worker had just picked up can be left `in_progress` with nothing done to it; treat it like `pending`
+- Queues not yet started are marked "skipped" with reason "interrupted" when the migration ends `interrupted`. If a queue that was in flight fails instead, the migration ends `rollback_pending`, and the queues that had not started are marked "skipped" too: with reason "interrupted" if the interrupt reached them before the failure, and "migration_failed" if it came after
 - Original classic queues remain for queues that were not started
 - Completed queues remain as quorum queues
 

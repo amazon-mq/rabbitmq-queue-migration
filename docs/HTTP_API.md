@@ -541,7 +541,7 @@ curl -u guest:guest \
   - `in_progress` - Currently migrating
   - `completed` - Successfully migrated
   - `failed` - Migration failed
-  - `skipped` - Skipped due to validation issues (when `skip_unsuitable_queues` is enabled), or not started before an interrupt (reason `interrupted`)
+  - `skipped` - Skipped due to validation issues (when `skip_unsuitable_queues` is enabled), or not started before an interrupt (reason `interrupted`) or before the migration failed (reason `migration_failed`)
   - `rollback_completed` - Rollback completed
 - `started_at` - Queue migration start timestamp
 - `completed_at` - Queue migration completion timestamp (null if in progress)
@@ -596,7 +596,7 @@ curl -u guest:guest -X POST \
 - If they all succeed, remaining queues are marked with status `skipped` (reason `interrupted`) and the migration completes with status `interrupted` and a partial queue count
 - If every remaining queue was already being migrated and they all succeed, nothing is skipped and the migration ends `completed`
 - In both of those cases, post-migration restore runs normally (listeners resumed, and snapshots cleaned up if `cleanup_snapshots_on_success` is `true`, the default)
-- If a queue that was already being migrated fails, the migration ends `rollback_pending`, and the queues that had not started keep status `pending`, except that one a worker had just picked up can be left `in_progress` with nothing done to it; treat it like `pending`. Listeners are resumed and the snapshots are kept
+- If a queue that was already being migrated fails, the migration ends `rollback_pending`, and the queues that had not started are marked `skipped` too: with reason `interrupted` if the interrupt reached them before the failure, and `migration_failed` if it came after. Listeners are resumed and the snapshots are kept
 
 **Error Response (404 Not Found):**
 

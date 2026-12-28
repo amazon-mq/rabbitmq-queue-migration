@@ -114,7 +114,7 @@ The per-queue error is reported as the tuple `{message_count_mismatch, Expected,
 message count mismatch (expected: 9118, actual: 2137, diff: 6981)
 ```
 
-When this is the first failure in a run, the migration transitions to `rollback_pending` and remaining queues are aborted.
+When this is the first failure in a run, the migration transitions to `rollback_pending` and remaining queues are aborted: those not yet started are marked `skipped` with reason `migration_failed`.
 
 **Reading the numbers:** `Expected` is the source count before transfer, `Actual` is source-plus-destination after, and `Diff` is how many messages went missing. A large `Diff` on a dead-letter or `_error` queue almost always means per-message TTL expiry (above), not data corruption: the source drained to zero and the destination simply received fewer messages than the source originally reported.
 

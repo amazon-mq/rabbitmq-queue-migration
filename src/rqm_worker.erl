@@ -40,6 +40,7 @@
 -ifdef(TEST).
 -export([
     do_migration/3,
+    process_queues_for_migration/3,
     sort_and_limit_queues/3,
     wait_for_migration/4,
     stop_child/3,
@@ -168,15 +169,37 @@ record_node_queues(MigrationId, QueuesToMigrate, VHost) ->
 
 process_queues_for_migration([], _Gatherer, _Opts) ->
     ok;
-process_queues_for_migration([ClassicQ | Rest], Gatherer, #migration_opts{} = Opts) ->
+process_queues_for_migration([ClassicQ | Rest] = Queues, Gatherer, #migration_opts{} = Opts) ->
     MigrationFun = fun() -> do_migration(ClassicQ, Gatherer, Opts) end,
-    ok = rqm_gatherer:fork(Gatherer),
+    ok = fork_or_record_rest(Gatherer, Queues, Opts),
     case rqm_dispatch:submit_migration_work(MigrationFun) of
         ok -> ok;
         %% Raised to the dispatch, which reports this node's failure.
         {error, no_pool} -> error({worker_pool_not_running, node()})
     end,
     process_queues_for_migration(Rest, Gatherer, Opts).
+
+%% The gatherer is stopped only once the coordinator no longer waits for
+%% this node's queues, as after a lost node (#287). The queues not yet handed
+%% to a worker are then recorded as not started, unless the migration is
+%% still in_progress, as when its coordinator ended without saying, before
+%% the dispatch fails as before (#542).
+fork_or_record_rest(Gatherer, Queues, #migration_opts{migration_id = MigrationId}) ->
+    try
+        rqm_gatherer:fork(Gatherer)
+    catch
+        exit:Reason ->
+            ok = record_rest_not_started(Queues, MigrationId, migration_abort_reason(MigrationId)),
+            exit(Reason)
+    end.
+
+record_rest_not_started(_Queues, _MigrationId, proceed) ->
+    ok;
+record_rest_not_started(Queues, MigrationId, {aborted, AbortReason}) ->
+    lists:foreach(
+        fun(Q) -> ok = record_not_started(amqqueue:get_name(Q), MigrationId, AbortReason) end,
+        Queues
+    ).
 
 %% Every queue a worker takes on must report exactly one result to the
 %% gatherer, or the coordinator waits for it forever.
@@ -216,21 +239,49 @@ migrate_queue(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = 
             ?LOG_INFO("rqm: skipping migration for ~ts - migration interrupted", [
                 rabbit_misc:rs(Resource)
             ]),
+            ok = record_not_started(Resource, MigrationId, interrupted),
             {aborted, Resource, interrupted};
         {aborted, rollback_pending} ->
             ?LOG_WARNING("rqm: aborting migration for ~ts - rollback pending", [
                 rabbit_misc:rs(Resource)
             ]),
+            ok = record_not_started(Resource, MigrationId, rollback_pending),
             {aborted, Resource, rollback_pending};
         {aborted, migration_stopped} ->
             ?LOG_WARNING(
                 "rqm: aborting migration for ~ts - overall migration no longer in progress",
                 [rabbit_misc:rs(Resource)]
             ),
+            ok = record_not_started(Resource, MigrationId, migration_stopped),
             {aborted, Resource, migration_stopped};
         proceed ->
             do_migration_work(ClassicQ, Resource, Opts)
     end.
+
+%% A queue its migration stopped before any work was done on it is recorded
+%% skipped (#542): with reason interrupted after an interrupt, and
+%% migration_failed after a failure. Recorded by the queue's own worker, or
+%% by its node's dispatch for a queue it never handed to a worker, so that it
+%% is recorded however the migration stopped, including after a lost node,
+%% when the coordinator does not wait for the other nodes. A queue an
+%% interrupt stopped is recorded here too, since the migration can still fail
+%% afterwards, and then the coordinator does not record it. A failure to
+%% record it is logged: the queue is still reported aborted.
+record_not_started(Resource, MigrationId, AbortReason) ->
+    case rqm_db:skip_unstarted_queue(Resource, MigrationId, skip_reason(AbortReason)) of
+        {ok, skipped} ->
+            ok;
+        {ok, not_pending} ->
+            ok;
+        {error, Reason} ->
+            ?LOG_WARNING("rqm: could not record ~ts as skipped (migration ~s): ~tp", [
+                rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId), Reason
+            ])
+    end.
+
+skip_reason(interrupted) -> interrupted;
+skip_reason(rollback_pending) -> migration_failed;
+skip_reason(migration_stopped) -> migration_failed.
 
 do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts0) ->
     %% The queue's one time budget: the worker waits this long for the child,
@@ -349,23 +400,27 @@ child(ClassicQ, Resource, Status, TotalMessageCount, Opts, Parent) ->
                 )
         end.
 
-child_work({aborted, interrupted}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+%% No work has been done on the queue yet, so it is recorded as not started.
+child_work({aborted, interrupted}, _ClassicQ, Resource, _Status, _Count, Opts, Parent) ->
     ?LOG_INFO(
         "rqm: skipping migration work for ~ts - migration interrupted",
         [rabbit_misc:rs(Resource)]
     ),
+    ok = record_not_started(Resource, Opts#migration_opts.migration_id, interrupted),
     reply(Parent, {aborted, Resource, interrupted});
-child_work({aborted, rollback_pending}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+child_work({aborted, rollback_pending}, _ClassicQ, Resource, _Status, _Count, Opts, Parent) ->
     ?LOG_WARNING(
         "rqm: aborting migration work for ~ts - rollback pending",
         [rabbit_misc:rs(Resource)]
     ),
+    ok = record_not_started(Resource, Opts#migration_opts.migration_id, rollback_pending),
     reply(Parent, {aborted, Resource, rollback_pending});
-child_work({aborted, migration_stopped}, _ClassicQ, Resource, _Status, _Count, _Opts, Parent) ->
+child_work({aborted, migration_stopped}, _ClassicQ, Resource, _Status, _Count, Opts, Parent) ->
     ?LOG_WARNING(
         "rqm: aborting migration work for ~ts - status changed during startup",
         [rabbit_misc:rs(Resource)]
     ),
+    ok = record_not_started(Resource, Opts#migration_opts.migration_id, migration_stopped),
     reply(Parent, {aborted, Resource, migration_stopped});
 child_work(proceed, ClassicQ, Resource, Status, TotalMessageCount, Opts, Parent) ->
     #migration_opts{migration_id = MigrationId} = Opts,
