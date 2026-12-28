@@ -18,7 +18,7 @@
 format_migration_error(_Class, {migration_failed_rollback_pending, {errors, Errors}}) ->
     {ErrorCount, AbortedCount} = count_errors_and_aborted(Errors),
     FirstError = format_first_error(Errors),
-    rqm_util:unicode_format("Migration failed: ~p error(s), ~p aborted. Rollback pending.~ts", [
+    rqm_util:unicode_format("Migration failed: ~p error(s), ~p aborted.~ts", [
         ErrorCount, AbortedCount, FirstError
     ]);
 format_migration_error(_Class, {migration_failed_no_rollback, {errors, Errors}}) ->
