@@ -2470,8 +2470,8 @@ migration_error_with_non_latin1_queue_name_test(_Config) ->
             ),
             %% The shape a failed queue worker reports.
             ?assertEqual(
-                <<"Migration failed: 1 error(s), 0 aborted. Rollback needed. First error: ",
-                    Name/binary, " - timeout">>,
+                <<"Migration failed: 1 error(s), 0 aborted. First error: ", Name/binary,
+                    " - timeout">>,
                 rqm_migration_error:format_migration_error(
                     error,
                     {migration_failed_rollback_pending,
@@ -5872,7 +5872,7 @@ queue_failed_as_budget_ends_keeps_its_error_test(_Config) ->
     Reported = run_worker(Resource),
     ?assertEqual([{error, Resource, <<"error: boom">>}], Reported),
     ?assertEqual(
-        <<"Migration failed: 1 error(s), 0 aborted. Rollback needed. First error: q - error: boom">>,
+        <<"Migration failed: 1 error(s), 0 aborted. First error: q - error: boom">>,
         rqm_migration_error:format_migration_error(
             error, {migration_failed_rollback_pending, {errors, Reported}}
         )
@@ -8495,7 +8495,7 @@ rollback_pending_failure_returns_error_test(_Config) ->
     ?assertEqual(rollback_pending, M#queue_migration.status),
     %% The handler recorded the formatted error.
     ?assertMatch(
-        <<"Migration failed: 1 error(s), 0 aborted. Rollback needed.", _/binary>>,
+        <<"Migration failed: 1 error(s), 0 aborted. First error: ", _/binary>>,
         M#queue_migration.error
     ).
 
