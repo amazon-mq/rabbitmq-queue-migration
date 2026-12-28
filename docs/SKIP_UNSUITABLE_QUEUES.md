@@ -219,6 +219,17 @@ The check runs again once the migration has closed client connections, when the 
 
 ---
 
+### 9. `migration_failed`
+
+**Cause:** the migration failed before any work was done on the queue, so the queue is still the classic queue it was.
+
+**Resolution:** a later migration migrates it like any other queue, once the failure is dealt with:
+
+- If the migration is `rollback_pending`, recover its failed queues and mark it `rollback_skipped`, or restore the cluster from its snapshots and mark it `rollback_completed`. No migration can start until then. See [After Failed Migration](TROUBLESHOOTING.md#after-failed-migration).
+- If it is `failed` because a node was lost, see [Node Lost During a Migration](TROUBLESHOOTING.md#node-lost-during-a-migration).
+
+---
+
 ## Checking Skipped Queues
 
 ### Via HTTP API

@@ -544,7 +544,8 @@ function fmt_issue_type(type) {
         'quorum_length_limit': 'Quorum Queue Length Limit',
         'over_quorum_length_limit': 'Over Quorum Queue Length Limit',
         'name_too_long': 'Name Too Long',
-        'interrupted': 'Interrupted'
+        'interrupted': 'Interrupted',
+        'migration_failed': 'Migration Failed'
     };
     return typeMap[type] || type;
 }
