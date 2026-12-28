@@ -28,7 +28,7 @@ SPDX-License-Identifier: Apache-2.0
       <tbody class="updatable">
       <tr>
         <th>Completed:</th>
-        <td><%= fmt_string(queue_migration_detail_status.migration.completed_at) %> (UTC)</td>
+        <td><%= fmt_string(queue_migration_detail_status.migration.completed_at, '-') %><% if (queue_migration_detail_status.migration.completed_at != undefined) { %> (UTC)<% } %></td>
       </tr>
       <tr>
         <th>Status:</th>
@@ -134,8 +134,8 @@ SPDX-License-Identifier: Apache-2.0
             <tr<%= alt_rows(i) %>>
               <td><%= fmt_queue_resource(queue.resource) %></td>
               <td><%= fmt_queue_status(queue.status) %></td>
-              <td><%= fmt_string(queue.started_at) %></td>
-              <td><%= fmt_string(queue.completed_at) %></td>
+              <td><%= fmt_string(queue.started_at, '-') %></td>
+              <td><%= fmt_string(queue.completed_at, '-') %></td>
               <td>
                 <%= queue.migrated_messages %> / <%= queue.total_messages %>
               </td>
