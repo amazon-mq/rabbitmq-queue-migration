@@ -649,7 +649,8 @@ fail_timed_out_queue(Resource, MigrationId, Status) ->
 
 %% A child stopped before it reported may already have marked its queue
 %% failed. Its error is then kept, rather than replaced by the reason it was
-%% stopped, and the migration is marked rollback_pending with it (#263, #286).
+%% stopped, and the migration is marked rollback_pending, keeping any error it
+%% already has (#263, #286, #556).
 %% Returns none when the queue's record does not say failed. Never raises.
 recorded_failure(Resource, MigrationId, When) ->
     Recorded =
@@ -712,7 +713,8 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ),
 
     % Any failed queue means the whole migration must be rolled back. Every
-    % failure sets rollback_pending; the migration keeps the last failure's error.
+    % failure sets rollback_pending; the migration keeps the first failure's
+    % error (#556).
     ?LOG_CRITICAL(
         "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
         [rabbit_misc:rs(Resource)]
