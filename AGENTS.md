@@ -778,13 +778,13 @@ Performance varies significantly based on:
 - Network bandwidth
 
 **Example Results:**
-- **5000 queues, 10 messages each**: 2.5 hours (33 queues/minute)
-- **500 queues, 100 messages each, 2 workers**: 14-15 minutes (35 queues/minute)
+- **500 queues, 100 messages each, 2 workers**: about 3 to 4 minutes (194 to 228 seconds over three runs, 130 to 155 queues/minute), from the start to the migration's completion, snapshots included. Measured in December 2026 with 2.1.0 and a 2.2.0 release candidate, which took the same time, on a three-node cluster of m7g.large nodes (2 vCPUs each), with persistent messages of about 12 bytes
+- **5000 queues, 10 messages each**: 2.5 hours (33 queues/minute), measured in January 2026 with an earlier version and not measured since
 
 **Note:** Empty queues migrate much faster using the fast-path optimization.
 
 ### Tested Performance (m7g.large, 2 vCPUs)
-- **500 queues, 100 messages each**:
+- **500 queues, 100 messages each**, measured in January 2026 with an earlier version, which took 14-15 minutes with 2 workers where 2.1.0 and the 2.2.0 release candidate take 3 to 4 (above). These figures compare worker counts only:
   - 1 worker: 29 minutes
   - 2 workers: 14-15 minutes (2x speedup)
   - 4 workers: Failed (network saturation, timeouts, partitions)
