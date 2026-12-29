@@ -476,10 +476,10 @@ handle_migration_result({interrupted, Results}, MigrationId, Start) ->
         rqm_util:format_migration_id(MigrationId)
     ]),
     InterruptedQueues = [Resource || {aborted, Resource, interrupted} <- Results],
-    _ = [
-        rqm_db:create_skipped_queue_status(Resource, MigrationId, [interrupted])
-     || Resource <- InterruptedQueues
-    ],
+    ok = lists:foreach(
+        fun(Resource) -> ok = rqm_db:skip_interrupted_queue(Resource, MigrationId) end,
+        InterruptedQueues
+    ),
     {ok, _} = rqm_db:update_migration_skipped_count(MigrationId),
     {ok, _} = rqm_db:update_migration_status(MigrationId, interrupted),
     End = erlang:system_time(second),
