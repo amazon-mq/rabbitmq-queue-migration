@@ -317,14 +317,28 @@ update_migration_error(MigrationId, Error) ->
     end,
     update_migration(MigrationId, F).
 
-%% @doc Update migration as rollback_pending with error reason and completion timestamp
+%% @doc Update migration as rollback_pending with error reason and completion
+%% timestamp. A migration that already failed, or is already rollback_pending,
+%% keeps the error it has, so that it shows the first failure while the run
+%% goes on, and if its coordinator is lost before it writes its own (#556).
 -spec update_migration_rollback_pending(term(), term()) ->
     {ok, #queue_migration{}} | {error, not_found}.
 update_migration_rollback_pending(MigrationId, Error) ->
     F = fun(M) ->
-        M#queue_migration{status = rollback_pending, error = Error, completed_at = os:timestamp()}
+        M#queue_migration{
+            status = rollback_pending,
+            error = first_failure_error(M, Error),
+            completed_at = os:timestamp()
+        }
     end,
     update_migration(MigrationId, F).
+
+first_failure_error(#queue_migration{status = S, error = Recorded}, _Error) when
+    (S =:= rollback_pending orelse S =:= failed), Recorded =/= undefined
+->
+    Recorded;
+first_failure_error(#queue_migration{}, Error) ->
+    Error.
 
 %% @doc Update migration as completed
 -spec update_migration_completed(term(), migration_status()) ->

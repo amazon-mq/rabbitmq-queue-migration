@@ -196,6 +196,7 @@
     unmatched_names_warned_only_for_a_start_that_passes_test/1,
     not_started_record_keeps_existing_migration_test/1,
     migration_record_keeps_existing_migration_test/1,
+    rollback_pending_keeps_first_error_test/1,
     migration_record_written_with_sync_writes_test/1,
     % URL-safe base64 encoding tests
     base64url_encode_basic_test/1,
@@ -1218,6 +1219,7 @@ groups() ->
             old_snapshot_record_json_test,
             not_started_record_keeps_existing_migration_test,
             migration_record_keeps_existing_migration_test,
+            rollback_pending_keeps_first_error_test,
             migration_record_written_with_sync_writes_test,
             rollback_pending_json_is_bare_binary_test
         ]},
@@ -7807,6 +7809,25 @@ migration_record_written_with_sync_writes_test(_Config) ->
     after
         meck:unload(mnesia)
     end.
+
+%% A failed migration keeps its first failure's error while its queues go on
+%% failing, including a lost node's, so that the record names the first
+%% failure until the coordinator writes its own (#556).
+rollback_pending_keeps_first_error_test(_Config) ->
+    Id = new_migration(first_error),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"first">>),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"second">>),
+    ?assertMatch(
+        {ok, #queue_migration{status = rollback_pending, error = <<"first">>}},
+        rqm_db:get_migration(Id)
+    ),
+    Lost = new_migration(lost_node_error),
+    {ok, _} = rqm_db:update_migration_failed(Lost, <<"node lost">>),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Lost, <<"queue failed">>),
+    ?assertMatch(
+        {ok, #queue_migration{status = rollback_pending, error = <<"node lost">>}},
+        rqm_db:get_migration(Lost)
+    ).
 
 %% A new migration never replaces the record of one with the same id (#212).
 migration_record_keeps_existing_migration_test(_Config) ->

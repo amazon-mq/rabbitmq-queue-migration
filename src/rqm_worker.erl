@@ -712,7 +712,8 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
     ),
 
     % Any failed queue means the whole migration must be rolled back. Every
-    % failure sets rollback_pending; the migration keeps the last failure's error.
+    % failure sets rollback_pending; the migration keeps the first failure's
+    % error (#556).
     ?LOG_CRITICAL(
         "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
         [rabbit_misc:rs(Resource)]
