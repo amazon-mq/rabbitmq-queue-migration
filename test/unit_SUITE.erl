@@ -13239,8 +13239,9 @@ failed_queue_record(Resource, Id, FailedAt) ->
     }).
 
 %% When a migration ends interrupted, a queue its worker had started keeps
-%% its message count, arguments and bindings, and a queue its worker
-%% already recorded as skipped is kept as it is (#553).
+%% its message count, arguments and bindings, a queue its worker already
+%% recorded as skipped is kept as it is, and one still pending is marked
+%% skipped (#553).
 interrupted_queue_keeps_its_record_test(_Config) ->
     Id = real_id_migration('interrupted_keep@host'),
     Started = rabbit_misc:r(<<"/">>, queue, <<"q.started">>),
@@ -13251,8 +13252,14 @@ interrupted_queue_keeps_its_record_test(_Config) ->
     {ok, _} = rqm_db:create_queue_status(Recorded, Id),
     {ok, skipped} = rqm_db:skip_unstarted_queue(Recorded, Id, interrupted),
     [RecordedBefore] = mnesia:dirty_read(queue_migration_status, {Recorded, Id}),
+    Pending = rabbit_misc:r(<<"/">>, queue, <<"q.pending">>),
+    {ok, _} = rqm_db:create_queue_status(Pending, Id),
     {ok, _, interrupted} = rqm_coordinator:handle_migration_result(
-        {interrupted, [{aborted, Started, interrupted}, {aborted, Recorded, interrupted}]},
+        {interrupted, [
+            {aborted, Started, interrupted},
+            {aborted, Recorded, interrupted},
+            {aborted, Pending, interrupted}
+        ]},
         Id,
         erlang:system_time(second)
     ),
@@ -13269,7 +13276,11 @@ interrupted_queue_keeps_its_record_test(_Config) ->
         mnesia:dirty_read(queue_migration_status, {Started, Id})
     ),
     ?assertEqual([RecordedBefore], mnesia:dirty_read(queue_migration_status, {Recorded, Id})),
-    ?assertMatch({ok, #queue_migration{skipped_queues = 2}}, rqm_db:get_migration(Id)).
+    ?assertMatch(
+        [#queue_migration_status{status = skipped, error = [interrupted]}],
+        mnesia:dirty_read(queue_migration_status, {Pending, Id})
+    ),
+    ?assertMatch({ok, #queue_migration{skipped_queues = 3}}, rqm_db:get_migration(Id)).
 
 %% A queue an interrupt stopped is skipped with a list of reasons, as every
 %% other skipped queue is, and its status still reports interrupted (#166).

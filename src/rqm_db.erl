@@ -599,7 +599,10 @@ skip_unstarted_queue(Resource, MigrationId, SkipReason) ->
 %% record left pending or in progress keeps its message count, arguments and
 %% bindings, as the worker's would, and a queue with no record gets one; any
 %% other record is kept as it is (#553). Every queue has reported its result
-%% by then, so nothing else writes its record.
+%% by then, so no process still writes its record. A worker's last commit on
+%% another node can still be on its way here; this node's copy then ends with
+%% the worker's times, and the others with these, which is all that differs.
+%% The caller counts the skipped queues again afterwards.
 -spec skip_interrupted_queue(#resource{}, term()) -> ok.
 skip_interrupted_queue(Resource, MigrationId) ->
     Records = mnesia:dirty_read(queue_migration_status, {Resource, MigrationId}),
