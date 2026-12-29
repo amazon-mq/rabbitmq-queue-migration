@@ -142,14 +142,14 @@ Pre-migration Preparation:
 Phase 1: Classic Queue → Temporary Quorum Queue
 ├── Create temporary quorum queue with "tmp_<timestamp>_" prefix
 ├── Copy all bindings from classic to temporary queue
-├── Migrate messages one-by-one (dequeue → deliver → settle)
+├── Shovel messages from the classic queue to the temporary queue, then verify the counts
 ├── Delete original classic queue
 └── Progress: ~50% completion
 
 Phase 2: Temporary Quorum Queue → Final Quorum Queue
 ├── Create final quorum queue with original name
 ├── Copy all bindings from temporary to final queue
-├── Migrate messages from temporary to final queue
+├── Shovel messages from the temporary queue to the final queue, then verify the counts
 ├── Delete temporary queue
 └── Progress: 100% completion
 
