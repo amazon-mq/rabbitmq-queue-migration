@@ -127,6 +127,7 @@
     node_snapshot_shapes_test/1,
     transaction_log_sync_test/1,
     none_mode_snapshot_entries_test/1,
+    failed_run_names_first_queue_marked_failed_test/1,
     interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
     classic_limit_covers_quorum_limit_test/1,
@@ -752,7 +753,8 @@ groups() ->
             node_snapshot_shapes_test,
             transaction_log_sync_test,
             none_mode_snapshot_entries_test,
-            interrupted_skip_reason_is_a_list_test
+            interrupted_skip_reason_is_a_list_test,
+            failed_run_names_first_queue_marked_failed_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -13183,6 +13185,38 @@ none_mode_snapshot_entries_test(_Config) ->
             'b@host' => #{}
         })
     ).
+
+%% A failed migration's error names the queue whose record was marked failed
+%% first, even when it reported after another one, as a timed-out queue does
+%% while its shovels are cleared (#552).
+failed_run_names_first_queue_marked_failed_test(_Config) ->
+    Id = real_id_migration('failure_order@host'),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"failed">>),
+    Early = rabbit_misc:r(<<"/">>, queue, <<"q.early">>),
+    Late = rabbit_misc:r(<<"/">>, queue, <<"q.late">>),
+    Unrecorded = rabbit_misc:r(<<"/">>, queue, <<"q.unrecorded">>),
+    ok = failed_queue_record(Early, Id, {1, 0, 0}),
+    ok = failed_queue_record(Late, Id, {2, 0, 0}),
+    LateError = {error, Late, message_count_mismatch},
+    EarlyError = {error, Early, timeout},
+    UnrecordedError = {error, Unrecorded, boom},
+    ?assertError(
+        {migration_failed_rollback_pending, {errors, [EarlyError, LateError, ok, UnrecordedError]}},
+        rqm_coordinator:handle_migration_result(
+            {error, [LateError, ok, UnrecordedError, EarlyError]}, Id, erlang:system_time(second)
+        )
+    ).
+
+failed_queue_record(Resource, Id, FailedAt) ->
+    mnesia:dirty_write(#queue_migration_status{
+        key = {Resource, Id},
+        queue_resource = Resource,
+        migration_id = Id,
+        total_messages = 0,
+        migrated_messages = 0,
+        status = failed,
+        completed_at = FailedAt
+    }).
 
 %% A queue an interrupt stopped is skipped with a list of reasons, as every
 %% other skipped queue is, and its status still reports interrupted (#166).

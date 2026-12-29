@@ -485,11 +485,12 @@ handle_migration_result({interrupted, Results}, MigrationId, Start) ->
     End = erlang:system_time(second),
     Duration = End - Start,
     {ok, Duration, interrupted};
-handle_migration_result({error, Errors}, MigrationId, _Start) ->
+handle_migration_result({error, Results}, MigrationId, _Start) ->
     ?LOG_WARNING(
         "rqm: checking rollback status for migration ~s",
         [rqm_util:format_migration_id(MigrationId)]
     ),
+    Errors = in_failure_order(Results, MigrationId),
     {ok, MigrationRecord} = rqm_db:get_migration(MigrationId),
     case MigrationRecord#queue_migration.status of
         rollback_pending ->
@@ -505,6 +506,38 @@ handle_migration_result({error, Errors}, MigrationId, _Start) ->
             ),
             error({migration_failed_no_rollback, {errors, Errors}})
     end.
+
+%% A failed run's results with its failed queues first, in the order their
+%% records were marked failed, so that the migration's error names the first
+%% queue to fail (#552). A queue can report its failure long after it was
+%% marked failed, while its shovels are cleared, so the order the results
+%% came in is not enough. The rest keep that order: failed sorts before
+%% later.
+in_failure_order(Results, MigrationId) ->
+    Keyed = lists:zipwith(
+        fun(Result, Index) -> {failure_order_key(Result, MigrationId, Index), Result} end,
+        Results,
+        lists:seq(1, length(Results))
+    ),
+    [Result || {_, Result} <- lists:keysort(1, Keyed)].
+
+failure_order_key({error, Resource, _}, MigrationId, Index) ->
+    failure_order_key(rqm_db:get_queue_status(Resource, MigrationId), Index);
+failure_order_key(ok, _MigrationId, Index) ->
+    {later, none, Index};
+failure_order_key({ok, _, _}, _MigrationId, Index) ->
+    {later, none, Index};
+failure_order_key({aborted, _, _}, _MigrationId, Index) ->
+    {later, none, Index}.
+
+failure_order_key(
+    {ok, #queue_migration_status{status = failed, completed_at = FailedAt}}, Index
+) when FailedAt =/= undefined ->
+    {failed, FailedAt, Index};
+failure_order_key({ok, #queue_migration_status{}}, Index) ->
+    {later, none, Index};
+failure_order_key({error, not_found}, Index) ->
+    {later, none, Index}.
 
 %% Each node's queues, as #{Node => [Resource]}, or the first node lost
 %% before every node reported.
@@ -531,8 +564,7 @@ wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) ->
 
 wait_for_per_queue_migration_results(Gatherer, 0, true = _IsError, _IsInterrupted, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
-    %% In the order the results came, so that the failed migration's error
-    %% names the first queue to fail (#552).
+    %% In the order the results came (#552).
     {error, lists:reverse(Acc)};
 wait_for_per_queue_migration_results(Gatherer, 0, false = _IsError, true = _IsInterrupted, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
