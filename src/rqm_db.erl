@@ -49,6 +49,7 @@
     create_queue_status/2,
     create_skipped_queue_status/3,
     create_skipped_queue_statuses/2,
+    skip_interrupted_queue/2,
     update_queue_status_started/3,
     update_queue_status_progress/3,
     update_queue_status_completed/2,
@@ -592,6 +593,29 @@ skip_unstarted_queue(Resource, MigrationId, SkipReason) ->
         end
     end,
     ok_transaction(Skip).
+
+%% @doc Record a queue an interrupt stopped as skipped, once the migration
+%% ends interrupted. Its worker has normally recorded it already (#542). A
+%% record left pending or in progress keeps its message count, arguments and
+%% bindings, as the worker's would, and a queue with no record gets one; any
+%% other record is kept as it is (#553). Every queue has reported its result
+%% by then, so nothing else writes its record.
+-spec skip_interrupted_queue(#resource{}, term()) -> ok.
+skip_interrupted_queue(Resource, MigrationId) ->
+    Records = mnesia:dirty_read(queue_migration_status, {Resource, MigrationId}),
+    skip_interrupted_queue(Resource, MigrationId, Records).
+
+skip_interrupted_queue(Resource, MigrationId, []) ->
+    {ok, _} = create_skipped_queue_status(Resource, MigrationId, [interrupted]),
+    ok;
+skip_interrupted_queue(_Resource, _MigrationId, [#queue_migration_status{status = S} = Status]) when
+    S =:= pending; S =:= in_progress
+->
+    mnesia:dirty_write(skipped_queue_status(Status, interrupted));
+skip_interrupted_queue(_Resource, _MigrationId, [#queue_migration_status{status = S}]) when
+    S =:= skipped; S =:= completed; S =:= failed
+->
+    ok.
 
 skipped_queue_status(Status, SkipReason) ->
     Now = os:timestamp(),

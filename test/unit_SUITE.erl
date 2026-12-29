@@ -129,6 +129,7 @@
     none_mode_snapshot_entries_test/1,
     failed_run_with_unordered_result_stays_rollback_pending_test/1,
     failed_run_names_first_queue_marked_failed_test/1,
+    interrupted_queue_keeps_its_record_test/1,
     interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
     classic_limit_covers_quorum_limit_test/1,
@@ -756,7 +757,8 @@ groups() ->
             none_mode_snapshot_entries_test,
             interrupted_skip_reason_is_a_list_test,
             failed_run_names_first_queue_marked_failed_test,
-            failed_run_with_unordered_result_stays_rollback_pending_test
+            failed_run_with_unordered_result_stays_rollback_pending_test,
+            interrupted_queue_keeps_its_record_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -13235,6 +13237,39 @@ failed_queue_record(Resource, Id, FailedAt) ->
         status = failed,
         completed_at = FailedAt
     }).
+
+%% When a migration ends interrupted, a queue its worker had started keeps
+%% its message count, arguments and bindings, and a queue its worker
+%% already recorded as skipped is kept as it is (#553).
+interrupted_queue_keeps_its_record_test(_Config) ->
+    Id = real_id_migration('interrupted_keep@host'),
+    Started = rabbit_misc:r(<<"/">>, queue, <<"q.started">>),
+    {ok, _} = rqm_db:create_queue_status(Started, Id),
+    {ok, _} = rqm_db:store_original_queue_metadata(Started, Id, [{<<"x-a">>, longstr, <<"1">>}], [b]),
+    {ok, _} = rqm_db:update_queue_status_started(Started, Id, 500),
+    Recorded = rabbit_misc:r(<<"/">>, queue, <<"q.recorded">>),
+    {ok, _} = rqm_db:create_queue_status(Recorded, Id),
+    {ok, skipped} = rqm_db:skip_unstarted_queue(Recorded, Id, interrupted),
+    [RecordedBefore] = mnesia:dirty_read(queue_migration_status, {Recorded, Id}),
+    {ok, _, interrupted} = rqm_coordinator:handle_migration_result(
+        {interrupted, [{aborted, Started, interrupted}, {aborted, Recorded, interrupted}]},
+        Id,
+        erlang:system_time(second)
+    ),
+    ?assertMatch(
+        [
+            #queue_migration_status{
+                status = skipped,
+                error = [interrupted],
+                total_messages = 500,
+                original_queue_args = [{<<"x-a">>, longstr, <<"1">>}],
+                original_bindings = [b]
+            }
+        ],
+        mnesia:dirty_read(queue_migration_status, {Started, Id})
+    ),
+    ?assertEqual([RecordedBefore], mnesia:dirty_read(queue_migration_status, {Recorded, Id})),
+    ?assertMatch({ok, #queue_migration{skipped_queues = 2}}, rqm_db:get_migration(Id)).
 
 %% A queue an interrupt stopped is skipped with a list of reasons, as every
 %% other skipped queue is, and its status still reports interrupted (#166).
