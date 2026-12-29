@@ -521,11 +521,11 @@ in_failure_order(Results, MigrationId) ->
     try
         ordered_by_failure(Results, MigrationId)
     catch
-        Class:Reason ->
+        Class:Reason:Stack ->
             ?LOG_WARNING(
                 "rqm: migration ~s: could not order its failures by when they were "
-                "recorded (~tp:~tp), keeping the order they were reported in",
-                [rqm_util:format_migration_id(MigrationId), Class, Reason]
+                "recorded (~tp:~tp), keeping the order they were reported in: ~tp",
+                [rqm_util:format_migration_id(MigrationId), Class, Reason, Stack]
             ),
             Results
     end.

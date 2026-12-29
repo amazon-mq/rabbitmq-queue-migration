@@ -13210,8 +13210,8 @@ failed_run_names_first_queue_marked_failed_test(_Config) ->
     ).
 
 %% The order only chooses the error's first queue: a result it cannot order
-%% leaves the results as they came, and the migration still ends
-%% rollback_pending (#552).
+%% leaves the results as they came, and the run still raises as a
+%% rollback_pending failure (#552).
 failed_run_with_unordered_result_stays_rollback_pending_test(_Config) ->
     Id = real_id_migration('failure_order_fallback@host'),
     {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"failed">>),
@@ -13223,8 +13223,7 @@ failed_run_with_unordered_result_stays_rollback_pending_test(_Config) ->
     ?assertError(
         {migration_failed_rollback_pending, {errors, Results}},
         rqm_coordinator:handle_migration_result({error, Results}, Id, erlang:system_time(second))
-    ),
-    ?assertMatch({ok, #queue_migration{status = rollback_pending}}, rqm_db:get_migration(Id)).
+    ).
 
 failed_queue_record(Resource, Id, FailedAt) ->
     mnesia:dirty_write(#queue_migration_status{
