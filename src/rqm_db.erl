@@ -599,9 +599,12 @@ skip_unstarted_queue(Resource, MigrationId, SkipReason) ->
 %% record left pending or in progress keeps its message count, arguments and
 %% bindings, as the worker's would, and a queue with no record gets one; any
 %% other record is kept as it is (#553). Every queue has reported its result
-%% by then, so no process still writes its record. A worker's last commit on
-%% another node can still be on its way here; this node's copy then ends with
-%% the worker's times, and the others with these, which is all that differs.
+%% by then, so no process still writes its record. The commit that skipped
+%% it on another node, from the queue's worker, child or dispatch, can still
+%% be on its way here, and to the other copies, when this reads it. This
+%% write and that commit then reach each copy in either order, so copies can
+%% end with different started_at and completed_at. Nothing else differs: the
+%% worker's earlier writes reached this node before it voted on that commit.
 %% The caller counts the skipped queues again afterwards.
 -spec skip_interrupted_queue(#resource{}, term()) -> ok.
 skip_interrupted_queue(Resource, MigrationId) ->

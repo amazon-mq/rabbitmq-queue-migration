@@ -13240,8 +13240,8 @@ failed_queue_record(Resource, Id, FailedAt) ->
 
 %% When a migration ends interrupted, a queue its worker had started keeps
 %% its message count, arguments and bindings, a queue its worker already
-%% recorded as skipped is kept as it is, and one still pending is marked
-%% skipped (#553).
+%% recorded as skipped, or completed, is kept as it is, and one still pending
+%% is marked skipped with what it holds (#553).
 interrupted_queue_keeps_its_record_test(_Config) ->
     Id = real_id_migration('interrupted_keep@host'),
     Started = rabbit_misc:r(<<"/">>, queue, <<"q.started">>),
@@ -13254,11 +13254,17 @@ interrupted_queue_keeps_its_record_test(_Config) ->
     [RecordedBefore] = mnesia:dirty_read(queue_migration_status, {Recorded, Id}),
     Pending = rabbit_misc:r(<<"/">>, queue, <<"q.pending">>),
     {ok, _} = rqm_db:create_queue_status(Pending, Id),
+    {ok, _} = rqm_db:store_original_queue_metadata(Pending, Id, [], [p]),
+    Completed = rabbit_misc:r(<<"/">>, queue, <<"q.completed">>),
+    {ok, _} = rqm_db:create_queue_status(Completed, Id),
+    {ok, _} = rqm_db:update_queue_status_completed(Completed, Id),
+    [CompletedBefore] = mnesia:dirty_read(queue_migration_status, {Completed, Id}),
     {ok, _, interrupted} = rqm_coordinator:handle_migration_result(
         {interrupted, [
             {aborted, Started, interrupted},
             {aborted, Recorded, interrupted},
-            {aborted, Pending, interrupted}
+            {aborted, Pending, interrupted},
+            {aborted, Completed, interrupted}
         ]},
         Id,
         erlang:system_time(second)
@@ -13277,9 +13283,14 @@ interrupted_queue_keeps_its_record_test(_Config) ->
     ),
     ?assertEqual([RecordedBefore], mnesia:dirty_read(queue_migration_status, {Recorded, Id})),
     ?assertMatch(
-        [#queue_migration_status{status = skipped, error = [interrupted]}],
+        [
+            #queue_migration_status{
+                status = skipped, error = [interrupted], original_bindings = [p]
+            }
+        ],
         mnesia:dirty_read(queue_migration_status, {Pending, Id})
     ),
+    ?assertEqual([CompletedBefore], mnesia:dirty_read(queue_migration_status, {Completed, Id})),
     ?assertMatch({ok, #queue_migration{skipped_queues = 3}}, rqm_db:get_migration(Id)).
 
 %% A queue an interrupt stopped is skipped with a list of reasons, as every
