@@ -40,6 +40,7 @@
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
     queue_wait_reports_lost_node_test/1,
+    queue_wait_keeps_failures_in_order_test/1,
     lost_node_queue_of_live_node_kept_test/1,
     lost_node_queue_ended_meanwhile_kept_test/1,
     two_lost_nodes_test/1,
@@ -646,6 +647,7 @@ groups() ->
             count_wait_reports_lost_node_test,
             count_wait_reports_failed_dispatch_test,
             queue_wait_reports_lost_node_test,
+            queue_wait_keeps_failures_in_order_test,
             lost_node_queues_from_its_report_test,
             lost_node_queues_without_its_report_test,
             lost_node_fails_migration_test,
@@ -10585,6 +10587,19 @@ queue_wait_reports_lost_node_test(_Config) ->
     ?assertEqual(
         {node_lost, b, {node_down, b}}, rqm_coordinator:wait_for_per_queue_migration_results(G, 3)
     ).
+
+%% A failed run's results come back in the order the queues reported them,
+%% so that the migration's error names the first queue to fail (#552).
+queue_wait_keeps_failures_in_order_test(_Config) ->
+    First = {error, queue(<<"q1">>), message_count_mismatch},
+    Second = {error, queue(<<"q2">>), timeout},
+    G = gatherer_with(3, [First, ok, Second]),
+    {error, Results} = rqm_coordinator:wait_for_per_queue_migration_results(G, 3),
+    ?assertEqual([First, ok, Second], Results),
+    Text = rqm_migration_error:format_migration_error(
+        error, {migration_failed_rollback_pending, {errors, Results}}
+    ),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"First error: q1 - ">>)).
 
 queue_statuses(Statuses) ->
     ok = meck:new(rqm_db, [no_link]),

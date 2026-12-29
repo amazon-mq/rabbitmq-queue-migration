@@ -531,7 +531,9 @@ wait_for_per_queue_migration_results(Gatherer, TotalQueueCount) ->
 
 wait_for_per_queue_migration_results(Gatherer, 0, true = _IsError, _IsInterrupted, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
-    {error, Acc};
+    %% In the order the results came, so that the failed migration's error
+    %% names the first queue to fail (#552).
+    {error, lists:reverse(Acc)};
 wait_for_per_queue_migration_results(Gatherer, 0, false = _IsError, true = _IsInterrupted, Acc) ->
     ok = rqm_gatherer:stop(Gatherer),
     {interrupted, Acc};
