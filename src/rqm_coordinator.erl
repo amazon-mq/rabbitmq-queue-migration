@@ -509,11 +509,28 @@ handle_migration_result({error, Results}, MigrationId, _Start) ->
 
 %% A failed run's results with its failed queues first, in the order their
 %% records were marked failed, so that the migration's error names the first
-%% queue to fail (#552). A queue can report its failure long after it was
-%% marked failed, while its shovels are cleared, so the order the results
-%% came in is not enough. The rest keep that order: failed sorts before
-%% later.
+%% queue to fail (#552). A queue that times out is marked failed, then clears
+%% its shovels, which can take minutes, before it reports, so the order the
+%% results came in is not enough. The rest keep that order: failed sorts
+%% before later. A queue whose own shovel cleanup blocks after it fails is
+%% marked failed only once the cleanup ends, so it can still sort late. The
+%% order only chooses the error's first queue: if it cannot be worked out,
+%% the results keep the order they came in, and the migration's outcome is
+%% unchanged.
 in_failure_order(Results, MigrationId) ->
+    try
+        ordered_by_failure(Results, MigrationId)
+    catch
+        Class:Reason ->
+            ?LOG_WARNING(
+                "rqm: migration ~s: could not order its failures by when they were "
+                "recorded (~tp:~tp), keeping the order they were reported in",
+                [rqm_util:format_migration_id(MigrationId), Class, Reason]
+            ),
+            Results
+    end.
+
+ordered_by_failure(Results, MigrationId) ->
     Keyed = lists:zipwith(
         fun(Result, Index) -> {failure_order_key(Result, MigrationId, Index), Result} end,
         Results,

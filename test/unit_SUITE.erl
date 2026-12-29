@@ -127,6 +127,7 @@
     node_snapshot_shapes_test/1,
     transaction_log_sync_test/1,
     none_mode_snapshot_entries_test/1,
+    failed_run_with_unordered_result_stays_rollback_pending_test/1,
     failed_run_names_first_queue_marked_failed_test/1,
     interrupted_skip_reason_is_a_list_test/1,
     quorum_only_policy_limit_unsuitable_test/1,
@@ -754,7 +755,8 @@ groups() ->
             transaction_log_sync_test,
             none_mode_snapshot_entries_test,
             interrupted_skip_reason_is_a_list_test,
-            failed_run_names_first_queue_marked_failed_test
+            failed_run_names_first_queue_marked_failed_test,
+            failed_run_with_unordered_result_stays_rollback_pending_test
         ]},
         {failure_reporting, [], [
             kept_ebs_snapshot_ids_test,
@@ -13206,6 +13208,23 @@ failed_run_names_first_queue_marked_failed_test(_Config) ->
             {error, [LateError, ok, UnrecordedError, EarlyError]}, Id, erlang:system_time(second)
         )
     ).
+
+%% The order only chooses the error's first queue: a result it cannot order
+%% leaves the results as they came, and the migration still ends
+%% rollback_pending (#552).
+failed_run_with_unordered_result_stays_rollback_pending_test(_Config) ->
+    Id = real_id_migration('failure_order_fallback@host'),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Id, <<"failed">>),
+    Late = rabbit_misc:r(<<"/">>, queue, <<"q.late">>),
+    Early = rabbit_misc:r(<<"/">>, queue, <<"q.early">>),
+    ok = failed_queue_record(Late, Id, {2, 0, 0}),
+    ok = failed_queue_record(Early, Id, {1, 0, 0}),
+    Results = [{error, Late, timeout}, {value, unexpected}, {error, Early, timeout}],
+    ?assertError(
+        {migration_failed_rollback_pending, {errors, Results}},
+        rqm_coordinator:handle_migration_result({error, Results}, Id, erlang:system_time(second))
+    ),
+    ?assertMatch({ok, #queue_migration{status = rollback_pending}}, rqm_db:get_migration(Id)).
 
 failed_queue_record(Resource, Id, FailedAt) ->
     mnesia:dirty_write(#queue_migration_status{
