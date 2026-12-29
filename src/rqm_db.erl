@@ -319,8 +319,11 @@ update_migration_error(MigrationId, Error) ->
 
 %% @doc Update migration as rollback_pending with error reason and completion
 %% timestamp. A migration that already failed, or is already rollback_pending,
-%% keeps the error it has, so that it shows the first failure while the run
-%% goes on, and if its coordinator is lost before it writes its own (#556).
+%% keeps the error it has, whichever failure wrote it (a queue, a lost node or
+%% the coordinator's exception), so that it shows the first failure while the
+%% run goes on, and if its coordinator is lost before it writes its own (#556).
+%% The coordinator's own writes (update_migration_error/2 and
+%% update_migration_failed/2) still replace it.
 -spec update_migration_rollback_pending(term(), term()) ->
     {ok, #queue_migration{}} | {error, not_found}.
 update_migration_rollback_pending(MigrationId, Error) ->

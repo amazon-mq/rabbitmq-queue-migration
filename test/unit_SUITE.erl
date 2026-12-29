@@ -6011,7 +6011,7 @@ killed_child_queue_failed_before_shovels_cleared_test(_Config) ->
     ).
 
 %% A child killed after it marked its queue failed keeps its own error: the
-%% worker reports it and marks the migration rollback_pending with it, rather
+%% worker reports it and marks the migration rollback_pending, rather
 %% than failing the queue again with the exit reason. Its shovels are still
 %% cleared (#286).
 killed_child_keeps_recorded_failure_test(_Config) ->
@@ -7827,6 +7827,12 @@ rollback_pending_keeps_first_error_test(_Config) ->
     ?assertMatch(
         {ok, #queue_migration{status = rollback_pending, error = <<"node lost">>}},
         rqm_db:get_migration(Lost)
+    ),
+    %% The coordinator's own write still replaces the kept error.
+    {ok, _} = rqm_db:update_migration_failed(Id, <<"summary">>),
+    ?assertMatch(
+        {ok, #queue_migration{status = rollback_pending, error = <<"summary">>}},
+        rqm_db:get_migration(Id)
     ).
 
 %% A new migration never replaces the record of one with the same id (#212).

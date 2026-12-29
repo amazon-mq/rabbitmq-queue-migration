@@ -649,7 +649,8 @@ fail_timed_out_queue(Resource, MigrationId, Status) ->
 
 %% A child stopped before it reported may already have marked its queue
 %% failed. Its error is then kept, rather than replaced by the reason it was
-%% stopped, and the migration is marked rollback_pending with it (#263, #286).
+%% stopped, and the migration is marked rollback_pending, keeping any error it
+%% already has (#263, #286, #556).
 %% Returns none when the queue's record does not say failed. Never raises.
 recorded_failure(Resource, MigrationId, When) ->
     Recorded =
