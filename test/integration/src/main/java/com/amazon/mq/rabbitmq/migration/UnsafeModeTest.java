@@ -16,6 +16,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
@@ -29,9 +30,12 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code /check} with {@code "unsafe"} reports the snapshot checks {@code not_applicable}.
  *   <li>With every client stopped, an unsafe migration moves every queue to quorum and loses no
  *       message, and a connection open before it starts is still open after it.
- *   <li>With a publisher and a consumer running, the consumer declaring its queue again when it is
- *       cancelled, an unsafe migration completes, every queue ends quorum, and both clients stay
- *       connected throughout. Messages may be lost, so counts are not checked.
+ *   <li>With clients running, an unsafe migration completes, every queue ends quorum, and every
+ *       client stays connected throughout: a publisher to a queue through the default exchange, a
+ *       publisher through the fanout exchange waiting for each publisher confirm, and a consumer
+ *       declaring its queue again when it is cancelled. No confirm takes longer than {@link
+ *       #CONFIRM_TIMEOUT}. Messages may be lost, so counts are not checked. Afterwards, each queue
+ *       bound to the direct exchange still receives a mandatory message published there.
  *   <li>After each migration, {@code /check}'s {@code no_rollback_pending} passes: no migration
  *       shovel or work is left, so the next start is not refused.
  * </ol>
@@ -46,6 +50,13 @@ public class UnsafeModeTest {
   private static final Duration MIGRATION_TIMEOUT = Duration.ofMinutes(5);
   // A consumer cancelled by its queue's deletion declares it again after this.
   private static final long REDECLARE_DELAY_MS = 100;
+  // The exchanges MigrationTestSetup declares. Every fifth queue is bound to the fanout exchange,
+  // and every third to the direct exchange with routing key DIRECT_KEY_PREFIX and its index.
+  private static final String FANOUT_EXCHANGE = "test.fanout";
+  private static final String DIRECT_EXCHANGE = "test.direct";
+  private static final String DIRECT_KEY_PREFIX = "direct.key.";
+  // The longest a publisher confirm may take, migration or not.
+  private static final Duration CONFIRM_TIMEOUT = Duration.ofSeconds(30);
 
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -177,7 +188,9 @@ public class UnsafeModeTest {
     AtomicLong published = new AtomicLong();
     AtomicLong consumed = new AtomicLong();
     AtomicLong cancelled = new AtomicLong();
+    ConfirmCounts confirms = new ConfirmCounts();
     try (Connection publisherConnection = factory.newConnection("unsafe-mode-publisher");
+        Connection confirmingConnection = factory.newConnection("unsafe-mode-confirming");
         Connection consumerConnection = factory.newConnection("unsafe-mode-consumer")) {
       Channel consumerChannel = consumerConnection.createChannel();
       consume(consumerChannel, consumedQueue, consumed, cancelled);
@@ -185,7 +198,12 @@ public class UnsafeModeTest {
           new Thread(
               () -> publish(publisherConnection, publishedQueue, running, published),
               "unsafe-mode-publisher");
+      Thread confirming =
+          new Thread(
+              () -> publishConfirmed(confirmingConnection, running, confirms),
+              "unsafe-mode-confirming");
       publisher.start();
+      confirming.start();
       boolean valid;
       try {
         String migrationId = startUnsafe(client);
@@ -195,25 +213,105 @@ public class UnsafeModeTest {
       } finally {
         running.set(false);
         publisher.join(10_000);
+        confirming.join(CONFIRM_TIMEOUT.toMillis() + 10_000);
       }
       valid &= allQuorum(config);
       valid &= nothingLeft(client);
-      if (!publisherConnection.isOpen() || !consumerConnection.isOpen()) {
+      valid &= directBindingsRoute(consumerConnection);
+      if (!publisherConnection.isOpen()
+          || !confirmingConnection.isOpen()
+          || !consumerConnection.isOpen()) {
         logger.error("❌ A client connection was closed during the migration");
         valid = false;
       }
-      if (published.get() == 0 || consumed.get() == 0) {
+      if (published.get() == 0 || consumed.get() == 0 || confirms.acked.get() == 0) {
         logger.error(
-            "❌ Clients did no work: published {}, consumed {}", published.get(), consumed.get());
+            "❌ Clients did no work: published {}, confirmed {}, consumed {}",
+            published.get(),
+            confirms.acked.get(),
+            consumed.get());
+        valid = false;
+      }
+      if (confirms.stalled.get()) {
+        logger.error("❌ A publisher confirm took longer than {}", CONFIRM_TIMEOUT);
         valid = false;
       }
       logger.info(
-          "Live clients: published {}, consumed {}, consumer cancelled {} time(s)",
+          "Live clients: published {}, confirmed {} (nacked {}), consumed {}, consumer cancelled {}"
+              + " time(s)",
           published.get(),
+          confirms.acked.get(),
+          confirms.nacked.get(),
           consumed.get(),
           cancelled.get());
       return valid;
     }
+  }
+
+  /** What the confirming publisher saw. */
+  private static final class ConfirmCounts {
+    final AtomicLong acked = new AtomicLong();
+    final AtomicLong nacked = new AtomicLong();
+    final AtomicBoolean stalled = new AtomicBoolean();
+  }
+
+  /**
+   * Publishes through the fanout exchange, waiting for each message's publisher confirm. A nack is
+   * counted, as unsafe mode may lose messages; a confirm that takes longer than {@link
+   * #CONFIRM_TIMEOUT} stops the publisher and is reported as stalled.
+   */
+  private static void publishConfirmed(
+      Connection connection, AtomicBoolean running, ConfirmCounts confirms) {
+    byte[] body = "unsafe-confirmed".getBytes(StandardCharsets.UTF_8);
+    try (Channel channel = connection.createChannel()) {
+      channel.confirmSelect();
+      while (running.get()) {
+        channel.basicPublish(FANOUT_EXCHANGE, "", null, body);
+        if (channel.waitForConfirms(CONFIRM_TIMEOUT.toMillis())) {
+          confirms.acked.incrementAndGet();
+        } else {
+          confirms.nacked.incrementAndGet();
+        }
+        Thread.sleep(5);
+      }
+    } catch (TimeoutException e) {
+      confirms.stalled.set(true);
+      logger.error("Confirming publisher stalled: {}", e.getMessage());
+    } catch (Exception e) {
+      logger.error("Confirming publisher stopped: {}", e.getMessage());
+    }
+  }
+
+  /**
+   * Each queue bound to the direct exchange receives a mandatory message published there with its
+   * routing key: the migration kept the binding on the queue under the original name.
+   */
+  private static boolean directBindingsRoute(Connection connection) throws Exception {
+    AtomicLong returned = new AtomicLong();
+    boolean valid = true;
+    try (Channel channel = connection.createChannel()) {
+      channel.addReturnListener(r -> returned.incrementAndGet());
+      channel.confirmSelect();
+      for (int i = 0; i < QUEUE_COUNT; i += 3) {
+        long before = returned.get();
+        channel.basicPublish(
+            DIRECT_EXCHANGE,
+            DIRECT_KEY_PREFIX + i,
+            true,
+            null,
+            "routed".getBytes(StandardCharsets.UTF_8));
+        // A return is delivered before the publish's confirm.
+        channel.waitForConfirmsOrDie(CONFIRM_TIMEOUT.toMillis());
+        if (returned.get() != before) {
+          logger.error("❌ {}{} routes to no queue after the migration", DIRECT_KEY_PREFIX, i);
+          valid = false;
+        }
+      }
+    }
+    if (valid) {
+      logger.info("✅ Every direct exchange binding still routes");
+    }
+    return valid;
   }
 
   /** Consumes with automatic acknowledgement, declaring the queue again when it is cancelled. */
