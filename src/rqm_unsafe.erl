@@ -197,13 +197,17 @@ move_count(Count, FinalResource, OldQ, NewQ, Phase, #migration_opts{} = Opts) ->
 phase_end({Why, #wait{last_source = Left, client_seen = ClientSeen} = Wait}) ->
     phase_end(phase_verdict(Why, Left, ClientSeen), Why, Wait).
 
-phase_end(go_on, finished, _Wait) ->
-    ok;
-phase_end(go_on, Why, #wait{shovel = ShovelName, source = Source, last_source = Left}) ->
+%% A phase that goes on records the destination's count, as its polls do: a
+%% shovel that finished before the first poll would otherwise leave the
+%% queue's status showing nothing moved.
+phase_end(go_on, finished, Wait) ->
+    update_progress(Wait);
+phase_end(go_on, Why, #wait{shovel = ShovelName, source = Source, last_source = Left} = Wait) ->
     ?LOG_WARNING(
         "rqm: shovel ~ts ~ts with ~b message(s) left in ~ts; they are lost when it is deleted",
         [ShovelName, Why, Left, rabbit_misc:rs(Source)]
-    );
+    ),
+    update_progress(Wait);
 phase_end(fail, Why, #wait{source = Source, last_source = Left, destination_high = Moved}) ->
     error(
         {unsafe_phase_did_not_finish, Why, #{source => Source, left => Left, destination => Moved}}

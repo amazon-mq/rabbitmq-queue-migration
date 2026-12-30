@@ -29,7 +29,8 @@ import org.slf4j.LoggerFactory;
  *   <li>An invalid {@code mode}, or {@code tolerance} with {@code "unsafe"}, is refused with 400.
  *   <li>{@code /check} with {@code "unsafe"} reports the snapshot checks {@code not_applicable}.
  *   <li>With every client stopped, an unsafe migration moves every queue to quorum and loses no
- *       message, and a connection open before it starts is still open after it.
+ *       message, each queue's status reports all its messages migrated, and a connection open
+ *       before it starts is still open after it.
  *   <li>With clients running, an unsafe migration completes, every queue ends quorum, and every
  *       client stays connected throughout: a publisher to a queue through the default exchange, a
  *       publisher through the fanout exchange waiting for each publisher confirm, and a consumer
@@ -159,6 +160,7 @@ public class UnsafeModeTest {
       QueueMigrationClient.MigrationDetailResponse finished =
           client.waitForMigrationComplete(migrationId, MIGRATION_TIMEOUT);
       boolean valid = completed(finished) && modeIsUnsafe(client, migrationId);
+      valid &= progressRecorded(client, migrationId);
       valid &= allQuorum(config);
       valid &= nothingLeft(client);
       if (!idle.isOpen()) {
@@ -394,6 +396,32 @@ public class UnsafeModeTest {
     }
     logger.error("❌ The migration's status reports mode '{}'", mode);
     return false;
+  }
+
+  /**
+   * With every client stopped, each queue's status reports every message it held as migrated, so a
+   * completed queue does not show nothing moved.
+   */
+  private static boolean progressRecorded(QueueMigrationClient client, String migrationId)
+      throws Exception {
+    HttpResponse<String> response = client.getMigrationDetailsRaw(migrationId);
+    boolean valid = true;
+    for (JsonNode queue : MAPPER.readTree(response.body()).path("queues")) {
+      long total = queue.path("total_messages").asLong(-1);
+      long migrated = queue.path("migrated_messages").asLong(-1);
+      if (migrated != total) {
+        logger.error(
+            "❌ {} reports {} of {} messages migrated",
+            queue.path("resource").path("name").asText(),
+            migrated,
+            total);
+        valid = false;
+      }
+    }
+    if (valid) {
+      logger.info("✅ Every queue reports all its messages migrated");
+    }
+    return valid;
   }
 
   /**
