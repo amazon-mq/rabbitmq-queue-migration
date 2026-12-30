@@ -64,10 +64,12 @@
     opts :: #migration_opts{},
     deadline :: integer(),
     %% The lowest source count and the highest destination count read so far.
+    %% Only the source's measures progress: live publishers can reach the
+    %% destination through its copied bindings.
     source_low :: non_neg_integer(),
     destination_high :: non_neg_integer(),
     last_source :: non_neg_integer(),
-    %% When the shovel last moved a message, or the stall timer last paused.
+    %% When the source last reached a new low, or the stall timer last paused.
     progress_at :: integer(),
     %% Whether a client of the source has been seen: a consumer, or a source
     %% count that rose while the shovel ran.
@@ -236,7 +238,7 @@ next_wait(false, Now, #wait{deadline = Deadline} = Wait) when Now >= Deadline ->
 next_wait(false, Now, #wait{} = Wait0) ->
     Wait1 = observe(Wait0),
     Paused = shovel_paused(Wait1) orelse alarm_active(),
-    ProgressAt = progress_at(Paused, moved_since(Wait0, Wait1), Now, Wait0#wait.progress_at),
+    ProgressAt = progress_at(Paused, source_fell(Wait0, Wait1), Now, Wait0#wait.progress_at),
     Wait2 = Wait1#wait{progress_at = ProgressAt},
     stall_or_poll(Now - ProgressAt >= ?STALL_WINDOW_MS, Wait2).
 
@@ -247,18 +249,18 @@ stall_or_poll(false, Wait) ->
     timer:sleep(?POLL_INTERVAL_MS),
     wait(Wait).
 
-%% @doc When the stall timer last restarted: it restarts when the shovel moved
-%% a message (a new low in the source or a new high in the destination), and
-%% while it is paused.
+%% @doc When the stall timer last restarted: it restarts when the source
+%% reaches a new low, and while it is paused. A destination that grows is not
+%% progress: live publishers can reach it through the bindings copied to it, so
+%% with them the timer would never fire and each phase would wait for its
+%% deadline.
 -spec progress_at(boolean(), boolean(), integer(), integer()) -> integer().
 progress_at(true, _Moved, Now, _ProgressAt) -> Now;
 progress_at(false, true, Now, _ProgressAt) -> Now;
 progress_at(false, false, _Now, ProgressAt) -> ProgressAt.
 
-moved_since(#wait{source_low = Low0, destination_high = High0}, #wait{
-    source_low = Low1, destination_high = High1
-}) ->
-    Low1 < Low0 orelse High1 > High0.
+source_fell(#wait{source_low = Low0}, #wait{source_low = Low1}) ->
+    Low1 < Low0.
 
 %% Reads the counts and the source's clients. A count that cannot be read is
 %% no reading.
