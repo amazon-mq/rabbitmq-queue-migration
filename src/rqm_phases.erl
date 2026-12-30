@@ -23,12 +23,18 @@
     create_migration_shovel_name/2
 ]).
 
+%% Shared with rqm_unsafe.
+-export([
+    copy_bindings/3,
+    declare_quorum_queue/2,
+    delete_source_queue/2,
+    filter_default_bindings/2,
+    update_queue_status_progress/3
+]).
+
 -ifdef(TEST).
 -export([
-    declare_quorum_queue/2,
-    wait_for_shovel_completion/7,
-    copy_bindings/3,
-    delete_source_queue/2
+    wait_for_shovel_completion/7
 ]).
 -endif.
 
@@ -41,7 +47,7 @@ tmp_qq_to_qq(FinalResource, Q, #migration_opts{} = Opts) ->
     migrate(FinalResource, Q, RemoveTmpPrefixFun, phase_two, Opts).
 
 migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
-    migration_id = MigrationId
+    migration_id = MigrationId, migration_mode = Mode
 }) ->
     ?LOG_DEBUG("rqm: fast-path migration for empty ~ts", [rabbit_misc:rs(Resource)]),
 
@@ -59,15 +65,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
     ok = delete_source_queue(ClassicQ, Resource),
 
     % Create the final quorum queue (no name conflict now)
-    NewQ =
-        case declare_quorum_queue(FinalResource, NewArgs) of
-            {new, Queue} ->
-                ?LOG_DEBUG("rqm: created final quorum ~ts", [rabbit_misc:rs(FinalResource)]),
-                Queue;
-            {existing, Queue} ->
-                ?LOG_DEBUG("rqm: using existing quorum ~ts", [rabbit_misc:rs(FinalResource)]),
-                Queue
-        end,
+    NewQ = declare_final_queue(Mode, FinalResource, NewArgs, Bindings),
 
     % Add bindings to the new quorum queue
     ok = copy_bindings(Bindings, Resource, FinalResource),
@@ -78,13 +76,27 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
     ?LOG_DEBUG("rqm: fast-path migration completed for ~ts", [rabbit_misc:rs(Resource)]),
     {ok, NewQ}.
 
+%% In the fast path, unsafe mode's clients can have declared the name again
+%% since the source was deleted (#561).
+declare_final_queue(safe, FinalResource, NewArgs, _Bindings) ->
+    case declare_quorum_queue(FinalResource, NewArgs) of
+        {new, Queue} ->
+            ?LOG_DEBUG("rqm: created final quorum ~ts", [rabbit_misc:rs(FinalResource)]),
+            Queue;
+        {existing, Queue} ->
+            ?LOG_DEBUG("rqm: using existing quorum ~ts", [rabbit_misc:rs(FinalResource)]),
+            Queue
+    end;
+declare_final_queue(unsafe, FinalResource, NewArgs, Bindings) ->
+    rqm_unsafe:declare_final_queue(FinalResource, NewArgs, Bindings).
+
 migrate_with_messages(ClassicQ, Resource, Status, #migration_opts{} = Opts) ->
     ?LOG_DEBUG(
         "rqm: ~ts entering phase 1 - creating temporary quorum queue",
         [rabbit_misc:rs(Resource)]
     ),
     StartTime = erlang:system_time(millisecond),
-    {ok, QuorumQ0} = migrate_to_tmp_qq(Resource, ClassicQ, Opts),
+    {ok, QuorumQ0} = migrate_to_tmp_qq(Resource, ClassicQ, phase_one_opts(Opts)),
     Phase1Time = erlang:system_time(millisecond) - StartTime,
     ?LOG_DEBUG(
         "rqm: ~ts phase 1 completed in ~wms",
@@ -108,6 +120,14 @@ migrate_with_messages(ClassicQ, Resource, Status, #migration_opts{} = Opts) ->
 
     {ok, QuorumQ1}.
 
+%% In unsafe mode each phase has its own deadline, so that the second phase is
+%% never left without time (#561). In safe mode both phases take what is left
+%% of the queue's budget (#181).
+phase_one_opts(#migration_opts{migration_mode = safe} = Opts) ->
+    Opts;
+phase_one_opts(#migration_opts{migration_mode = unsafe} = Opts) ->
+    Opts#migration_opts{queue_deadline = rqm_unsafe:phase_one_deadline(Opts)}.
+
 %% Marks a migrated queue completed and counts it. The status record keeps
 %% the migrated count that verification measured.
 complete_queue(Resource, MigrationId) ->
@@ -115,7 +135,13 @@ complete_queue(Resource, MigrationId) ->
     {ok, _} = rqm_db:update_migration_completed_count(MigrationId),
     ok.
 
-migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = MigrationId} = Opts) ->
+migrate(
+    FinalResource,
+    Q,
+    NameFun,
+    Phase,
+    #migration_opts{migration_id = MigrationId, migration_mode = Mode} = Opts
+) ->
     Resource = amqqueue:get_name(Q),
     QName = Resource#resource.name,
     NewQName = NameFun(QName, MigrationId),
@@ -126,18 +152,11 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
 
     NewArgs = convert_args(amqqueue:get_arguments(Q)),
 
-    NewQ =
-        case declare_quorum_queue(NewResource, NewArgs) of
-            {new, Queue} ->
-                ?LOG_DEBUG("rqm: created new queue ~ts", [rabbit_misc:rs(NewResource)]),
-                Queue;
-            {existing, Queue} ->
-                ?LOG_WARNING("rqm: using existing queue ~ts", [rabbit_misc:rs(NewResource)]),
-                Queue
-        end,
+    NewQ = declare_phase_destination(Mode, NewResource, NewArgs),
 
     Bindings = rabbit_binding:list_for_destination(Resource),
     ok = copy_bindings(Bindings, Resource, NewResource),
+    ok = rqm_unsafe:unbind_phase_source(Mode, Phase, Bindings, Resource),
 
     ok = migrate_queue_messages(FinalResource, Q, NewQ, Phase, Opts),
 
@@ -145,6 +164,19 @@ migrate(FinalResource, Q, NameFun, Phase, #migration_opts{migration_id = Migrati
     ok = delete_source_queue(Q, Resource),
 
     {ok, NewQ}.
+
+declare_phase_destination(safe, NewResource, NewArgs) ->
+    case declare_quorum_queue(NewResource, NewArgs) of
+        {new, Queue} ->
+            ?LOG_DEBUG("rqm: created new queue ~ts", [rabbit_misc:rs(NewResource)]),
+            Queue;
+        {existing, Queue} ->
+            ?LOG_WARNING("rqm: using existing queue ~ts", [rabbit_misc:rs(NewResource)]),
+            Queue
+    end;
+declare_phase_destination(unsafe, NewResource, NewArgs) ->
+    {_, Queue} = rqm_unsafe:declare_destination(NewResource, NewArgs),
+    Queue.
 
 %% Adds the source's bindings to Destination, except its default exchange
 %% binding, which Destination already has. A binding that fails is logged.
@@ -197,8 +229,14 @@ delete_source_queue(Q, Resource) ->
             ?LOG_WARNING("rqm: unexpected exit when deleting QQ ~tp", [Stack])
     end.
 
-migrate_queue_messages(FinalResource, OldQ, NewQ, Phase, #migration_opts{} = Opts) ->
-    ok = migrate_queue_messages_with_shovel(FinalResource, OldQ, NewQ, Phase, Opts).
+migrate_queue_messages(
+    FinalResource, OldQ, NewQ, Phase, #migration_opts{migration_mode = safe} = Opts
+) ->
+    ok = migrate_queue_messages_with_shovel(FinalResource, OldQ, NewQ, Phase, Opts);
+migrate_queue_messages(
+    FinalResource, OldQ, NewQ, Phase, #migration_opts{migration_mode = unsafe} = Opts
+) ->
+    ok = rqm_unsafe:move_messages(FinalResource, OldQ, NewQ, Phase, Opts).
 
 migrate_queue_messages_with_shovel(FinalResource, OldQ, NewQ, Phase, #migration_opts{} = Opts) ->
     OldQName = get_queue_name(OldQ),

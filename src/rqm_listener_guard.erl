@@ -86,7 +86,9 @@
     work_done/1,
     has_work/0,
     owns/1,
-    is_being_drained/0
+    is_being_drained/0,
+    watch_unsafe/1,
+    unsafe_done/1
 ]).
 
 -ifdef(TEST).
@@ -167,7 +169,11 @@
     %% Snapshots this process kept, by token, with their migration: a later
     %% word that no queue work started, from the migration or its
     %% preparation cleanup, still deletes them.
-    kept = [] :: [{reference(), {pid(), term()}, term()}]
+    kept = [] :: [{reference(), {pid(), term()}, term()}],
+    %% Unsafe migrations, which suspend nothing, by the monitor on their
+    %% coordinator: a coordinator lost before it ends its migration has
+    %% later dispatches for it refused, as a safe migration's (#561).
+    unsafe = #{} :: #{reference() => {pid(), term()}}
 }).
 
 -define(WHY_STARTED, "its queue work may have started").
@@ -196,6 +202,19 @@ suspend({Coordinator, _MigrationId} = Owner) when is_pid(Coordinator) ->
                 {error, _} = Error -> Error
             end
     end.
+
+%% An unsafe migration suspends no listener, but its coordinator is watched,
+%% so that a dispatch that arrives after the coordinator is lost is refused
+%% (#561). Nothing is resumed when it is lost or ends.
+-spec watch_unsafe({pid(), term()}) -> ok.
+watch_unsafe({Coordinator, _MigrationId} = Owner) when is_pid(Coordinator) ->
+    call({watch_unsafe, Owner}, ok).
+
+%% An unsafe migration has ended: later dispatches for it are refused, and
+%% nothing is resumed.
+-spec unsafe_done({pid(), term()}) -> ok.
+unsafe_done({Coordinator, _MigrationId} = Owner) when is_pid(Coordinator) ->
+    call({unsafe_done, Owner}, ok).
 
 %% The migration restored the listeners itself; stop watching its coordinator.
 -spec release(reference() | undefined) -> ok.
@@ -485,6 +504,15 @@ handle_call({coordinator_done, Owner, Started}, _From, State) ->
         decide_final(Owner, done_verdict(Started), State#state{
             lost = remember(Owner, State)
         })};
+handle_call({watch_unsafe, {Coordinator, _} = Owner}, _From, #state{unsafe = Unsafe} = State) ->
+    MRef = erlang:monitor(process, Coordinator),
+    {reply, ok, State#state{unsafe = Unsafe#{MRef => Owner}}};
+handle_call({unsafe_done, Owner}, _From, #state{unsafe = Unsafe} = State) ->
+    Watching = maps:filter(fun(_MRef, O) -> O =:= Owner end, Unsafe),
+    _ = [erlang:demonitor(MRef, [flush]) || MRef <- maps:keys(Watching)],
+    {reply, ok, State#state{
+        unsafe = maps:without(maps:keys(Watching), Unsafe), lost = remember(Owner, State)
+    }};
 handle_call({snapshot_taken, Token, Owner, SnapshotState}, _From, State) ->
     {reply, ok, snapshot_taken(Token, Owner, SnapshotState, State)};
 handle_call({take_snapshot, Token}, _From, #state{snapshots = Snapshots} = State) ->
@@ -567,6 +595,16 @@ handle_info(
 ) ->
     Owner = owner(State),
     {noreply, decide(Owner, lost_verdict(S), lose(State, Owner, Reason))};
+handle_info({'DOWN', MRef, process, Coordinator, Reason}, #state{unsafe = Unsafe} = State) when
+    is_map_key(MRef, Unsafe)
+->
+    {Owner, Rest} = maps:take(MRef, Unsafe),
+    ?LOG_WARNING(
+        "rqm: the coordinator ~tp of an unsafe migration is lost (~tp); refusing later "
+        "dispatches for it",
+        [Coordinator, Reason]
+    ),
+    {noreply, State#state{unsafe = Rest, lost = remember(Owner, State)}};
 handle_info({'DOWN', MRef, process, Pid, Reason}, #state{work = Work, pools = Pools} = State) when
     is_map_key(MRef, Work) orelse is_map_key(Pid, Pools)
 ->

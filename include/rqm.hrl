@@ -168,13 +168,16 @@
 %% Record for the plugin's cluster-wide markers, one per key. The value is a
 %% map, so what a marker records can change without changing the table. Key
 %% `earlier_version_fix` records that the one-time fix of migrations left
-%% unfinished by an earlier plugin version has run (#365).
+%% unfinished by an earlier plugin version has run (#365). Key
+%% `{migration_mode, MigrationId}` records an unsafe migration's mode (#561);
+%% a migration without one is safe.
 -record(queue_migration_meta, {
-    key :: atom() | '_',
+    key :: atom() | {migration_mode, term()} | '_',
     value :: map() | '_'
 }).
 
 %% Type definitions
+-type migration_mode() :: safe | unsafe.
 -type snapshot_id() :: binary().
 -type volume_id() :: binary() | string().
 -type instance_id() :: binary() | string().
@@ -219,5 +222,9 @@
     %% The queues the suitability check found not answering in time, which
     %% the disk check takes as not reporting their size without asking them
     %% again (#436).
-    timed_out_queues = [] :: [rabbit_types:r(queue)]
+    timed_out_queues = [] :: [rabbit_types:r(queue)],
+    %% safe: listeners suspended, connections closed, snapshots taken, counts
+    %% verified. unsafe: none of these; clients stay connected, messages are
+    %% not protected, and no rollback is possible (#561).
+    migration_mode = safe :: migration_mode()
 }).

@@ -56,7 +56,7 @@ do_accept_compatibility_check(VHost, ReqData, {EndpointType, Context} = ContextA
 
 run_compatibility_check(all_vhosts, OptsMap, ReqData, {EndpointType, Context}) ->
     AllVhosts = rabbit_vhost:list(),
-    ClusterResults = rqm_checks:cluster_check_results(),
+    ClusterResults = rqm_checks:cluster_check_results(OptsMap),
     Results = [
         format_readiness(rqm_compat_checker:check_migration_readiness(VH, OptsMap, ClusterResults))
      || VH <- AllVhosts

@@ -31,6 +31,21 @@ SPDX-License-Identifier: Apache-2.0
         </td>
       </tr>
       <tr>
+        <th><label for="migration_mode">Mode:</label></th>
+        <td>
+          <select name="migration_mode" id="migration_mode"
+                  title="Safe blocks clients and takes snapshots; unsafe keeps clients connected">
+            <option value="safe">Safe</option>
+            <option value="unsafe">Unsafe</option>
+          </select>
+          <span id="unsafe-mode-warning" style="display: none;">
+            Clients stay connected, no snapshots are taken, no rollback is possible, and message
+            counts are not verified. Stop every publisher and consumer of the queues being migrated
+            first, or expect lost and duplicated messages.
+          </span>
+        </td>
+      </tr>
+      <tr>
         <th><label for="skip_unsuitable_queues">Skip Unsuitable Queues:</label></th>
         <td>
           <input type="checkbox" name="skip_unsuitable_queues" id="skip_unsuitable_queues"

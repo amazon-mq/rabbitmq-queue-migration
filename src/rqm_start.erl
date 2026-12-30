@@ -32,16 +32,21 @@ validate_and_run(LockId, OptsMap) ->
         %% rqm:start/1 holds the lock through the checks, as a validated
         %% start does, so a record left in_progress is not a running
         %% migration.
-        Opts0 = rqm_validation:build_migration_opts(migration, OptsMap),
-        Opts1 = Opts0#migration_opts{lock_held = true},
-        case rqm_validation:pre_migration_validation(shovel_plugin, Opts1) of
-            {ok, Nodes, ValidatedOpts} -> run_migration(LockId, Nodes, ValidatedOpts);
+        case rqm_validation:validated_migration_opts(migration, OptsMap) of
+            {ok, Opts} -> validate_and_run_opts(LockId, Opts);
             {error, _} = Error -> Error
         end
     catch
         Class:Reason:Stack ->
             log_start_exception(Class, Reason, Stack),
             {error, {exception, Class, Reason}}
+    end.
+
+validate_and_run_opts(LockId, Opts0) ->
+    Opts1 = Opts0#migration_opts{lock_held = true},
+    case rqm_validation:pre_migration_validation(shovel_plugin, Opts1) of
+        {ok, Nodes, ValidatedOpts} -> run_migration(LockId, Nodes, ValidatedOpts);
+        {error, _} = Error -> Error
     end.
 
 %% @doc Refuse a start while a migration is running, otherwise validate once
@@ -67,7 +72,12 @@ validate_and_start(OptsMap) when is_map(OptsMap) ->
     end.
 
 validate_and_hand_off(LockId, OptsMap) ->
-    Opts0 = rqm_validation:build_migration_opts(migration, OptsMap),
+    case rqm_validation:validated_migration_opts(migration, OptsMap) of
+        {ok, Opts} -> validate_and_hand_off_opts(LockId, Opts);
+        {error, _} = Error -> Error
+    end.
+
+validate_and_hand_off_opts(LockId, Opts0) ->
     Opts1 = Opts0#migration_opts{lock_held = true},
     case rqm_validation:pre_migration_validation(shovel_plugin, Opts1) of
         {ok, Nodes, ValidatedOpts} ->
@@ -147,7 +157,8 @@ record_not_started(
         vhost = VHost,
         migration_id = MigrationId,
         skip_unsuitable_queues = SkipUnsuitableQueues,
-        tolerance = Tolerance
+        tolerance = Tolerance,
+        migration_mode = Mode
     }
 ) ->
     ?LOG_ERROR("rqm: migration ~s not started: another migration is in progress", [
@@ -159,7 +170,8 @@ record_not_started(
             VHost,
             SkipUnsuitableQueues,
             Tolerance,
-            <<"Not started: another migration is in progress">>
+            <<"Not started: another migration is in progress">>,
+            Mode
         )
     of
         ok ->
@@ -227,7 +239,8 @@ create_migration_record(
         skip_unsuitable_queues = SkipUnsuitableQueues,
         unsuitable_queues = UnsuitableQueues,
         migration_id = MigrationId,
-        tolerance = Tolerance
+        tolerance = Tolerance,
+        migration_mode = Mode
     }
 ) ->
     SkippedCount = rqm_checks_format:unsuitable_queue_count(UnsuitableQueues),
@@ -238,7 +251,8 @@ create_migration_record(
             os:timestamp(),
             SkipUnsuitableQueues,
             SkippedCount,
-            Tolerance
+            Tolerance,
+            Mode
         )
     of
         {ok, _} ->

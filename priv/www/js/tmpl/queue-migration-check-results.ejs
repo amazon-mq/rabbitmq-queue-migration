@@ -100,11 +100,12 @@ var vhost_results = Array.isArray(compatibility_results.vhost_results) ?
         </thead>
         <tbody>
           <% data.system_checks.checks.forEach(function(check) { %>
-          <tr class="<%= check.status === 'passed' ? 'check-passed' : 'check-failed' %>">
+          <% var check_ok = check.status === 'passed' || check.status === 'not_applicable'; %>
+          <tr class="<%= check_ok ? 'check-passed' : 'check-failed' %>">
             <td><%= fmt_check_type_name(check.check_type) %></td>
             <td>
-              <span class="<%= check.status === 'passed' ? 'status-green' : 'status-red' %>">
-                <%= check.status === 'passed' ? '✓ Passed' : '✗ Failed' %>
+              <span class="<%= check_ok ? 'status-green' : 'status-red' %>">
+                <%= check.status === 'passed' ? '✓ Passed' : (check_ok ? '– Not applicable' : '✗ Failed') %>
               </span>
             </td>
             <td><%= fmt_string(check.message) %></td>

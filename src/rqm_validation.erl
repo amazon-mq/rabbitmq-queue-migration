@@ -14,16 +14,49 @@
 
 -export([
     build_migration_opts/2,
+    validated_migration_opts/2,
+    check_options/1,
     pre_migration_validation/2
 ]).
 
 -ifdef(TEST).
 -export([
-    message_ttl_opts/1
+    message_ttl_opts/2
 ]).
 -endif.
 
 %% Private API
+
+%% @doc The migration options of a start or check, once its options map is
+%% checked (check_options/1).
+-spec validated_migration_opts(validation_only | migration, map()) ->
+    {ok, #migration_opts{}} | {error, {invalid_option, binary()}}.
+validated_migration_opts(Mode, OptsMap) ->
+    case check_options(OptsMap) of
+        ok -> {ok, build_migration_opts(Mode, OptsMap)};
+        {error, _} = Error -> Error
+    end.
+
+%% @doc Checks the options that a start's options map, from rqm:start/1 or the
+%% HTTP API, must agree on: `mode` is `safe` or `unsafe`, and `tolerance` is
+%% not given with `unsafe`, which verifies no counts (#561).
+-spec check_options(map()) -> ok | {error, {invalid_option, binary()}}.
+check_options(OptsMap) ->
+    check_mode(maps:get(mode, OptsMap, safe), maps:is_key(tolerance, OptsMap)).
+
+check_mode(safe, _HasTolerance) ->
+    ok;
+check_mode(unsafe, false) ->
+    ok;
+check_mode(unsafe, true) ->
+    {error,
+        {invalid_option, <<
+            "Invalid value for option 'tolerance': cannot be used with mode \"unsafe\", "
+            "which verifies no message counts"
+        >>}};
+check_mode(_Mode, _HasTolerance) ->
+    {error,
+        {invalid_option, <<"Invalid value for option 'mode': must be \"safe\" or \"unsafe\"">>}}.
 
 build_migration_opts(Mode, OptsMap) ->
     VHost = maps:get(vhost, OptsMap, <<"/">>),
@@ -33,7 +66,8 @@ build_migration_opts(Mode, OptsMap) ->
     QueueNames = maps:get(queue_names, OptsMap, undefined),
     MigrationId = maps:get(migration_id, OptsMap, undefined),
     SetDefaultQueueType = maps:get(set_default_queue_type, OptsMap, undefined),
-    {AllowMessageTtl, Tolerance} = message_ttl_opts(OptsMap),
+    MigrationMode = maps:get(mode, OptsMap, safe),
+    {AllowMessageTtl, Tolerance} = message_ttl_opts(MigrationMode, OptsMap),
     #migration_opts{
         vhost = VHost,
         mode = Mode,
@@ -44,7 +78,8 @@ build_migration_opts(Mode, OptsMap) ->
         migration_id = MigrationId,
         tolerance = Tolerance,
         allow_message_ttl = AllowMessageTtl,
-        set_default_queue_type = SetDefaultQueueType
+        set_default_queue_type = SetDefaultQueueType,
+        migration_mode = MigrationMode
     }.
 
 %% Resolve the coupled `allow_message_ttl` and `tolerance` options together,
@@ -59,13 +94,17 @@ build_migration_opts(Mode, OptsMap) ->
 %%
 %% Otherwise use the caller-supplied tolerance, or undefined to fall back to the
 %% configured defaults.
--spec message_ttl_opts(map()) -> {boolean(), float() | undefined}.
-message_ttl_opts(OptsMap) ->
-    message_ttl_opts(maps:get(allow_message_ttl, OptsMap, false), OptsMap).
+%%
+%% An unsafe migration verifies no counts, so it has no tolerance (#561).
+-spec message_ttl_opts(migration_mode(), map()) -> {boolean(), float() | undefined}.
+message_ttl_opts(unsafe, OptsMap) ->
+    {maps:get(allow_message_ttl, OptsMap, false), undefined};
+message_ttl_opts(safe, OptsMap) ->
+    allowed_ttl_opts(maps:get(allow_message_ttl, OptsMap, false), OptsMap).
 
-message_ttl_opts(true, _OptsMap) ->
+allowed_ttl_opts(true, _OptsMap) ->
     {true, ?MAX_TOLERANCE_PERCENT};
-message_ttl_opts(false, OptsMap) ->
+allowed_ttl_opts(false, OptsMap) ->
     {false, maps:get(tolerance, OptsMap, undefined)}.
 
 pre_migration_validation(shovel_plugin, Opts) ->
@@ -151,6 +190,7 @@ handle_check_no_rollback_pending(ok, Opts) ->
     pre_migration_validation(relaxed_checks_setting, Opts);
 handle_check_no_rollback_pending({error, {Unresolved, _}} = Error, _Opts) when
     Unresolved =:= rollback_pending;
+    Unresolved =:= unsafe_failed;
     Unresolved =:= orphaned_in_progress;
     Unresolved =:= earlier_migration_work
 ->
@@ -332,6 +372,10 @@ handle_check_cluster_partitions({error, partitions_detected}, _Opts) ->
     ?LOG_ERROR("rqm: cluster partitions detected. Resolve partitions before migration."),
     {error, partitions_detected}.
 
+%% An unsafe migration takes no snapshot, so it skips the snapshot checks
+%% (#561); the checks that follow them still run.
+handle_check_eligible_queue_count({ok, #migration_opts{migration_mode = unsafe} = Opts}, Nodes) ->
+    handle_check_snapshot_permitted(ok, Nodes, Opts);
 handle_check_eligible_queue_count({ok, Opts}, Nodes) ->
     handle_check_snapshot_not_in_progress(
         rqm_checks_cluster:check_snapshot_not_in_progress(), Nodes, Opts

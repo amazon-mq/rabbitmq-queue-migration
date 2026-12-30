@@ -42,6 +42,7 @@ migration_to_json(#queue_migration{
         status => Status,
         skip_unsuitable_queues => SkipUnsuitableQueues,
         tolerance => undefined_to_null(Tolerance),
+        mode => rqm_db:migration_mode(Id),
         error => error_to_json(Error)
     }.
 
