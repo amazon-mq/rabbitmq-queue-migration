@@ -23,7 +23,8 @@
     declare_final_queue/3,
     move_messages/5,
     phase_one_deadline/1,
-    tidy_failed_queue/3
+    tidy_failed_queue/3,
+    unbind_phase_source/4
 ]).
 
 -ifdef(TEST).
@@ -376,10 +377,9 @@ tidy_failed_queue(unsafe, #resource{name = Name} = Resource, MigrationId) ->
 move_bindings(Bindings, Tmp, Resource) ->
     moved(rehome_bindings(Bindings, Tmp, Resource), Bindings, Tmp, Resource).
 
-moved(ok, Bindings, #resource{name = TmpName} = Tmp, Resource) ->
-    Removable = rqm_phases:filter_default_bindings(Bindings, TmpName),
-    Results = [rabbit_binding:remove(B, ?RQM_ACTING_USER) || B <- Removable],
-    log_moved(length(Removable), [R || R <- Results, R =/= ok], Tmp, Resource);
+moved(ok, Bindings, Tmp, Resource) ->
+    {Count, Failed} = remove_bindings(Bindings, Tmp),
+    log_moved(Count, Failed, Tmp, Resource);
 moved(no_queue, _Bindings, Tmp, Resource) ->
     ?LOG_WARNING("rqm: no queue is named ~ts, so ~ts keeps its bindings", [
         rabbit_misc:rs(Resource), rabbit_misc:rs(Tmp)
@@ -401,6 +401,37 @@ log_moved(Count, [], Tmp, Resource) ->
         Count, rabbit_misc:rs(Tmp), rabbit_misc:rs(Resource)
     ]);
 log_moved(_Count, Failed, Tmp, _Resource) ->
+    log_failed_removals(Failed, Tmp).
+
+%% @doc In an unsafe migration's second phase, removes the temporary queue's
+%% bindings once the final queue has them, so that publishers stop routing to
+%% the queue the phase deletes: on 3.13, a channel's first publish to a quorum
+%% queue that is deleted while it registers closes the client's connection.
+%% The final queue receives every message published from then on, and a failed
+%% queue's temporary queue is left as `tidy_failed_queue/3' leaves it. The
+%% first phase's source keeps its bindings until it is deleted, and a safe
+%% migration has no clients.
+-spec unbind_phase_source(
+    migration_mode(), phase_one | phase_two, [#binding{}], rabbit_types:r(queue)
+) -> ok.
+unbind_phase_source(safe, _Phase, _Bindings, _Source) ->
+    ok;
+unbind_phase_source(unsafe, phase_one, _Bindings, _Source) ->
+    ok;
+unbind_phase_source(unsafe, phase_two, Bindings, Tmp) ->
+    {_Count, Failed} = remove_bindings(Bindings, Tmp),
+    log_failed_removals(Failed, Tmp).
+
+%% Removes Queue's bindings in Bindings, except its default exchange binding:
+%% how many it removed, and the results of those that failed.
+remove_bindings(Bindings, #resource{name = Name}) ->
+    Removable = rqm_phases:filter_default_bindings(Bindings, Name),
+    Results = [rabbit_binding:remove(B, ?RQM_ACTING_USER) || B <- Removable],
+    {length(Removable), [R || R <- Results, R =/= ok]}.
+
+log_failed_removals([], _Queue) ->
+    ok;
+log_failed_removals(Failed, Queue) ->
     ?LOG_ERROR("rqm: could not remove ~b binding(s) of ~ts: ~tp", [
-        length(Failed), rabbit_misc:rs(Tmp), Failed
+        length(Failed), rabbit_misc:rs(Queue), Failed
     ]).

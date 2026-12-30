@@ -45,6 +45,7 @@
     unsafe_strict_message_count_test/1,
     unsafe_declare_keeps_client_queue_test/1,
     unsafe_failed_queue_bindings_moved_test/1,
+    unsafe_phase_two_unbinds_source_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
@@ -1202,7 +1203,8 @@ groups() ->
             unsafe_lost_coordinator_refuses_work_test,
             unsafe_strict_message_count_test,
             unsafe_declare_keeps_client_queue_test,
-            unsafe_failed_queue_bindings_moved_test
+            unsafe_failed_queue_bindings_moved_test,
+            unsafe_phase_two_unbinds_source_test
         ]},
         {earlier_version_fix, [], [
             earlier_version_fix_fresh_install_test,
@@ -12217,6 +12219,32 @@ unsafe_failed_queue_bindings_moved_test(_Config) ->
     ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
     ok = rqm_unsafe:tidy_failed_queue(unsafe, Resource, MigrationId),
     ?assertEqual(0, meck:num_calls(rabbit_binding, remove, '_')).
+
+%% An unsafe migration's second phase removes the temporary queue's bindings,
+%% except its default exchange binding, once the final queue has them. The
+%% first phase and a safe migration keep them.
+unsafe_phase_two_unbinds_source_test(_Config) ->
+    Tmp = rabbit_misc:r(<<"/">>, queue, <<"tmp_1700000000000_q">>),
+    Bound = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"x">>), key = <<"k">>, destination = Tmp
+    },
+    Default = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"">>),
+        key = Tmp#resource.name,
+        destination = Tmp
+    },
+    Bindings = [Default, Bound],
+    ok = meck:new(rabbit_binding, [passthrough, no_link]),
+    ok = meck:expect(rabbit_binding, remove, 2, ok),
+    ok = rqm_unsafe:unbind_phase_source(safe, phase_two, Bindings, Tmp),
+    ok = rqm_unsafe:unbind_phase_source(unsafe, phase_one, Bindings, Tmp),
+    ?assertEqual(0, meck:num_calls(rabbit_binding, remove, '_')),
+    ok = rqm_unsafe:unbind_phase_source(unsafe, phase_two, Bindings, Tmp),
+    ?assert(meck:called(rabbit_binding, remove, [Bound, '_'])),
+    ?assertEqual(1, meck:num_calls(rabbit_binding, remove, '_')),
+    %% A binding that cannot be removed is logged; the phase goes on.
+    ok = meck:expect(rabbit_binding, remove, 2, {error, binding_not_found}),
+    ok = rqm_unsafe:unbind_phase_source(unsafe, phase_two, Bindings, Tmp).
 
 clear_earlier_version_fix_tables() ->
     {atomic, ok} = mnesia:clear_table(queue_migration),

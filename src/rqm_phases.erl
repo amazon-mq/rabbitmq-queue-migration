@@ -156,6 +156,7 @@ migrate(
 
     Bindings = rabbit_binding:list_for_destination(Resource),
     ok = copy_bindings(Bindings, Resource, NewResource),
+    ok = rqm_unsafe:unbind_phase_source(Mode, Phase, Bindings, Resource),
 
     ok = migrate_queue_messages(FinalResource, Q, NewQ, Phase, Opts),
 
