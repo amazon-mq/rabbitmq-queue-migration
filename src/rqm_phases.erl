@@ -25,6 +25,7 @@
 
 %% Shared with rqm_unsafe.
 -export([
+    copy_bindings/3,
     declare_quorum_queue/2,
     delete_source_queue/2,
     filter_default_bindings/2,
@@ -33,8 +34,7 @@
 
 -ifdef(TEST).
 -export([
-    wait_for_shovel_completion/7,
-    copy_bindings/3
+    wait_for_shovel_completion/7
 ]).
 -endif.
 
@@ -65,7 +65,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
     ok = delete_source_queue(ClassicQ, Resource),
 
     % Create the final quorum queue (no name conflict now)
-    NewQ = declare_final_queue(Mode, FinalResource, NewArgs),
+    NewQ = declare_final_queue(Mode, FinalResource, NewArgs, Bindings),
 
     % Add bindings to the new quorum queue
     ok = copy_bindings(Bindings, Resource, FinalResource),
@@ -78,7 +78,7 @@ migrate_empty_queue_fast_path(ClassicQ, Resource, _Status, #migration_opts{
 
 %% In the fast path, unsafe mode's clients can have declared the name again
 %% since the source was deleted (#561).
-declare_final_queue(safe, FinalResource, NewArgs) ->
+declare_final_queue(safe, FinalResource, NewArgs, _Bindings) ->
     case declare_quorum_queue(FinalResource, NewArgs) of
         {new, Queue} ->
             ?LOG_DEBUG("rqm: created final quorum ~ts", [rabbit_misc:rs(FinalResource)]),
@@ -87,9 +87,8 @@ declare_final_queue(safe, FinalResource, NewArgs) ->
             ?LOG_DEBUG("rqm: using existing quorum ~ts", [rabbit_misc:rs(FinalResource)]),
             Queue
     end;
-declare_final_queue(unsafe, FinalResource, NewArgs) ->
-    {_, Queue} = rqm_unsafe:declare_destination(FinalResource, NewArgs),
-    Queue.
+declare_final_queue(unsafe, FinalResource, NewArgs, Bindings) ->
+    rqm_unsafe:declare_final_queue(FinalResource, NewArgs, Bindings).
 
 migrate_with_messages(ClassicQ, Resource, Status, #migration_opts{} = Opts) ->
     ?LOG_DEBUG(

@@ -283,7 +283,9 @@ skip_reason(interrupted) -> interrupted;
 skip_reason(rollback_pending) -> migration_failed;
 skip_reason(migration_stopped) -> migration_failed.
 
-do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId} = Opts0) ->
+do_migration_work(
+    ClassicQ, Resource, #migration_opts{migration_id = MigrationId, migration_mode = Mode} = Opts0
+) ->
     %% The queue's one time budget: the worker waits this long for the child,
     %% and the child's shovel waits take what is left of it (#181).
     Opts = Opts0#migration_opts{
@@ -349,23 +351,16 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             % can take minutes.
             TimedOut = fail_timed_out_queue(Resource, MigrationId, Status),
             ok = clear_migration_shovels(Resource),
-            ok = tidy_failed_queue(Opts, Resource),
+            ok = rqm_unsafe:tidy_failed_queue(Mode, Resource, MigrationId),
             TimedOut;
         {error, QueueResource, ErrorDetails} ->
             ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]),
-            ok = tidy_failed_queue(Opts, Resource),
+            ok = rqm_unsafe:tidy_failed_queue(Mode, Resource, MigrationId),
             Result;
         {aborted, QueueResource, Reason} ->
             ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
             Result
     end.
-
-%% In unsafe mode a failed queue's temporary queue stops taking copies of its
-%% messages (#561). Its shovels are already cleared.
-tidy_failed_queue(#migration_opts{migration_mode = safe}, _Resource) ->
-    ok;
-tidy_failed_queue(#migration_opts{migration_mode = unsafe, migration_id = MigrationId}, Resource) ->
-    rqm_unsafe:tidy_failed_queue(Resource, MigrationId).
 
 %% The child that migrates a queue. It reports exactly one result to the
 %% worker, Parent, unless the worker kills it first.

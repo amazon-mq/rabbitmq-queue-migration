@@ -22,7 +22,7 @@
 -endif.
 
 %% General queue operations
--export([get_message_count/1, get_message_count/2, classic_queue_info/3]).
+-export([get_message_count/1, get_message_count/2, strict_message_count/2, classic_queue_info/3]).
 
 %% Migration record operations
 -export([
@@ -122,6 +122,26 @@ get_message_count(Resource, Timeout) when is_record(Resource, resource) ->
             ?LOG_DEBUG("rqm: ~tp NOT FOUND", [?FUNCTION_NAME]),
             {ok, 0}
     end.
+
+%% @doc A queue's message count, read from the queue under the name now, for
+%% unsafe mode, where no count verification catches a wrong read (#561). Raises
+%% {message_count_unavailable, QName, Reason}, rather than read 0, when the
+%% queue is gone or does not answer within Timeout.
+-spec strict_message_count(rabbit_types:r(queue), timeout()) -> {ok, non_neg_integer()}.
+strict_message_count(QName, Timeout) ->
+    strict_count(rabbit_amqqueue:lookup(QName), QName, Timeout).
+
+strict_count({ok, Q}, QName, Timeout) when ?amqqueue_is_classic(Q) ->
+    classic_count(classic_queue_info(Q, [messages], Timeout), QName);
+strict_count({ok, Q}, _QName, Timeout) when ?amqqueue_is_quorum(Q) ->
+    get_message_count(Q, Timeout);
+strict_count({error, not_found}, QName, _Timeout) ->
+    erlang:error({message_count_unavailable, QName, not_found}).
+
+classic_count([{messages, Count}], _QName) ->
+    {ok, Count};
+classic_count(Unexpected, QName) ->
+    erlang:error({message_count_unavailable, QName, Unexpected}).
 
 %% Counts the messages a shovel can move: ready, and checked out but not yet
 %% settled, such as those a shovel has taken and not acknowledged (#322).
@@ -411,7 +431,16 @@ update_migration_rollback_pending(unsafe, MigrationId, Error) ->
 -spec update_migration_queue_failed(term(), term()) ->
     {ok, #queue_migration{}} | {error, not_found}.
 update_migration_queue_failed(MigrationId, Error) ->
-    update_migration(MigrationId, fun(M) -> keep_first_error(M, Error) end).
+    update_migration(MigrationId, fun(M) -> failed_again(keep_first_error(M, Error)) end).
+
+%% A queue that fails after its migration was marked rollback_skipped, as on
+%% a node that was still migrating when the coordinator ended the migration,
+%% makes it failed again, so that it blocks later starts until it is looked at
+%% and marked again (#561).
+failed_again(#queue_migration{status = rollback_skipped} = M) ->
+    M#queue_migration{status = failed};
+failed_again(#queue_migration{} = M) ->
+    M.
 
 keep_first_error(#queue_migration{error = undefined} = M, Error) ->
     M#queue_migration{error = Error};

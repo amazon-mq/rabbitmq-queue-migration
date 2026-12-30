@@ -441,6 +441,8 @@ fail_lost_node({MigrationId, QueueCountGatherer, Gatherer}, Nodes, Node, Reason,
     LostNodes = lists:usort([Node | [N || N <- Nodes, not lists:member(N, Connected)]]),
     Failed = mark_lost_node_queues(MigrationId, LostNodes, NodeQueues),
     lists:foreach(fun rqm_worker:clear_migration_shovels/1, Failed),
+    Mode = rqm_db:migration_mode(MigrationId),
+    lists:foreach(fun(Q) -> ok = rqm_unsafe:tidy_failed_queue(Mode, Q, MigrationId) end, Failed),
     error(Error).
 
 %% Marks failed each unfinished queue of the migration that is a lost node's,

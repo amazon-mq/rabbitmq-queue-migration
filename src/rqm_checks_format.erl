@@ -292,7 +292,8 @@ format_unsafe_failed_error(Migrations) ->
     rqm_util:unicode_format(
         "~b earlier unsafe migration(s) failed: ~ts. A queue that failed can have messages "
         "both in it and in its temporary queue, named tmp_<timestamp>_<queue>, whose bindings "
-        "were removed. Before starting another migration, check each one's failed queues, "
+        "were moved to the queue under its name, if there is one. Before starting another "
+        "migration, wait for each one's queues to stop changing, check its failed queues, "
         "then mark it rollback_skipped.",
         [length(Migrations), migration_names(Migrations)]
     ).

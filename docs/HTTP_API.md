@@ -1107,13 +1107,13 @@ An earlier migration's record is still `in_progress`, or `interrupted` without a
 ```json
 {
   "error": "bad_request",
-  "reason": "1 earlier unsafe migration(s) failed: / (2025-12-21 10:30:00) on rabbit@node1 (id g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE). A queue that failed can have messages both in it and in its temporary queue, named tmp_<timestamp>_<queue>, whose bindings were removed. Before starting another migration, check each one's failed queues, then mark it rollback_skipped.",
+  "reason": "1 earlier unsafe migration(s) failed: / (2025-12-21 10:30:00) on rabbit@node1 (id g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE). A queue that failed can have messages both in it and in its temporary queue, named tmp_<timestamp>_<queue>, whose bindings were moved to the queue under its name, if there is one. Before starting another migration, wait for each one's queues to stop changing, check its failed queues, then mark it rollback_skipped.",
   "unsafe_failed_migration_ids": ["g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE"]
 }
 ```
-An earlier migration started with `"mode": "unsafe"` failed with a queue failed or unfinished. Such a queue's messages can be split between the queue and its temporary queue, which is kept, without its bindings, so that no message is deleted. This is reported only when no migration is `rollback_pending`, and `/check` reports it as its `no_rollback_pending` check.
+An earlier migration started with `"mode": "unsafe"` failed with a queue failed or unfinished. Such a queue's messages can be split between the queue and its temporary queue, which is kept so that no message is deleted. Its bindings are moved to the queue under the queue's name, if there is one, so that the temporary queue stops taking new messages; if there is none, it keeps them. This is reported only when no migration is `rollback_pending`, and `/check` reports it as its `no_rollback_pending` check.
 
-**Action:** For each migration listed, look at its failed queues in `GET /api/queue-migration/status/:migration_id`. Move or consume what is left in each temporary queue, and delete it. Then mark the migration `rollback_skipped` (the management UI shows a button on its details page). An unsafe migration took no snapshots, so `rollback_completed` is refused with `409 Conflict`.
+**Action:** For each migration listed, look at its failed queues in `GET /api/queue-migration/status/:migration_id`. Move or consume what is left in each temporary queue, and delete it. Then mark the migration `rollback_skipped` (the management UI shows a button on its details page). A queue that fails after the mark, on a node still migrating when the migration ended, makes the migration `failed` again, so wait for its queues to stop changing first. An unsafe migration took no snapshots, so `rollback_completed` is refused with `409 Conflict`.
 
 **Earlier Migration Work Still Going On:**
 ```json

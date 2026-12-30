@@ -82,8 +82,10 @@ SPDX-License-Identifier: Apache-2.0
       <% if (rqmUnsafeFailed) { %>
       This unsafe migration failed, and took no snapshots, so it cannot be rolled back. A queue
       that failed can have messages both in it and in its temporary queue
-      (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>), whose bindings were removed. No other
-      migration can start until this one is marked: check each failed queue, recover any messages
+      (<code>tmp_&lt;timestamp&gt;_&lt;queue name&gt;</code>), whose bindings were moved to the queue
+      under its name, if there is one. No other
+      migration can start until this one is marked: wait for its queues to stop changing, check each
+      failed queue, recover any messages
       left in its temporary queue by hand, then keep the cluster as it is.
       <% } else if (rqmEarlierVersion) { %>
       An earlier plugin version left this migration unfinished, and this version marked it failed

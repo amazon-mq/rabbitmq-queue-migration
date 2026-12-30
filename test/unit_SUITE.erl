@@ -42,6 +42,9 @@
     unsafe_failed_migration_is_skipped_not_completed_test/1,
     unsafe_phase_rules_test/1,
     unsafe_lost_coordinator_refuses_work_test/1,
+    unsafe_strict_message_count_test/1,
+    unsafe_declare_keeps_client_queue_test/1,
+    unsafe_failed_queue_bindings_moved_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
@@ -72,6 +75,7 @@
     lost_node_queues_from_its_report_test/1,
     lost_node_queues_without_its_report_test/1,
     lost_node_fails_migration_test/1,
+    unsafe_lost_node_tidies_failed_queues_test/1,
     watch_reports_exited_pool_test/1,
     watch_reports_failed_dispatch_test/1,
     watch_ignores_finished_dispatch_test/1,
@@ -662,6 +666,7 @@ groups() ->
             lost_node_queues_from_its_report_test,
             lost_node_queues_without_its_report_test,
             lost_node_fails_migration_test,
+            unsafe_lost_node_tidies_failed_queues_test,
             watch_reports_exited_pool_test,
             watch_reports_failed_dispatch_test,
             watch_ignores_finished_dispatch_test,
@@ -1194,7 +1199,10 @@ groups() ->
             unsafe_queue_failure_keeps_status_test,
             unsafe_failed_migration_is_skipped_not_completed_test,
             unsafe_phase_rules_test,
-            unsafe_lost_coordinator_refuses_work_test
+            unsafe_lost_coordinator_refuses_work_test,
+            unsafe_strict_message_count_test,
+            unsafe_declare_keeps_client_queue_test,
+            unsafe_failed_queue_bindings_moved_test
         ]},
         {earlier_version_fix, [], [
             earlier_version_fix_fresh_install_test,
@@ -10670,7 +10678,8 @@ queue_statuses(Statuses) ->
     ok = meck:expect(rqm_db, update_migration_failed, fun(_, Error) ->
         Self ! {migration_failed, Error},
         {ok, #queue_migration{}}
-    end).
+    end),
+    ok = meck:expect(rqm_db, migration_mode, 1, safe).
 
 failed_queues() ->
     receive
@@ -10791,6 +10800,24 @@ lost_node_fails_migration_test(_Config) ->
     ),
     ?assertNot(is_process_alive(QCG)),
     ?assertNot(is_process_alive(G)).
+
+%% In unsafe mode the lost node's failed queues have their temporary queues
+%% tidied too, as the worker does for a queue that fails (#561).
+unsafe_lost_node_tidies_failed_queues_test(_Config) ->
+    queue_statuses([{<<"b1">>, in_progress}]),
+    ok = meck:expect(rqm_db, migration_mode, 1, unsafe),
+    mock_shovel_clear(),
+    ok = meck:new(rqm_unsafe, [passthrough, no_link]),
+    ok = meck:expect(rqm_unsafe, tidy_failed_queue, 3, ok),
+    {ok, QCG} = rqm_gatherer:start_link(),
+    {ok, G} = rqm_gatherer:start_link(),
+    ?assertError(
+        {node_lost, b, {node_down, b}},
+        rqm_coordinator:fail_lost_node(
+            {migration_id(1), QCG, G}, [node()], b, {node_down, b}, #{b => [queue(<<"b1">>)]}
+        )
+    ),
+    ?assert(meck:called(rqm_unsafe, tidy_failed_queue, [unsafe, queue(<<"b1">>), migration_id(1)])).
 
 %% Every node of the migration that is down when it fails is lost, not only
 %% the first one seen.
@@ -12033,6 +12060,11 @@ unsafe_failed_migration_is_skipped_not_completed_test(_Config) ->
     ?assertMatch({ok, changed, _}, rqm_rollback:end_rollback(Unsafe, rollback_skipped)),
     ?assertEqual(rollback_skipped, migration_status(Unsafe)),
     ?assertEqual([], rqm_db:get_unresolved_unsafe_migrations()),
+    %% A queue that fails after the mark, on a node still migrating, makes the
+    %% migration failed again, and unresolved.
+    {ok, _} = rqm_db:update_migration_queue_failed(Unsafe, <<"late">>),
+    ?assertEqual(failed, migration_status(Unsafe)),
+    ?assertMatch([#queue_migration{id = Unsafe}], rqm_db:get_unresolved_unsafe_migrations()),
     %% A safe failed migration is finished.
     ?assertMatch(
         {error, {conflict, failed, not_allowed}}, rqm_rollback:end_rollback(Safe, rollback_skipped)
@@ -12048,6 +12080,9 @@ unsafe_phase_rules_test(_Config) ->
     ?assertEqual(go_on, rqm_unsafe:phase_verdict(out_of_time, 10, true)),
     ?assertEqual(fail, rqm_unsafe:phase_verdict(stalled, 10, false)),
     ?assertEqual(fail, rqm_unsafe:phase_verdict(out_of_time, 10, false)),
+    %% A shovel parameter cleared by something else, such as the coordinator
+    %% for a lost node's queue, never lets the phase go on.
+    ?assertEqual(fail, rqm_unsafe:phase_verdict(stopped, 0, true)),
     %% The stall timer restarts on progress and while paused.
     ?assertEqual(5, rqm_unsafe:progress_at(true, false, 5, 1)),
     ?assertEqual(5, rqm_unsafe:progress_at(false, true, 5, 1)),
@@ -12095,6 +12130,93 @@ unsafe_lost_coordinator_refuses_work_test(_Config) ->
     ok = assert_not_resumed(),
     ok = stop_coordinator(Ended),
     ok = stop_listener_guard(Guard).
+
+%% Unsafe mode verifies no counts, so a count that cannot be read raises
+%% rather than read 0, which would delete a source that holds messages.
+unsafe_strict_message_count_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Gone = rabbit_misc:r(<<"/">>, queue, <<"gone">>),
+    Q = amqqueue:new(Resource, self(), true, false, none, [], <<"/">>, #{}),
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, fun
+        (R) when R =:= Gone -> {error, not_found};
+        (R) when R =:= Resource -> {ok, Q}
+    end),
+    ok = meck:new(delegate, [passthrough, no_link]),
+    ok = meck:expect(
+        delegate, invoke, 2, meck:seq([{ok, [{messages, 7}]}, {ok, []}, {error, nodedown}])
+    ),
+    ?assertEqual({ok, 7}, rqm_db:strict_message_count(Resource, 100)),
+    ?assertError(
+        {message_count_unavailable, Resource, []}, rqm_db:strict_message_count(Resource, 100)
+    ),
+    ?assertError(
+        {message_count_unavailable, Resource, []}, rqm_db:strict_message_count(Resource, 100)
+    ),
+    ?assertError(
+        {message_count_unavailable, Gone, not_found}, rqm_db:strict_message_count(Gone, 100)
+    ).
+
+%% A classic queue a client keeps declaring under the name is deleted twice,
+%% then kept, and the queue fails. An empty queue's bindings, whose source is
+%% already deleted, are then added to that queue.
+unsafe_declare_keeps_client_queue_test(_Config) ->
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Classic = amqqueue:new(Resource, self(), true, false, none, [], <<"/">>, #{}),
+    Quorum = amqqueue:new(
+        Resource, self(), true, false, none, [], <<"/">>, #{}, rabbit_quorum_queue
+    ),
+    Binding = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"x">>), key = <<"k">>, destination = Resource
+    },
+    ok = meck:new(rqm_phases, [passthrough, no_link]),
+    ok = meck:expect(rqm_phases, declare_quorum_queue, 2, {existing, Classic}),
+    ok = meck:expect(rqm_phases, delete_source_queue, 2, ok),
+    ok = meck:expect(rqm_phases, copy_bindings, 3, ok),
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {ok, Classic}),
+    ?assertError(
+        {destination_name_taken, Resource},
+        rqm_unsafe:declare_final_queue(Resource, [], [Binding])
+    ),
+    ?assertEqual(2, meck:num_calls(rqm_phases, delete_source_queue, '_')),
+    ?assert(meck:called(rqm_phases, copy_bindings, [[Binding], Resource, Resource])),
+    %% A quorum queue under the name is used.
+    ok = meck:expect(rqm_phases, declare_quorum_queue, 2, {existing, Quorum}),
+    ?assertEqual({existing, Quorum}, rqm_unsafe:declare_destination(Resource, [])).
+
+%% A failed queue's temporary queue hands its bindings to the queue under the
+%% name, if there is one, and keeps them otherwise. A safe migration does
+%% nothing.
+unsafe_failed_queue_bindings_moved_test(_Config) ->
+    MigrationId = {1700000000000, node()},
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    Tmp = Resource#resource{name = rqm_queue_naming:add_temp_prefix(<<"q">>, MigrationId)},
+    Bound = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"x">>), key = <<"k">>, destination = Tmp
+    },
+    Default = #binding{
+        source = rabbit_misc:r(<<"/">>, exchange, <<"">>),
+        key = Tmp#resource.name,
+        destination = Tmp
+    },
+    ok = meck:new(rabbit_binding, [passthrough, no_link]),
+    ok = meck:expect(rabbit_binding, list_for_destination, 1, [Default, Bound]),
+    ok = meck:expect(rabbit_binding, remove, 2, ok),
+    ok = meck:new(rqm_phases, [passthrough, no_link]),
+    ok = meck:expect(rqm_phases, copy_bindings, 3, ok),
+    ok = meck:new(rabbit_amqqueue, [passthrough, no_link]),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {ok, queue}),
+    ok = rqm_unsafe:tidy_failed_queue(safe, Resource, MigrationId),
+    ?assertEqual(0, meck:num_calls(rabbit_binding, list_for_destination, '_')),
+    ok = rqm_unsafe:tidy_failed_queue(unsafe, Resource, MigrationId),
+    ?assert(meck:called(rqm_phases, copy_bindings, [[Default, Bound], Tmp, Resource])),
+    ?assert(meck:called(rabbit_binding, remove, [Bound, '_'])),
+    ?assertEqual(1, meck:num_calls(rabbit_binding, remove, '_')),
+    ok = meck:reset(rabbit_binding),
+    ok = meck:expect(rabbit_amqqueue, lookup, 1, {error, not_found}),
+    ok = rqm_unsafe:tidy_failed_queue(unsafe, Resource, MigrationId),
+    ?assertEqual(0, meck:num_calls(rabbit_binding, remove, '_')).
 
 clear_earlier_version_fix_tables() ->
     {atomic, ok} = mnesia:clear_table(queue_migration),

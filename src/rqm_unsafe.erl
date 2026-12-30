@@ -20,9 +20,10 @@
 
 -export([
     declare_destination/2,
+    declare_final_queue/3,
     move_messages/5,
     phase_one_deadline/1,
-    tidy_failed_queue/2
+    tidy_failed_queue/3
 ]).
 
 -ifdef(TEST).
@@ -46,6 +47,9 @@
 -endif.
 -define(POLL_INTERVAL_MS, 1000).
 -define(STATUS_TIMEOUT_MS, 5000).
+%% The bound on the count read that sets a phase's shovel, as the worker's own
+%% read before it starts a queue.
+-define(COUNT_TIMEOUT_MS, 30000).
 %% The shovel connects with the direct client's dummy user.
 -define(SHOVEL_USERNAME, <<"none">>).
 
@@ -73,14 +77,13 @@
 %% is used. A classic queue under the name was recreated by a client, as
 %% clients that redeclare their queue when their consumer is cancelled do,
 %% between the deletion of the old queue and this declaration: it is deleted,
-%% with any message in it, and the declaration tried again.
+%% with any message in it, and the declaration tried again. The last one found
+%% is kept, and the queue fails, so that a queue is left under the name.
 -spec declare_destination(rabbit_types:r(queue), rabbit_framing:amqp_table()) ->
     {new | existing, amqqueue:amqqueue()}.
 declare_destination(Resource, Args) ->
     declare_destination(Resource, Args, ?DECLARE_ATTEMPTS).
 
-declare_destination(Resource, _Args, 0) ->
-    error({destination_name_taken, Resource});
 declare_destination(Resource, Args, AttemptsLeft) ->
     Declared = rqm_phases:declare_quorum_queue(Resource, Args),
     declared(Declared, Resource, Args, AttemptsLeft).
@@ -92,6 +95,8 @@ declared({existing, Q}, Resource, Args, AttemptsLeft) ->
 
 existing(rabbit_quorum_queue, Q, _Resource, _Args, _AttemptsLeft) ->
     {existing, Q};
+existing(rabbit_classic_queue, _Q, Resource, _Args, 1) ->
+    error({destination_name_taken, Resource});
 existing(rabbit_classic_queue, Q, Resource, Args, AttemptsLeft) ->
     ?LOG_WARNING(
         "rqm: ~ts was declared again as a classic queue during its migration; "
@@ -102,6 +107,26 @@ existing(rabbit_classic_queue, Q, Resource, Args, AttemptsLeft) ->
     declare_destination(Resource, Args, AttemptsLeft - 1);
 existing(Type, _Q, Resource, _Args, _AttemptsLeft) ->
     error({destination_name_taken, Resource, Type}).
+
+%% @doc Declares the final queue of an empty queue, whose source, and with it
+%% its bindings, is already deleted. If the declaration fails, the bindings
+%% are added to the queue a client left under the name, so that messages
+%% routed to the queue still reach it.
+-spec declare_final_queue(rabbit_types:r(queue), rabbit_framing:amqp_table(), [#binding{}]) ->
+    amqqueue:amqqueue().
+declare_final_queue(Resource, Args, Bindings) ->
+    try declare_destination(Resource, Args) of
+        {_, Q} -> Q
+    catch
+        error:Reason:Stack ->
+            ok = kept_bindings(rehome_bindings(Bindings, Resource, Resource), Resource),
+            erlang:raise(error, Reason, Stack)
+    end.
+
+kept_bindings(ok, _Resource) ->
+    ok;
+kept_bindings(no_queue, Resource) ->
+    ?LOG_WARNING("rqm: no queue is named ~ts, so its bindings are lost", [rabbit_misc:rs(Resource)]).
 
 %% @doc The deadline of a queue's first phase: half of what is left of its
 %% time budget, so that the second phase always has the other half.
@@ -124,9 +149,9 @@ phase_one_deadline(#migration_opts{queue_deadline = QueueDeadline}) when
     #migration_opts{}
 ) -> ok.
 move_messages(FinalResource, OldQ, NewQ, Phase, #migration_opts{} = Opts) ->
-    %% Read with the plugin's own count, which raises rather than read 0 when
-    %% the queue does not answer.
-    {ok, Count} = rqm_db:get_message_count(OldQ),
+    %% A count read as 0 would delete a source that holds messages, so the read
+    %% raises rather than read 0 when the queue does not answer.
+    {ok, Count} = rqm_db:strict_message_count(amqqueue:get_name(OldQ), ?COUNT_TIMEOUT_MS),
     move_count(Count, FinalResource, OldQ, NewQ, Phase, Opts).
 
 move_count(0, FinalResource, OldQ, _NewQ, _Phase, _Opts) ->
@@ -185,9 +210,12 @@ phase_end(fail, Why, #wait{source = Source, last_source = Left, destination_high
 %% that moved its count has finished. A phase that stalled or ran out of time
 %% goes on if its source is empty, or a client was seen, which accounts for
 %% what is left (loss accepted). Otherwise nothing a client did explains it,
-%% and the queue fails, keeping its source.
--spec phase_verdict(finished | stalled | out_of_time, non_neg_integer(), boolean()) ->
+%% and the queue fails, keeping its source. A phase whose shovel parameter was
+%% cleared by something else, as the coordinator does for a lost node's
+%% queues, has stopped, and fails too.
+-spec phase_verdict(finished | stalled | out_of_time | stopped, non_neg_integer(), boolean()) ->
     go_on | fail.
+phase_verdict(stopped, _Left, _ClientSeen) -> fail;
 phase_verdict(finished, _Left, _ClientSeen) -> go_on;
 phase_verdict(_Why, 0, _ClientSeen) -> go_on;
 phase_verdict(_Why, _Left, true) -> go_on;
@@ -199,9 +227,9 @@ wait(#wait{} = Wait0) ->
 
 %% @doc The next step of a phase's wait at monotonic time Now.
 -spec next_wait(boolean(), integer(), #wait{}) ->
-    {finished | stalled | out_of_time, #wait{}}.
+    {finished | stalled | out_of_time | stopped, #wait{}}.
 next_wait(true, _Now, Wait) ->
-    {finished, Wait};
+    {still_in_progress(Wait), Wait};
 next_wait(false, Now, #wait{deadline = Deadline} = Wait) when Now >= Deadline ->
     {out_of_time, Wait};
 next_wait(false, Now, #wait{} = Wait0) ->
@@ -256,7 +284,7 @@ observe_consumers(true, Wait) -> Wait#wait{client_seen = true};
 observe_consumers(false, Wait) -> Wait.
 
 count(Resource) ->
-    try rqm_db:get_message_count(Resource) of
+    try rqm_db:strict_message_count(Resource, ?STATUS_TIMEOUT_MS) of
         {ok, Count} -> Count
     catch
         error:{message_count_unavailable, _, _} -> unknown
@@ -305,45 +333,74 @@ alarm_active() ->
         _:_ -> false
     end.
 
-%% Only the shovel clears its own parameter, once it has moved its count, until
-%% the phase cleans it up.
+%% The shovel clears its own parameter once it has moved its count; so does
+%% the coordinator for a lost node's queues, which it marks failed first.
 shovel_finished(#wait{vhost = VHost, shovel = ShovelName}) ->
     rqm_shovel:parameter_gone(VHost, ShovelName).
+
+still_in_progress(#wait{final = FinalResource, opts = #migration_opts{migration_id = Id}}) ->
+    queue_status_finished(rqm_db:get_queue_status(FinalResource, Id)).
+
+queue_status_finished({ok, #queue_migration_status{status = in_progress}}) -> finished;
+queue_status_finished({ok, #queue_migration_status{}}) -> stopped;
+queue_status_finished({error, not_found}) -> stopped.
 
 update_progress(#wait{final = FinalResource, destination_queue = NewQ, opts = Opts}) ->
     rqm_phases:update_queue_status_progress(FinalResource, NewQ, Opts).
 
-%% @doc After a queue failed in unsafe mode, removes the bindings of its
-%% temporary queue, if it has one, so that it stops taking a copy of every
-%% message routed to the queue with nothing to consume it. The temporary
-%% queue and its messages are kept for the operator. Logs the failure for
-%% alarms. Never raises.
--spec tidy_failed_queue(rabbit_types:r(queue), term()) -> ok.
-tidy_failed_queue(#resource{name = Name} = Resource, MigrationId) ->
+%% @doc After a queue failed in unsafe mode, moves the bindings of its
+%% temporary queue, if it has one, to the queue under the queue's name, if
+%% there is one, so that the temporary queue stops taking a copy of every
+%% message routed to the queue with nothing to consume it, and those messages
+%% still reach a queue. With no queue under the name, the temporary queue
+%% keeps them. The temporary queue and its messages are kept for the
+%% operator. Logs the failure for alarms. Nothing for a safe migration. Never
+%% raises.
+-spec tidy_failed_queue(migration_mode(), rabbit_types:r(queue), term()) -> ok.
+tidy_failed_queue(safe, _Resource, _MigrationId) ->
+    ok;
+tidy_failed_queue(unsafe, #resource{name = Name} = Resource, MigrationId) ->
     ?LOG_ERROR("rqm: unsafe queue failed | migration_id ~s | queue ~ts", [
         rqm_util:format_migration_id(MigrationId), rabbit_misc:rs(Resource)
     ]),
-    TmpName = rqm_queue_naming:add_temp_prefix(Name, MigrationId),
-    Tmp = Resource#resource{name = TmpName},
+    Tmp = Resource#resource{name = rqm_queue_naming:add_temp_prefix(Name, MigrationId)},
     try
-        unbind(rabbit_binding:list_for_destination(Tmp), Tmp)
+        move_bindings(rabbit_binding:list_for_destination(Tmp), Tmp, Resource)
     catch
         Class:Reason ->
-            ?LOG_ERROR("rqm: could not unbind ~ts: ~tp:~tp", [rabbit_misc:rs(Tmp), Class, Reason])
+            ?LOG_ERROR("rqm: could not move the bindings of ~ts: ~tp:~tp", [
+                rabbit_misc:rs(Tmp), Class, Reason
+            ])
     end.
 
-unbind(Bindings, #resource{name = TmpName} = Tmp) ->
+move_bindings(Bindings, Tmp, Resource) ->
+    moved(rehome_bindings(Bindings, Tmp, Resource), Bindings, Tmp, Resource).
+
+moved(ok, Bindings, #resource{name = TmpName} = Tmp, Resource) ->
     Removable = rqm_phases:filter_default_bindings(Bindings, TmpName),
     Results = [rabbit_binding:remove(B, ?RQM_ACTING_USER) || B <- Removable],
-    log_unbound(length(Removable), [R || R <- Results, R =/= ok], Tmp).
+    log_moved(length(Removable), [R || R <- Results, R =/= ok], Tmp, Resource);
+moved(no_queue, _Bindings, Tmp, Resource) ->
+    ?LOG_WARNING("rqm: no queue is named ~ts, so ~ts keeps its bindings", [
+        rabbit_misc:rs(Resource), rabbit_misc:rs(Tmp)
+    ]).
 
-log_unbound(0, [], _Tmp) ->
+%% Adds Bindings, of queue From, to the queue named Resource, if there is one.
+rehome_bindings(Bindings, From, Resource) ->
+    rehome(rabbit_amqqueue:lookup(Resource), Bindings, From, Resource).
+
+rehome({ok, _Q}, Bindings, From, Resource) ->
+    rqm_phases:copy_bindings(Bindings, From, Resource);
+rehome({error, not_found}, _Bindings, _From, _Resource) ->
+    no_queue.
+
+log_moved(0, [], _Tmp, _Resource) ->
     ok;
-log_unbound(Count, [], Tmp) ->
-    ?LOG_WARNING("rqm: removed ~b binding(s) of ~ts, which keeps its messages", [
-        Count, rabbit_misc:rs(Tmp)
+log_moved(Count, [], Tmp, Resource) ->
+    ?LOG_WARNING("rqm: moved ~b binding(s) of ~ts, which keeps its messages, to ~ts", [
+        Count, rabbit_misc:rs(Tmp), rabbit_misc:rs(Resource)
     ]);
-log_unbound(_Count, Failed, Tmp) ->
+log_moved(_Count, Failed, Tmp, _Resource) ->
     ?LOG_ERROR("rqm: could not remove ~b binding(s) of ~ts: ~tp", [
         length(Failed), rabbit_misc:rs(Tmp), Failed
     ]).

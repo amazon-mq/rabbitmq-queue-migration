@@ -568,15 +568,16 @@ A node lost after its own queues had finished still fails the migration. This is
 
 **What the plugin does:**
 
-- It keeps the queue's source, so no message is deleted. If the first phase failed, the source is the classic queue; if the second failed, it is the temporary queue, and the quorum queue under the original name exists too.
-- It keeps the temporary queue, `tmp_<timestamp>_<queue>`, with the messages already moved to it, and removes its bindings so that no new messages reach it.
+- It keeps the queue's source, so no message is deleted. If the first phase failed, the source is the classic queue; if the second failed, it is the temporary queue, and a queue under the original name may exist too, quorum or one a client declared.
+- It keeps the temporary queue, `tmp_<timestamp>_<queue>`, with the messages already moved to it. It moves its bindings to the queue under the original name, if there is one, so that new messages reach that queue instead; if there is none, the temporary queue keeps them.
 - It ends the migration `failed`, never `rollback_pending`. It took no snapshots, so it cannot be rolled back.
 
 **What to do:**
 
-1. For each failed queue in `GET /api/queue-migration/status/:migration_id`, look at the queue under its original name and at its `tmp_` queue: their types and message counts.
-2. Move or consume the messages left in the `tmp_` queue (for example with a shovel to the queue under the original name), then delete it. If the queue under the original name is still classic, it can be migrated again once the migration is marked.
-3. Mark the migration `rollback_skipped`: `POST /api/queue-migration/status/:migration_id` with `{"status": "rollback_skipped"}`, or the button on its details page in the management UI. `rollback_completed` is refused with `409 Conflict`.
+1. Wait until the migration's queues stop changing: a node still migrating when the migration ended can finish or fail a queue later. A queue that fails after the migration is marked makes it `failed` again.
+2. For each failed queue in `GET /api/queue-migration/status/:migration_id`, look at the queue under its original name and at its `tmp_` queue: their types and message counts.
+3. Move or consume the messages left in the `tmp_` queue (for example with a shovel to the queue under the original name), then delete it. If the queue under the original name is still classic, it can be migrated again once the migration is marked.
+4. Mark the migration `rollback_skipped`: `POST /api/queue-migration/status/:migration_id` with `{"status": "rollback_skipped"}`, or the button on its details page in the management UI. `rollback_completed` is refused with `409 Conflict`.
 
 ---
 
