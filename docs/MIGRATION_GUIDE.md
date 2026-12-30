@@ -9,6 +9,7 @@ This guide explains how the RabbitMQ Queue Migration Plugin works, including the
 1. [Pre-Migration Validation](#pre-migration-validation)
 2. [Two-Phase Migration Process](#two-phase-migration-process)
 3. [Connection Handling](#connection-handling-during-migration)
+   - [Unsafe mode](#unsafe-mode)
 4. [Queue Eligibility](#queue-eligibility)
 5. [Automatic Argument Conversion](#automatic-argument-conversion)
 6. [Policy Applicability After Migration](#policy-applicability-after-migration)
@@ -101,6 +102,18 @@ The management HTTP API, and tools built on it, keep working during a migration,
 - **Shovels and federation links** that connect inside the broker rather than through a listener are not stopped by the migration. That includes existing ones, so they can keep moving messages into or out of the migrating queues.
 
 Until the migration finishes, do not declare, delete, purge, get from, publish to, or change bindings on queues in the migrating vhost through the HTTP API. Pause any automation that does, and stop shovels and federation links that use those queues.
+
+### Unsafe mode
+
+A migration started with `"mode": "unsafe"` (see [HTTP_API.md](HTTP_API.md#start-migration)) keeps every listener open and every client connected, and so needs no maintenance window. In exchange, **it accepts message loss.** It loses no messages only if the publishers and consumers of the queues being migrated are stopped before it starts; coordinating them is left to the application's owners. While clients keep running, the cautions above apply to them too: a message published while a queue's name has no queue is not routed, one published to a queue just before it is deleted is lost, and a consumer's unacknowledged messages on a deleted queue are lost.
+
+An unsafe migration differs from a safe one in these ways:
+
+- It suspends no listeners and closes no connections.
+- It takes no snapshots, so it can never be rolled back: the snapshot checks are reported `not_applicable`.
+- It verifies no message counts, and `tolerance` cannot be given with it. Each phase's shovel moves as many messages as its source holds when it starts, then deletes itself. A phase whose shovel stops making progress, or that runs out of time, goes on to delete its source if the source is empty, or if a client was seen publishing to it or consuming from it, which accounts for what is left. Otherwise the queue fails and its source is kept.
+- If a client declares the queue's name again while it migrates, as a quorum queue the migration uses that queue; as a classic queue the migration deletes it and declares the quorum queue.
+- A failed queue does not stop the migration. Its temporary queue, `tmp_<timestamp>_<queue>`, is kept with any messages it holds, and its bindings are removed so that no new messages reach it. The migration ends `failed`, never `rollback_pending`, and no other migration can start until it is marked `rollback_skipped`, after you have checked each failed queue and its temporary queue. See [Unsafe Migration Failed](TROUBLESHOOTING.md#unsafe-migration-failed).
 
 ---
 

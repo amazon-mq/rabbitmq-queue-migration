@@ -134,6 +134,8 @@ format_validation_error({error, {rollback_pending, Migrations}}) ->
     format_rollback_pending_error(Migrations);
 format_validation_error({error, {orphaned_in_progress, Migrations}}) ->
     format_orphaned_in_progress_error(Migrations);
+format_validation_error({error, {unsafe_failed, Migrations}}) ->
+    format_unsafe_failed_error(Migrations);
 format_validation_error({error, {earlier_migration_work, Work}}) ->
     format_earlier_migration_work_error(Work);
 format_validation_error({error, nodes_down}) ->
@@ -282,6 +284,17 @@ format_rollback_pending_error(Migrations) ->
         "~b earlier migration(s) are rollback_pending: ~ts. Before starting another migration, "
         "mark each one rollback_skipped to keep the cluster as it is~ts.",
         [length(Migrations), Names, rollback_pending_restore_advice(AnySnapshots)]
+    ).
+
+%% A failed unsafe migration took no snapshots, and a failed queue of it can
+%% have its messages split between the queue and its temporary queue (#561).
+format_unsafe_failed_error(Migrations) ->
+    rqm_util:unicode_format(
+        "~b earlier unsafe migration(s) failed: ~ts. A queue that failed can have messages "
+        "both in it and in its temporary queue, named tmp_<timestamp>_<queue>, whose bindings "
+        "were removed. Before starting another migration, check each one's failed queues, "
+        "then mark it rollback_skipped.",
+        [length(Migrations), migration_names(Migrations)]
     ).
 
 %% A migration left unfinished whose coordinator is gone, for example after

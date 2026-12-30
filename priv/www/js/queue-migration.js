@@ -215,7 +215,10 @@ $(document).ready(function() {
             $('#tolerance').val(savedTolerance);
             $('#allow_message_ttl').prop('checked', savedAllowTtl);
             $('#allow-message-ttl-warning').toggle(savedAllowTtl);
-            $('#tolerance').prop('disabled', savedAllowTtl);
+            // The mode is kept only for the page's lifetime, so a re-render
+            // keeps it and every page load starts at safe (#561).
+            $('#migration_mode').val(rqm_migration_mode);
+            rqm_update_tolerance_state();
             $('#set_default_queue_type').val(savedDefaultType);
 
             // Update input disabled state based on radio selection
@@ -233,12 +236,25 @@ $(document).on('change', 'input[name="batch_mode"]', function() {
     $('#batch_size').prop('disabled', $('#batch_all').is(':checked'));
 });
 
-// allow_message_ttl forces the tolerance to 100%, so the tolerance field has
-// no effect while it is checked.
+// allow_message_ttl forces the tolerance to 100%, and an unsafe migration
+// verifies no counts (#561), so the tolerance field has no effect with either.
+function rqm_update_tolerance_state() {
+    var unsafe = $('#migration_mode').val() === 'unsafe';
+    $('#unsafe-mode-warning').toggle(unsafe);
+    $('#tolerance').prop('disabled', $('#allow_message_ttl').is(':checked') || unsafe);
+}
+
 $(document).on('change', '#allow_message_ttl', function() {
-    var allow = $(this).is(':checked');
-    $('#allow-message-ttl-warning').toggle(allow);
-    $('#tolerance').prop('disabled', allow);
+    $('#allow-message-ttl-warning').toggle($(this).is(':checked'));
+    rqm_update_tolerance_state();
+});
+
+// The selected mode, which survives the form's re-renders but not a page load.
+var rqm_migration_mode = 'safe';
+
+$(document).on('change', '#migration_mode', function() {
+    rqm_migration_mode = $(this).val();
+    rqm_update_tolerance_state();
 });
 
 // The vhost selected in the Virtual Host list, or null after telling the user
@@ -270,6 +286,9 @@ function rqm_selected_vhost() {
 // migrates every queue.
 function rqm_migration_options() {
     var requestBody = {};
+    if ($('#migration_mode').val() === 'unsafe') {
+        requestBody.mode = 'unsafe';
+    }
     if ($('#skip_unsuitable_queues').is(':checked')) {
         requestBody.skip_unsuitable_queues = true;
     }
@@ -327,6 +346,12 @@ $(document).on('click', '#start-migration-btn', function() {
     }
     var requestBody = rqm_migration_options();
     if (requestBody === null) {
+        return;
+    }
+    if (requestBody.mode === 'unsafe' &&
+        !confirm('Start an unsafe migration?\n\nClients stay connected, no snapshots are ' +
+                 'taken and no rollback is possible. Messages of the queues being migrated are ' +
+                 'lost or duplicated unless every publisher and consumer of them is stopped first.')) {
         return;
     }
 

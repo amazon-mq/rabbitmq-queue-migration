@@ -22,33 +22,40 @@
 %% rule. A conflict also says why, so a caller can explain it without
 %% working the rule out again: a migration is running; the cluster is not
 %% whole, so an unfinished migration's coordinator may still run; its
-%% coordinator finished its interrupt (#294); or its status does not allow it.
--type rollback_end_conflict() :: running | cluster_not_whole | interrupt_finished | not_allowed.
+%% coordinator finished its interrupt (#294); it is unsafe, took no snapshots
+%% and so cannot have been rolled back (#561); or its status does not allow
+%% it.
+-type rollback_end_conflict() ::
+    running | cluster_not_whole | interrupt_finished | unsafe | not_allowed.
 -spec end_rollback(term(), rollback_completed | rollback_skipped) ->
     {ok, changed | unchanged, #queue_migration{}}
     | {error, not_found}
     | {error, {conflict, migration_status(), rollback_end_conflict()}}.
 end_rollback(MigrationId, To) ->
     Running = rqm_lock:migration_running(),
+    Mode = rqm_db:migration_mode(MigrationId),
     From =
-        rollback_end_from(To, Running, MigrationId) ++
-            earlier_version_fix_from(MigrationId, Running),
+        rollback_end_from(To, Running, Mode, MigrationId) ++
+            failed_from(To, Mode, MigrationId, Running),
     Result0 = rqm_db:transition_migration_status(MigrationId, From, To),
-    case retry_if_fixed_meanwhile(Result0, MigrationId, From, To, Running) of
+    case retry_if_fixed_meanwhile(Result0, MigrationId, From, {To, Mode}, Running) of
         {error, {conflict, Status}} ->
-            {error, {conflict, Status, rollback_end_conflict(MigrationId, To, Status, Running)}};
+            {error,
+                {conflict, Status, rollback_end_conflict(MigrationId, {To, Mode}, Status, Running)}};
         Result ->
             Result
     end.
 
 rollback_end_conflict(_MigrationId, _To, _Status, true) ->
     running;
-rollback_end_conflict(MigrationId, rollback_skipped, interrupted, false) ->
+rollback_end_conflict(_MigrationId, {rollback_completed, unsafe}, _Status, false) ->
+    unsafe;
+rollback_end_conflict(MigrationId, {rollback_skipped, _Mode}, interrupted, false) ->
     case unfinished_interrupt_from(MigrationId) of
         [] -> interrupt_finished;
         [interrupted] -> cluster_not_whole
     end;
-rollback_end_conflict(_MigrationId, rollback_skipped, in_progress, false) ->
+rollback_end_conflict(_MigrationId, {rollback_skipped, _Mode}, in_progress, false) ->
     cluster_not_whole;
 rollback_end_conflict(_MigrationId, _To, _Status, false) ->
     not_allowed.
@@ -64,11 +71,16 @@ rollback_end_conflict(_MigrationId, _To, _Status, false) ->
 %% marked rollback_skipped, to keep the cluster as it is (#246). One whose
 %% coordinator finished its interrupt has its outcome, which skipping would
 %% overwrite (#294).
-rollback_end_from(_To, true, _MigrationId) ->
+%%
+%% An unsafe migration took no snapshots, so it is never marked
+%% rollback_completed (#561).
+rollback_end_from(_To, true, _Mode, _MigrationId) ->
     [];
-rollback_end_from(rollback_completed, false, _MigrationId) ->
+rollback_end_from(rollback_completed, false, unsafe, _MigrationId) ->
+    [];
+rollback_end_from(rollback_completed, false, safe, _MigrationId) ->
     [rollback_pending, in_progress, interrupted];
-rollback_end_from(rollback_skipped, false, MigrationId) ->
+rollback_end_from(rollback_skipped, false, _Mode, MigrationId) ->
     %% One left in_progress or interrupted is only known to be orphaned when
     %% every node is up and connected: across a partition its coordinator may
     %% still be running on the far side.
@@ -94,11 +106,14 @@ unfinished_interrupt(false) ->
 
 %% A migration the one-time fix of records left by an earlier plugin version
 %% marked failed can also be marked either way, since the fix cannot tell
-%% whether it was rolled back (#365). Every other failed migration is
-%% finished.
-earlier_version_fix_from(_MigrationId, true) ->
+%% whether it was rolled back (#365). A failed unsafe migration can be marked
+%% rollback_skipped, once its failed queues are looked at (#561). Every other
+%% failed migration is finished.
+failed_from(_To, _Mode, _MigrationId, true) ->
     [];
-earlier_version_fix_from(MigrationId, false) ->
+failed_from(rollback_skipped, unsafe, _MigrationId, false) ->
+    [failed];
+failed_from(_To, _Mode, MigrationId, false) ->
     case rqm_db:failed_by_earlier_version_fix(MigrationId) of
         true -> [failed];
         false -> []
@@ -109,10 +124,12 @@ earlier_version_fix_from(MigrationId, false) ->
 %% the upgrade. It writes the marker in the same transaction, and the marker
 %% does not change afterwards, so read it again and repeat the transition
 %% once.
-retry_if_fixed_meanwhile({error, {conflict, failed}} = Conflict, MigrationId, From, To, Running) ->
+retry_if_fixed_meanwhile(
+    {error, {conflict, failed}} = Conflict, MigrationId, From, {To, Mode}, Running
+) ->
     case
         not lists:member(failed, From) andalso
-            earlier_version_fix_from(MigrationId, Running) =:= [failed]
+            failed_from(To, Mode, MigrationId, Running) =:= [failed]
     of
         true -> rqm_db:transition_migration_status(MigrationId, From ++ [failed], To);
         false -> Conflict

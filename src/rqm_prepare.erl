@@ -39,7 +39,9 @@
 -export([
     pre_migration_preparation/4,
     post_migration_restore/4,
-    end_migration_on_nodes/2
+    end_migration_on_nodes/2,
+    watch_unsafe_on_nodes/2,
+    end_unsafe_migration_on_nodes/2
 ]).
 
 -ifdef(TEST).
@@ -66,6 +68,27 @@ end_migration_on_nodes(Nodes, MigrationId) ->
     _ = [
         ?LOG_WARNING("rqm: listener restoration returned error: ~tp", [Error])
      || {error, Error} <- Results
+    ],
+    ok.
+
+%% An unsafe migration prepares nothing; each node's listener guard only
+%% watches its coordinator (#561).
+watch_unsafe_on_nodes(Nodes, MigrationId) ->
+    multicall_guard(Nodes, watch_unsafe, MigrationId).
+
+%% The end of an unsafe migration, however it ended: nothing is resumed.
+end_unsafe_migration_on_nodes(Nodes, MigrationId) ->
+    multicall_guard(Nodes, unsafe_done, MigrationId).
+
+multicall_guard(Nodes, Function, MigrationId) ->
+    {Results, BadNodes} = rpc:multicall(
+        Nodes, rqm_listener_guard, Function, [{self(), MigrationId}]
+    ),
+    BadNodes =/= [] andalso
+        ?LOG_WARNING("rqm: listener guard ~ts failed on nodes: ~tp", [Function, BadNodes]),
+    _ = [
+        ?LOG_WARNING("rqm: listener guard ~ts returned: ~tp", [Function, Result])
+     || Result <- Results, Result =/= ok
     ],
     ok.
 

@@ -31,7 +31,7 @@ run-example: compile
 	integration-end-to-end integration-interrupt integration-skip-unsuitable \
 	integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope \
 	integration-batch integration-empty-queue integration-already-quorum \
-	integration-allow-message-ttl integration-authorization integration-vhost-with-space
+	integration-allow-message-ttl integration-unsafe-mode integration-authorization integration-vhost-with-space
 
 rabbitmq-queue-migration-plugin: $(CURDIR)/docker/rabbitmq_queue_migration.ez
 
@@ -41,7 +41,7 @@ start-cluster: rabbitmq-queue-migration-plugin
 stop-cluster:
 	$(MAKE) -C $(CURDIR)/docker stop-cluster
 
-integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-authorization integration-vhost-with-space
+integration-test: rabbitmq-queue-migration-plugin start-cluster integration-end-to-end integration-interrupt integration-skip-unsuitable integration-skip-multi-issue integration-unsynchronized-queue integration-migration-scope integration-batch integration-empty-queue integration-already-quorum integration-allow-message-ttl integration-unsafe-mode integration-authorization integration-vhost-with-space
 
 integration-end-to-end: package
 	java -jar $(JAR) end-to-end \
@@ -138,6 +138,11 @@ integration-already-quorum: package
 
 integration-allow-message-ttl: package
 	java -jar $(JAR) allow-message-ttl-test \
+		--hostname=localhost \
+		--port=15672
+
+integration-unsafe-mode: package
+	java -jar $(JAR) unsafe-mode-test \
 		--hostname=localhost \
 		--port=15672
 

@@ -204,7 +204,8 @@ to_json(ReqData, {status_detail, #context{impl = {migration_id, MigrationId}}} =
             Detail = rqm_mgmt_json:migration_to_json_detail(Migration),
             Detail#{
                 orphaned => orphaned(Migration, Detectable),
-                failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration)
+                failed_by_earlier_version_fix => failed_by_earlier_version_fix(Migration),
+                unsafe_failed => unsafe_failed(Migration)
             }
         end,
         queues => [rqm_mgmt_json:queue_status_to_json(Q) || Q <- QueueStatuses]
@@ -356,23 +357,17 @@ start_validated_migration(Opts0, ReqData, {EndpointType, Context}) ->
                 unsynchronized_queues => [rqm_mgmt_json:json_text(Name) || Name <- QueueNames]
             }),
             rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {rollback_pending, Pending}} = Error ->
+        {error, {Unresolved, Migrations}} = Error when
+            Unresolved =:= rollback_pending;
+            Unresolved =:= unsafe_failed;
+            Unresolved =:= orphaned_in_progress
+        ->
             ErrorJson = rabbit_json:encode(#{
                 error => bad_request,
                 reason => rqm_checks_format:format_validation_error(Error),
-                rollback_pending_migration_ids => [
+                unresolved_ids_key(Unresolved) => [
                     rqm_util:format_migration_id(Id)
-                 || {Id, _VHost, _HasSnapshots} <- Pending
-                ]
-            }),
-            rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
-        {error, {orphaned_in_progress, Orphaned}} = Error ->
-            ErrorJson = rabbit_json:encode(#{
-                error => bad_request,
-                reason => rqm_checks_format:format_validation_error(Error),
-                orphaned_migration_ids => [
-                    rqm_util:format_migration_id(Id)
-                 || {Id, _VHost, _HasSnapshots} <- Orphaned
+                 || {Id, _VHost, _HasSnapshots} <- Migrations
                 ]
             }),
             rqm_mgmt_reply:bad_request(ErrorJson, ReqData, {EndpointType, Context});
@@ -483,6 +478,11 @@ interrupt_reply({error, {conflict, Status}}, MigrationIdUrlEncoded, ReqData, Han
     Reason = conflict_reason(Status, in_progress, "interrupted"),
     rqm_mgmt_reply:conflict_reply(Reason, MigrationIdUrlEncoded, Status, ReqData, HandlerState).
 
+%% The key of the start's 400 that lists the unresolved migrations.
+unresolved_ids_key(rollback_pending) -> rollback_pending_migration_ids;
+unresolved_ids_key(unsafe_failed) -> unsafe_failed_migration_ids;
+unresolved_ids_key(orphaned_in_progress) -> orphaned_migration_ids.
+
 rollback_end_conflict_reason(To, running, _Status) ->
     rqm_util:unicode_format(
         "A migration is running. A migration can be marked ~ts only when no migration is running.",
@@ -503,10 +503,15 @@ rollback_end_conflict_reason(rollback_skipped, cluster_not_whole, Status) ->
 rollback_end_conflict_reason(rollback_skipped, not_allowed, Status) ->
     rqm_util:unicode_format(
         "The migration is ~ts. Only a migration that is rollback_pending, in_progress "
-        "or interrupted, or one an earlier plugin version left unfinished and this "
-        "version marked failed, can be marked rollback_skipped.",
+        "or interrupted, a failed unsafe migration, or one an earlier plugin version left "
+        "unfinished and this version marked failed, can be marked rollback_skipped.",
         [Status]
     );
+rollback_end_conflict_reason(rollback_completed, unsafe, _Status) ->
+    <<
+        "The migration is unsafe: it took no snapshots, so it cannot have been rolled back. "
+        "Mark it rollback_skipped instead."
+    >>;
 rollback_end_conflict_reason(rollback_completed, _Why, Status) ->
     rqm_util:unicode_format(
         "The migration is ~ts. Only a migration that is rollback_pending, or one "
@@ -562,6 +567,13 @@ orphaned(#queue_migration{} = Migration, Detectable) ->
 failed_by_earlier_version_fix(#queue_migration{id = Id, status = failed}) ->
     rqm_db:failed_by_earlier_version_fix(Id);
 failed_by_earlier_version_fix(#queue_migration{}) ->
+    false.
+
+%% A failed unsafe migration that refuses later starts until it is marked
+%% rollback_skipped (#561).
+unsafe_failed(#queue_migration{id = Id, status = failed}) ->
+    rqm_db:is_unresolved_unsafe(Id);
+unsafe_failed(#queue_migration{}) ->
     false.
 
 conflict_reason(Status, Required, Action) ->

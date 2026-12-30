@@ -87,7 +87,8 @@ option_keys() ->
         <<"queue_names">>,
         <<"tolerance">>,
         <<"allow_message_ttl">>,
-        <<"set_default_queue_type">>
+        <<"set_default_queue_type">>,
+        <<"mode">>
     ].
 
 unknown_options(Json) ->
@@ -109,16 +110,27 @@ parse_known_options(Opts0, Json) ->
         fun parse_queue_names/2,
         fun parse_tolerance/2,
         fun parse_allow_message_ttl/2,
-        fun parse_set_default_queue_type/2
+        fun parse_set_default_queue_type/2,
+        fun parse_mode/2
     ],
-    lists:foldl(
+    Parsed = lists:foldl(
         fun
             (Parser, {ok, Opts}) -> Parser(Json, Opts);
             (_Parser, {error, _} = Error) -> Error
         end,
         {ok, Opts0},
         Parsers
-    ).
+    ),
+    check_parsed(Parsed).
+
+%% The options that must agree, checked as rqm:start/1's are.
+check_parsed({ok, Opts} = Parsed) ->
+    case rqm_validation:check_options(Opts) of
+        ok -> Parsed;
+        {error, {invalid_option, Reason}} -> {error, Reason}
+    end;
+check_parsed({error, _} = Error) ->
+    Error.
 
 parse_skip_unsuitable_queues(Json, Opts) ->
     case maps:get(<<"skip_unsuitable_queues">>, Json, false) of
@@ -185,6 +197,14 @@ parse_set_default_queue_type(Json, Opts) ->
         <<"quorum">> -> {ok, Opts#{set_default_queue_type => <<"quorum">>}};
         <<"classic">> -> {ok, Opts#{set_default_queue_type => <<"classic">>}};
         _ -> invalid_option(<<"set_default_queue_type">>, <<"must be \"quorum\" or \"classic\"">>)
+    end.
+
+parse_mode(Json, Opts) ->
+    case maps:get(<<"mode">>, Json, undefined) of
+        undefined -> {ok, Opts};
+        <<"safe">> -> {ok, Opts#{mode => safe}};
+        <<"unsafe">> -> {ok, Opts#{mode => unsafe}};
+        _ -> invalid_option(<<"mode">>, <<"must be \"safe\" or \"unsafe\"">>)
     end.
 
 invalid_option(Option, Detail) ->

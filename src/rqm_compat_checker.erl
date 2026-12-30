@@ -171,7 +171,7 @@ check_migration_readiness(VHost) ->
 
 -spec check_migration_readiness(rabbit_types:vhost(), map()) -> map().
 check_migration_readiness(VHost, OptsMap) ->
-    check_migration_readiness(VHost, OptsMap, rqm_checks:cluster_check_results()).
+    check_migration_readiness(VHost, OptsMap, rqm_checks:cluster_check_results(OptsMap)).
 
 %% ClusterResults comes from rqm_checks:cluster_check_results/0, so a check of
 %% several vhosts runs the cluster-wide checks once.
@@ -211,10 +211,8 @@ check_migration_readiness(VHost, OptsMap, ClusterResults) ->
     ),
 
     % Determine overall readiness
-    TrueSystemReady = lists:all(fun(#{status := Status}) -> Status =:= passed end, SystemChecks),
-    QueueChecksReady = lists:all(
-        fun(#{status := Status}) -> Status =:= passed end, QueueLevelChecks
-    ),
+    TrueSystemReady = lists:all(fun rqm_checks:check_ok/1, SystemChecks),
+    QueueChecksReady = lists:all(fun rqm_checks:check_ok/1, QueueLevelChecks),
     QueueReady = maps:get(unsuitable_queues, QueueSummary) =:= 0,
     %% The queue_count system check fails when there is nothing to migrate.
     OverallReady =
@@ -229,7 +227,7 @@ check_migration_readiness(VHost, OptsMap, ClusterResults) ->
         overall_ready => OverallReady,
         skip_unsuitable_queues => SkipUnsuitableQueues,
         system_checks => #{
-            all_passed => lists:all(fun(#{status := Status}) -> Status =:= passed end, AllChecks),
+            all_passed => lists:all(fun rqm_checks:check_ok/1, AllChecks),
             checks => AllChecks
         },
         queue_checks => #{

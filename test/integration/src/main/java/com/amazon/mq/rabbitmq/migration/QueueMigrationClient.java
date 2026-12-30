@@ -353,6 +353,19 @@ public class QueueMigrationClient {
     return parseMigrationDetails(response.body());
   }
 
+  /** The migration's detailed status as the API returns it, whatever its HTTP status. */
+  public HttpResponse<String> getMigrationDetailsRaw(String migrationId)
+      throws IOException, InterruptedException {
+    HttpRequest request =
+        HttpRequest.newBuilder()
+            .uri(URI.create(baseUrl + "/queue-migration/status/" + migrationId))
+            .header("Authorization", authHeader)
+            .GET()
+            .timeout(Duration.ofSeconds(10))
+            .build();
+    return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+  }
+
   /**
    * Poll the migration's details every two seconds until its status is terminal, and return the
    * final details. A 404 (the record is created asynchronously) counts as not finished yet.

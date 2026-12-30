@@ -32,7 +32,7 @@ Reading migration state and running the compatibility check need a user with the
 `POST /api/queue-migration/status/:migration_id` ends a failed migration's pending rollback. It accepts two bodies; any other status gets `400`:
 
 - `{"status": "rollback_completed"}` marks a migration as rolled back, for automation that restores a broker from its pre-migration snapshots.
-- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration, or one left `in_progress` or `interrupted` because its coordinator stopped, or one an earlier plugin version left unfinished and this version marked `failed`, as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration.
+- `{"status": "rollback_skipped"}` marks a `rollback_pending` migration, or one left `in_progress` or `interrupted` because its coordinator stopped, or one an earlier plugin version left unfinished and this version marked `failed`, as resolved without a restore: the cluster is kept as the migration left it. Restoring from that migration's snapshots afterwards would undo any later migration. A `failed` migration started with `"mode": "unsafe"` can be marked `rollback_skipped` too; it took no snapshots, so `rollback_completed` is refused for it with `409 Conflict`.
 
 While any migration is `rollback_pending`, no other migration can start (see [Rollback Pending](#error-handling)), so one of the two must be set first. A migration can be marked only while no migration is running, that is, while `GET /api/queue-migration/status` reports `not_running`. For `rollback_completed`:
 
@@ -194,7 +194,8 @@ POST /api/queue-migration/start/:vhost
   "batch_size": 10,
   "batch_order": "smallest_first",
   "allow_message_ttl": false,
-  "set_default_queue_type": "quorum"
+  "set_default_queue_type": "quorum",
+  "mode": "safe"
 }
 ```
 
@@ -206,6 +207,7 @@ POST /api/queue-migration/start/:vhost
 - `queue_names` (optional, array of strings) - Specific queue names to migrate. When provided, only these queues are migrated. Takes precedence over `batch_size` and `batch_order`. Non-existent or ineligible queues are logged and skipped; if none of the specified queues are eligible, the request fails with `400`.
 - `allow_message_ttl` (optional, boolean) - When `true`, queues that have a queue-level message TTL (the `x-message-ttl` queue argument or the `message-ttl` policy key) are allowed to migrate instead of being treated as unsuitable. Defaults to `false`. This forces `tolerance` to 100% for the entire run, disabling message-count verification for every queue; see [Message Loss and Verification](MESSAGE_LOSS_AND_VERIFICATION.md). The migrated quorum queue retains its `x-message-ttl` argument. Note that deleting the TTL policy to make a queue pass the compatibility check instead of using this option does **not** avoid the problem: the expiry already stamped onto buffered messages survives removal and still fails verification with `message_count_mismatch`. See [A removed queue-level TTL policy can leave expiring messages behind](MESSAGE_LOSS_AND_VERIFICATION.md#a-removed-queue-level-ttl-policy-can-leave-expiring-messages-behind).
 - `set_default_queue_type` (optional, string) - When set to `"quorum"` or `"classic"`, the virtual host's default queue type is set to that value after the migration completes successfully. Any other value is rejected. When unset, the vhost default queue type is left unchanged. This is useful after migrating to quorum so that clients which declare queues without an explicit `x-queue-type` (relying on the vhost default) resolve to the migrated queue type instead of failing redeclaration. It overwrites any existing default queue type, and only affects newly declared or redeclared queues, not existing ones. Setting the default is best-effort: if it fails, the failure is logged but the migration is still reported as successful.
+- `mode` (optional, string) - `"safe"` (the default) or `"unsafe"`. Any other value is rejected. A safe migration suspends the listeners, closes client connections, takes snapshots and verifies every queue's message counts. An unsafe migration keeps clients connected, takes no snapshots and verifies no counts, and **accepts message loss**: messages that clients publish to or consume from a queue while it migrates can be lost. Stop the publishers and consumers of the queues first to lose none. A queue that fails does not stop an unsafe migration, which then ends `failed` (never `rollback_pending`), and no other migration can start until it is marked `rollback_skipped` (see [Unsafe Migration Failed](#error-handling)). `tolerance` cannot be given with `"unsafe"`. See [Unsafe mode](MIGRATION_GUIDE.md#unsafe-mode).
 
 **Request:**
 ```bash
@@ -260,6 +262,11 @@ curl -u guest:guest -X POST \
   -d '{"allow_message_ttl": true}' \
   http://localhost:15672/api/queue-migration/start/%2F
 
+# Migrate with clients connected, accepting message loss
+curl -u guest:guest -X POST -H "Content-Type: application/json" \
+  -d '{"mode": "unsafe"}' \
+  http://localhost:15672/api/queue-migration/start
+
 # Set the vhost default queue type to quorum after a successful migration
 curl -u guest:guest -X POST \
   -H 'Content-Type: application/json' \
@@ -305,7 +312,7 @@ Unknown option:
 ```json
 {
   "error": "bad_request",
-  "reason": "Unknown option(s): queue_name. Valid options: skip_unsuitable_queues, batch_size, batch_order, queue_names, tolerance, allow_message_ttl, set_default_queue_type"
+  "reason": "Unknown option(s): queue_name. Valid options: skip_unsuitable_queues, batch_size, batch_order, queue_names, tolerance, allow_message_ttl, set_default_queue_type, mode"
 }
 ```
 
@@ -454,6 +461,7 @@ curl -u guest:guest http://localhost:15672/api/queue-migration/status
 - `skip_unsuitable_queues` - Whether skip mode was enabled
 - `tolerance` - Message count tolerance percentage (null if not set). A migration started with `allow_message_ttl: true` reports `tolerance` as `100.0`, since that option forces the tolerance. The `allow_message_ttl` option itself is not persisted and is not reported in status.
 - `error` - Error details (null if no error)
+- `mode` - `"safe"` or `"unsafe"`, the migration's `mode` option
 - `orphaned` - As in [Get Detailed Migration Status](#get-detailed-migration-status): `true` when the migration's coordinator stopped, so it will not finish. The management UI shows such a migration as **Coordinator Stopped**
 
 ---
@@ -651,7 +659,7 @@ To check every vhost, use `POST /api/queue-migration/check-all-vhosts`, a separa
 
 **Request Body Fields:**
 
-The check endpoint accepts the **same** request body options as the start endpoints (`skip_unsuitable_queues`, `tolerance`, `batch_size`, `batch_order`, `queue_names`, `allow_message_ttl`, `set_default_queue_type`) and validates them the same way (an invalid option value, an unknown option, or a body that isn't a JSON object returns `400`, see below). This is deliberate: a compatibility check passes or fails exactly as the actual migration would for the same options. Note that `set_default_queue_type` has no effect on a check, since a check does not modify the vhost. The options most relevant to a check are:
+The check endpoint accepts the **same** request body options as the start endpoints (`skip_unsuitable_queues`, `tolerance`, `batch_size`, `batch_order`, `queue_names`, `allow_message_ttl`, `set_default_queue_type`, `mode`) and validates them the same way (an invalid option value, an unknown option, or a body that isn't a JSON object returns `400`, see below). This is deliberate: a compatibility check passes or fails exactly as the actual migration would for the same options. Note that `set_default_queue_type` has no effect on a check, since a check does not modify the vhost. The options most relevant to a check are:
 
 - `skip_unsuitable_queues` (optional, boolean) - When `true`, unsuitable queues are shown as informational and don't affect overall readiness. Defaults to `false`.
 - `allow_message_ttl` (optional, boolean) - When `true`, queues with a queue-level message TTL are reported as suitable rather than unsuitable, matching how a migration started with the same option would treat them. Defaults to `false`.
@@ -799,7 +807,7 @@ curl -u guest:guest -X POST \
   - `results` - Array of individual queue issues (empty when all compatible). Each queue's `issues` are the reasons a start would refuse or skip it: each issue's `type` is `unsynchronized`, `unsuitable_overflow`, `queue_expires`, `message_ttl`, `quorum_length_limit`, `over_quorum_length_limit` or `name_too_long`, and its `reason` explains it
 - `system_checks` - System-level validation results
   - `all_passed` - Boolean indicating all system checks passed
-  - `checks` - Array of individual check results
+  - `checks` - Array of individual check results. Each `status` is `passed` or `failed`, or `not_applicable` for a check the options make irrelevant: with `"mode": "unsafe"` the snapshot checks are `not_applicable`, which counts as passed
 
 **System Check Types:**
 
@@ -1094,6 +1102,18 @@ One or more earlier migrations, in any vhost, failed and are waiting for a rollb
 An earlier migration's record is still `in_progress`, or `interrupted` without a completion time, but no migration is running and every cluster node is up: its coordinator stopped, for example because its node was restarted. Other nodes may still be migrating its queues, and its snapshots can still be restored, which would undo any later migration. This is reported only when no migration is `rollback_pending`. `/check` reports it as its `no_rollback_pending` check.
 
 **Action:** As for Rollback Pending: mark each migration listed `rollback_skipped` (the management UI shows a **Keep Cluster As Is (Skip Rollback)** button on its details page), or restore and mark it `rollback_completed`, then start again.
+
+**Unsafe Migration Failed:**
+```json
+{
+  "error": "bad_request",
+  "reason": "1 earlier unsafe migration(s) failed: / (2025-12-21 10:30:00) on rabbit@node1 (id g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE). A queue that failed can have messages both in it and in its temporary queue, named tmp_<timestamp>_<queue>, whose bindings were removed. Before starting another migration, check each one's failed queues, then mark it rollback_skipped.",
+  "unsafe_failed_migration_ids": ["g2gCbgYAALIy8poBdwxyYWJiaXRAbm9kZTE"]
+}
+```
+An earlier migration started with `"mode": "unsafe"` failed with a queue failed or unfinished. Such a queue's messages can be split between the queue and its temporary queue, which is kept, without its bindings, so that no message is deleted. This is reported only when no migration is `rollback_pending`, and `/check` reports it as its `no_rollback_pending` check.
+
+**Action:** For each migration listed, look at its failed queues in `GET /api/queue-migration/status/:migration_id`. Move or consume what is left in each temporary queue, and delete it. Then mark the migration `rollback_skipped` (the management UI shows a button on its details page). An unsafe migration took no snapshots, so `rollback_completed` is refused with `409 Conflict`.
 
 **Earlier Migration Work Still Going On:**
 ```json

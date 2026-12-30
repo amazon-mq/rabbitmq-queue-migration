@@ -53,7 +53,7 @@
 }.
 -spec check_no_rollback_pending(boolean()) ->
     ok
-    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {rollback_pending | unsafe_failed | orphaned_in_progress, [unresolved_migration()]}}
     | {error, {earlier_migration_work, earlier_migration_work()}}
     | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending(LockHeld) ->
@@ -67,15 +67,26 @@ check_no_rollback_pending(LockHeld) ->
 check_no_unresolved_migration(LockHeld) ->
     case rqm_db:get_rollback_pending_migrations() of
         [] ->
-            check_no_orphaned_in_progress(LockHeld);
+            check_no_unsafe_failed(LockHeld);
         Migrations ->
             {error, {rollback_pending, unresolved_migrations(Migrations)}}
+    end.
+
+%% A failed unsafe migration has no snapshots to restore, but may have left a
+%% queue's messages split between its source and its temporary queue, so it
+%% is refused the same way until it is marked rollback_skipped (#561).
+check_no_unsafe_failed(LockHeld) ->
+    case rqm_db:get_unresolved_unsafe_migrations() of
+        [] ->
+            check_no_orphaned_in_progress(LockHeld);
+        Migrations ->
+            {error, {unsafe_failed, unresolved_migrations(Migrations)}}
     end.
 
 %% For callers that do not hold the migration lock, such as /check.
 -spec check_no_rollback_pending() ->
     ok
-    | {error, {rollback_pending | orphaned_in_progress, [unresolved_migration()]}}
+    | {error, {rollback_pending | unsafe_failed | orphaned_in_progress, [unresolved_migration()]}}
     | {error, {earlier_migration_work, earlier_migration_work()}}
     | {error, {plugin_not_ready_on_nodes, [{node(), atom()}]}}.
 check_no_rollback_pending() ->

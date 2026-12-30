@@ -10,7 +10,9 @@
     check_system_migration_readiness/3,
     check_system_migration_readiness/5,
     queue_check_results/3,
-    cluster_check_results/0
+    cluster_check_results/0,
+    cluster_check_results/1,
+    check_ok/1
 ]).
 
 %% Exported for testing
@@ -33,13 +35,50 @@
 %% Returns list of all check results (both passed and failed)
 -spec check_system_migration_readiness(rabbit_types:vhost(), map()) -> [map()].
 check_system_migration_readiness(VHost, Opts) ->
-    check_system_migration_readiness(VHost, Opts, cluster_check_results()).
+    check_system_migration_readiness(VHost, Opts, cluster_check_results(Opts)).
+
+%% @doc Whether a check result lets a start go on: it passed, or does not
+%% apply to the start's mode.
+-spec check_ok(map()) -> boolean().
+check_ok(#{status := Status}) ->
+    Status =:= passed orelse Status =:= not_applicable.
 
 %% @doc The results of the checks that do not depend on the vhost, keyed by
 %% check type. Some call every node, or EC2, so a check of every vhost runs
 %% them once.
 -spec cluster_check_results() -> #{atom() => map()}.
 cluster_check_results() ->
+    cluster_check_results(#{}).
+
+%% An unsafe migration takes no snapshots, so the snapshot checks do not
+%% apply to it, and are not run (#561).
+-spec cluster_check_results(map()) -> #{atom() => map()}.
+cluster_check_results(Opts) ->
+    maps:merge(common_cluster_check_results(), snapshot_check_results(maps:get(mode, Opts, safe))).
+
+snapshot_check_results(safe) ->
+    #{
+        snapshot_not_in_progress => check_snapshot_not_in_progress_result(),
+        snapshot_permitted => validation_result(
+            snapshot_permitted,
+            rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(),
+            <<"Snapshots are permitted on every node">>
+        )
+    };
+snapshot_check_results(unsafe) ->
+    #{
+        snapshot_not_in_progress => not_applicable(snapshot_not_in_progress),
+        snapshot_permitted => not_applicable(snapshot_permitted)
+    }.
+
+not_applicable(CheckType) ->
+    #{
+        check_type => CheckType,
+        status => not_applicable,
+        message => <<"Not applicable: an unsafe migration takes no snapshots">>
+    }.
+
+common_cluster_check_results() ->
     #{
         migration_not_running => check_migration_not_running_result(),
         shovel_plugin => validation_result(
@@ -58,16 +97,10 @@ cluster_check_results() ->
         relaxed_checks_setting => check_relaxed_checks_result(),
         active_alarms => check_active_alarms_result(),
         memory_usage => check_memory_usage_result(),
-        snapshot_not_in_progress => check_snapshot_not_in_progress_result(),
         plugin_ready_on_all_nodes => validation_result(
             plugin_ready_on_all_nodes,
             rqm_checks_plugin:check_plugin_ready_on_all_nodes(),
             <<"The queue migration plugin is ready on every node">>
-        ),
-        snapshot_permitted => validation_result(
-            snapshot_permitted,
-            rqm_checks_cluster:check_snapshot_permitted_on_all_nodes(),
-            <<"Snapshots are permitted on every node">>
         ),
         cluster_partitions => validation_result(
             cluster_partitions,

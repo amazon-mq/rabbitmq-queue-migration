@@ -36,6 +36,12 @@
     init_state_failed_body_hides_setup_error_test/1,
     init_state_local_copy_type_test/1,
     earlier_version_fix_failed_can_end_rollback_test/1,
+    unsafe_mode_options_test/1,
+    unsafe_mode_recorded_test/1,
+    unsafe_queue_failure_keeps_status_test/1,
+    unsafe_failed_migration_is_skipped_not_completed_test/1,
+    unsafe_phase_rules_test/1,
+    unsafe_lost_coordinator_refuses_work_test/1,
     init_state_creates_marker_table_when_cluster_whole_test/1,
     count_wait_reports_lost_node_test/1,
     count_wait_reports_failed_dispatch_test/1,
@@ -623,6 +629,7 @@ all() ->
         {group, queue_status_records},
         {group, migration_records},
         {group, earlier_version_fix},
+        {group, unsafe_mode},
         {group, client_connections},
         {group, app_start}
     ].
@@ -1180,6 +1187,15 @@ groups() ->
         ]},
         %% Not parallel: the tests share the Mnesia tables, and meck replaces
         %% modules node-wide.
+        %% Not parallel: meck replaces modules node-wide.
+        {unsafe_mode, [], [
+            unsafe_mode_options_test,
+            unsafe_mode_recorded_test,
+            unsafe_queue_failure_keeps_status_test,
+            unsafe_failed_migration_is_skipped_not_completed_test,
+            unsafe_phase_rules_test,
+            unsafe_lost_coordinator_refuses_work_test
+        ]},
         {earlier_version_fix, [], [
             earlier_version_fix_fresh_install_test,
             earlier_version_fix_records_test,
@@ -1260,7 +1276,7 @@ init_per_group(Group, Config) when
         {ram_copies, [node()]}
     ]),
     Config;
-init_per_group(earlier_version_fix, Config) ->
+init_per_group(Group, Config) when Group =:= earlier_version_fix; Group =:= unsafe_mode ->
     %% A RAM-only Mnesia with the plugin's migration and marker tables.
     ok = application:set_env(mnesia, dir, ?config(priv_dir, Config)),
     ok = mnesia:start(),
@@ -1284,7 +1300,8 @@ end_per_group(Group, _Config) when
     Group =:= queue_status_records;
     Group =:= migration_records;
     Group =:= preparation_snapshots;
-    Group =:= earlier_version_fix
+    Group =:= earlier_version_fix;
+    Group =:= unsafe_mode
 ->
     stopped = mnesia:stop(),
     ok;
@@ -2004,24 +2021,26 @@ parse_options_set_default_queue_type_test(_Config) ->
 
 %% allow_message_ttl forces tolerance to 100.0, overriding any supplied value.
 message_ttl_opts_forces_tolerance_test(_Config) ->
-    ?assertEqual({true, 100.0}, rqm_validation:message_ttl_opts(#{allow_message_ttl => true})),
+    ?assertEqual(
+        {true, 100.0}, rqm_validation:message_ttl_opts(safe, #{allow_message_ttl => true})
+    ),
 
     %% An explicit tolerance is overridden when the flag is set.
     ?assertEqual(
         {true, 100.0},
-        rqm_validation:message_ttl_opts(#{allow_message_ttl => true, tolerance => 10.0})
+        rqm_validation:message_ttl_opts(safe, #{allow_message_ttl => true, tolerance => 10.0})
     ).
 
 %% Without the flag, tolerance is the supplied value, or undefined to fall back
 %% to the configured defaults.
 message_ttl_opts_without_flag_test(_Config) ->
-    ?assertEqual({false, undefined}, rqm_validation:message_ttl_opts(#{})),
+    ?assertEqual({false, undefined}, rqm_validation:message_ttl_opts(safe, #{})),
     ?assertEqual(
-        {false, undefined}, rqm_validation:message_ttl_opts(#{allow_message_ttl => false})
+        {false, undefined}, rqm_validation:message_ttl_opts(safe, #{allow_message_ttl => false})
     ),
     ?assertEqual(
         {false, 10.0},
-        rqm_validation:message_ttl_opts(#{allow_message_ttl => false, tolerance => 10.0})
+        rqm_validation:message_ttl_opts(safe, #{allow_message_ttl => false, tolerance => 10.0})
     ).
 
 delete_snapshot_request_test(_Config) ->
@@ -4354,7 +4373,7 @@ node_applies_batch_size_test(_Config) ->
 %% their status records must exist from then on, even if preparation fails.
 skipped_records_written_before_preparation_test(_Config) ->
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) -> {ok, created} end),
+    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _, safe) -> {ok, created} end),
     ok = meck:expect(rqm_db, create_skipped_queue_statuses, fun(_, _) -> ok end),
     ok = meck:expect(rqm_db, get_migration, fun(_) -> {error, not_found} end),
     ok = meck:expect(rqm_db, update_migration_failed, fun(_, _) -> {ok, failed} end),
@@ -6717,6 +6736,7 @@ mock_worker_db(MeckOpts) ->
     end),
     ok = meck:expect(rqm_db, update_queue_status_failed, fun(_, _, _, _, _, _) -> {ok, failed} end),
     ok = meck:expect(rqm_db, update_migration_rollback_pending, fun(_, _) -> {ok, pending} end),
+    ok = meck:expect(rqm_db, migration_mode, 1, safe),
     ok = meck:expect(rqm_db, skip_unstarted_queue, fun(_, _, _) -> {ok, skipped} end),
     ok = meck:expect(rqm_db, get_queue_status, fun(R, M) ->
         {ok, #queue_migration_status{
@@ -6816,7 +6836,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
         end
     end),
     {ok, MigrationId} = rqm_start:validate_and_start(#{vhost => <<"/">>}),
-    ?assert(meck:called(rqm_db, create_migration, [MigrationId, '_', '_', '_', '_', '_'])),
+    ?assert(meck:called(rqm_db, create_migration, [MigrationId, '_', '_', '_', '_', '_', safe])),
     Migration =
         receive
             {preparing, M} -> M
@@ -6843,7 +6863,7 @@ start_holds_lock_until_migration_has_it_test(_Config) ->
 start_refused_when_migration_fails_before_record_test(_Config) ->
     mock_validation_chain(),
     ok = mock_created_migration(),
-    ok = meck:expect(rqm_db, create_migration, 6, meck:raise(exit, {aborted, test})),
+    ok = meck:expect(rqm_db, create_migration, 7, meck:raise(exit, {aborted, test})),
     ok = meck:new(rqm_gatherer, [passthrough, no_link]),
     Result = rqm_start:validate_and_start(#{vhost => <<"/">>}),
     ?assertMatch({error, {not_started, _}}, Result),
@@ -6862,7 +6882,7 @@ start_waits_out_a_status_read_test(_Config) ->
     mock_validation_chain(),
     Self = self(),
     ok = mock_created_migration(),
-    ok = meck:expect(rqm_db, create_migration, fun(Id, _, _, _, _, _) ->
+    ok = meck:expect(rqm_db, create_migration, fun(Id, _, _, _, _, _, safe) ->
         Self ! {created, Id, self()},
         {ok, created}
     end),
@@ -6894,7 +6914,7 @@ start_waits_out_a_status_read_test(_Config) ->
 %% start go.
 migration_without_lock_recorded_not_started_test(_Config) ->
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
+    ok = meck:expect(rqm_db, create_not_started_migration, 6, ok),
     Holder = hold_migration_lock(),
     Self = self(),
     MigrationId = {1, node()},
@@ -6912,7 +6932,7 @@ migration_without_lock_recorded_not_started_test(_Config) ->
         end,
         ?assert(
             meck:called(rqm_db, create_not_started_migration, [
-                MigrationId, <<"/">>, false, undefined, '_'
+                MigrationId, <<"/">>, false, undefined, '_', safe
             ])
         )
     after
@@ -6923,7 +6943,7 @@ migration_without_lock_recorded_not_started_test(_Config) ->
 %% refuses its start rather than answer with that other migration's id (#314).
 migration_without_lock_with_taken_id_refused_test(_Config) ->
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, {error, exists}),
+    ok = meck:expect(rqm_db, create_not_started_migration, 6, {error, exists}),
     Holder = hold_migration_lock(),
     Self = self(),
     MigrationId = {1, node()},
@@ -6961,7 +6981,7 @@ migration_lets_start_go_holding_lock_test(_Config) ->
                     Self !
                         {let_go, Started, Reason,
                             meck:called(rqm_db, create_migration, [
-                                MigrationId, '_', '_', '_', '_', '_'
+                                MigrationId, '_', '_', '_', '_', '_', safe
                             ])}
             end,
             ok
@@ -6979,7 +6999,7 @@ migration_lets_start_go_holding_lock_test(_Config) ->
 %% so, rather than being answered with the other migration's id (#212).
 migration_with_taken_id_refused_test(_Config) ->
     ok = mock_created_migration(),
-    ok = meck:expect(rqm_db, create_migration, 6, {error, exists}),
+    ok = meck:expect(rqm_db, create_migration, 7, {error, exists}),
     ok = meck:new(rqm_gatherer, [passthrough, no_link]),
     Self = self(),
     MigrationId = {1, node()},
@@ -7034,7 +7054,7 @@ start_from_shell_waits_out_a_status_read_test(_Config) ->
             {error, {migration_failed, {error, stop_test_migration}}},
             rqm:start(#{vhost => <<"/">>})
         ),
-        ?assertEqual(1, meck:num_calls(rqm_db, create_migration, 6))
+        ?assertEqual(1, meck:num_calls(rqm_db, create_migration, 7))
     after
         exit(Holder, kill)
     end.
@@ -7311,8 +7331,8 @@ hold_status_lock() ->
 %% The migration's record is created, and its failures recorded, in a mock.
 mock_created_migration() ->
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_not_started_migration, 5, ok),
-    ok = meck:expect(rqm_db, create_migration, 6, {ok, created}),
+    ok = meck:expect(rqm_db, create_not_started_migration, 6, ok),
+    ok = meck:expect(rqm_db, create_migration, 7, {ok, created}),
     ok = meck:expect(rqm_db, update_migration_failed, 2, {ok, failed}).
 
 %% The migration stops at its first step after its record.
@@ -8358,8 +8378,8 @@ status_endpoint_marks_rollback_test(_Config) ->
     ?assertEqual(
         <<
             "The migration is completed. Only a migration that is rollback_pending, in_progress "
-            "or interrupted, or one an earlier plugin version left unfinished and this "
-            "version marked failed, can be marked rollback_skipped."
+            "or interrupted, a failed unsafe migration, or one an earlier plugin version left "
+            "unfinished and this version marked failed, can be marked rollback_skipped."
         >>,
         CompletedReason
     ),
@@ -11201,7 +11221,7 @@ kept_ebs_snapshot_ids_other_modes_test(_Config) ->
 rollback_hint_only_after_queue_migration_failure_test(_Config) ->
     Id = {erlang:system_time(), node()},
     ok = meck:new(rqm_db, [no_link]),
-    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _) -> {ok, created} end),
+    ok = meck:expect(rqm_db, create_migration, fun(_, _, _, _, _, _, safe) -> {ok, created} end),
     ok = meck:expect(rqm_db, get_migration, fun(_) ->
         {ok, #queue_migration{
             id = Id, snapshots = [{node(), <<"snap-1">>, <<"vol-1">>, <<"i-1">>}]
@@ -11904,6 +11924,177 @@ earlier_version_fix_failed_can_end_rollback_test(_Config) ->
     ok = meck:expect(rqm_lock, migration_running, 0, true),
     ?assertMatch({409, _}, Post(Again#queue_migration.id, <<"rollback_completed">>)),
     ?assertEqual(failed, migration_status(Again#queue_migration.id)).
+
+%% ---------------------------------------------------------------------------
+%% unsafe_mode group: the per-migration mode (#561)
+%% ---------------------------------------------------------------------------
+
+unsafe_mode_options_test(_Config) ->
+    Parse = fun(Body) -> rqm_mgmt_options:parse_all_options(#{}, Body) end,
+    ?assertMatch({ok, #{mode := unsafe}}, Parse(#{<<"mode">> => <<"unsafe">>})),
+    ?assertMatch({ok, #{mode := safe}}, Parse(#{<<"mode">> => <<"safe">>})),
+    ?assertMatch(
+        {error, <<"Invalid value for option 'mode'", _/binary>>}, Parse(#{<<"mode">> => <<"yolo">>})
+    ),
+    ?assertMatch(
+        {error, <<"Invalid value for option 'mode'", _/binary>>}, Parse(#{<<"mode">> => true})
+    ),
+    ?assertMatch(
+        {error, <<"Invalid value for option 'tolerance'", _/binary>>},
+        Parse(#{<<"mode">> => <<"unsafe">>, <<"tolerance">> => 5})
+    ),
+    ?assertMatch({ok, _}, Parse(#{<<"mode">> => <<"safe">>, <<"tolerance">> => 5})),
+    %% rqm:start/1 options get the same check.
+    ?assertMatch(
+        {error, {invalid_option, _}},
+        rqm_validation:validated_migration_opts(migration, #{mode => yolo})
+    ),
+    ?assertMatch(
+        {error, {invalid_option, _}},
+        rqm_validation:validated_migration_opts(migration, #{mode => unsafe, tolerance => 5.0})
+    ),
+    ?assertMatch(
+        {ok, #migration_opts{migration_mode = unsafe, tolerance = undefined}},
+        rqm_validation:validated_migration_opts(migration, #{
+            mode => unsafe, allow_message_ttl => true
+        })
+    ),
+    ?assertMatch(
+        {ok, #migration_opts{migration_mode = safe}},
+        rqm_validation:validated_migration_opts(migration, #{})
+    ).
+
+unsafe_mode_recorded_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    Safe = {1700000000001, node()},
+    Unsafe = {1700000000002, node()},
+    NotStarted = {1700000000003, node()},
+    {ok, _} = rqm_db:create_migration(Safe, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:create_migration(Unsafe, <<"/">>, os:timestamp(), false, 0, undefined, unsafe),
+    ok = rqm_db:create_not_started_migration(
+        NotStarted, <<"/">>, false, undefined, <<"e">>, unsafe
+    ),
+    ?assertEqual(safe, rqm_db:migration_mode(Safe)),
+    ?assertEqual(unsafe, rqm_db:migration_mode(Unsafe)),
+    ?assertEqual(unsafe, rqm_db:migration_mode(NotStarted)),
+    ?assertEqual(safe, rqm_db:migration_mode({1, node()})),
+    %% A safe migration writes no row.
+    ?assertEqual([], mnesia:dirty_read(queue_migration_meta, {migration_mode, Safe})),
+    {ok, SafeRecord} = rqm_db:get_migration(Safe),
+    {ok, UnsafeRecord} = rqm_db:get_migration(Unsafe),
+    ?assertMatch(#{mode := safe}, rqm_mgmt_json:migration_to_json(SafeRecord)),
+    ?assertMatch(#{mode := unsafe}, rqm_mgmt_json:migration_to_json(UnsafeRecord)).
+
+unsafe_queue_failure_keeps_status_test(_Config) ->
+    ok = clear_earlier_version_fix_tables(),
+    Safe = {1700000000011, node()},
+    Unsafe = {1700000000012, node()},
+    {ok, _} = rqm_db:create_migration(Safe, <<"/">>, os:timestamp(), false, 0, undefined),
+    {ok, _} = rqm_db:create_migration(Unsafe, <<"/">>, os:timestamp(), false, 0, undefined, unsafe),
+    {ok, _} = rqm_db:update_migration_rollback_pending(Safe, <<"first">>),
+    ?assertEqual(rollback_pending, migration_status(Safe)),
+    %% The safety net: an unsafe migration keeps its status and first error.
+    {ok, _} = rqm_db:update_migration_rollback_pending(Unsafe, <<"first">>),
+    {ok, _} = rqm_db:update_migration_queue_failed(Unsafe, <<"second">>),
+    ?assertMatch(
+        {ok, #queue_migration{status = in_progress, error = <<"first">>}},
+        rqm_db:get_migration(Unsafe)
+    ).
+
+unsafe_failed_migration_is_skipped_not_completed_test(_Config) ->
+    ok = mock_local_plugin_status(ready),
+    ok = clear_earlier_version_fix_tables(),
+    ok = meck:new(rqm_lock, [passthrough, no_link]),
+    ok = meck:expect(rqm_lock, migration_running, 0, false),
+    cluster_healthy(true),
+    Unsafe = {1700000000021, node()},
+    Finished = {1700000000022, node()},
+    Safe = {1700000000023, node()},
+    Resource = rabbit_misc:r(<<"/">>, queue, <<"q">>),
+    _ = [
+        begin
+            {ok, _} = rqm_db:create_migration(
+                Id, <<"/">>, os:timestamp(), false, 0, undefined, Mode
+            ),
+            {ok, Status} = rqm_db:create_queue_status(Resource, Id),
+            ok = mnesia:dirty_write(Status#queue_migration_status{status = QueueStatus}),
+            {ok, _} = rqm_db:update_migration_status(Id, failed)
+        end
+     || {Id, Mode, QueueStatus} <- [
+            {Unsafe, unsafe, failed}, {Finished, unsafe, completed}, {Safe, safe, failed}
+        ]
+    ],
+    %% Only the unsafe migration that left a queue failed is unresolved.
+    ?assertMatch([#queue_migration{id = Unsafe}], rqm_db:get_unresolved_unsafe_migrations()),
+    %% It took no snapshots, so it is never rolled back.
+    ?assertEqual(
+        {error, {conflict, failed, unsafe}}, rqm_rollback:end_rollback(Unsafe, rollback_completed)
+    ),
+    ?assertMatch({ok, changed, _}, rqm_rollback:end_rollback(Unsafe, rollback_skipped)),
+    ?assertEqual(rollback_skipped, migration_status(Unsafe)),
+    ?assertEqual([], rqm_db:get_unresolved_unsafe_migrations()),
+    %% A safe failed migration is finished.
+    ?assertMatch(
+        {error, {conflict, failed, not_allowed}}, rqm_rollback:end_rollback(Safe, rollback_skipped)
+    ).
+
+unsafe_phase_rules_test(_Config) ->
+    %% A phase goes on when its shovel finished, its source is empty, or a
+    %% client accounts for what is left.
+    ?assertEqual(go_on, rqm_unsafe:phase_verdict(finished, 10, false)),
+    ?assertEqual(go_on, rqm_unsafe:phase_verdict(stalled, 0, false)),
+    ?assertEqual(go_on, rqm_unsafe:phase_verdict(out_of_time, 0, false)),
+    ?assertEqual(go_on, rqm_unsafe:phase_verdict(stalled, 10, true)),
+    ?assertEqual(go_on, rqm_unsafe:phase_verdict(out_of_time, 10, true)),
+    ?assertEqual(fail, rqm_unsafe:phase_verdict(stalled, 10, false)),
+    ?assertEqual(fail, rqm_unsafe:phase_verdict(out_of_time, 10, false)),
+    %% The stall timer restarts on progress and while paused.
+    ?assertEqual(5, rqm_unsafe:progress_at(true, false, 5, 1)),
+    ?assertEqual(5, rqm_unsafe:progress_at(false, true, 5, 1)),
+    ?assertEqual(1, rqm_unsafe:progress_at(false, false, 5, 1)),
+    %% Phase one gets half of what is left of the queue's time budget.
+    Now = erlang:monotonic_time(millisecond),
+    Deadline = rqm_unsafe:phase_one_deadline(#migration_opts{queue_deadline = Now + 100000}),
+    ?assert(Deadline >= Now + 50000 andalso Deadline =< Now + 51000),
+    Past = rqm_unsafe:phase_one_deadline(#migration_opts{queue_deadline = Now - 1000}),
+    ?assert(Past >= Now andalso Past =< Now + 1000),
+    %% A migration shovel's consumer, with the direct client's dummy user, is
+    %% not a client; consumers that cannot be listed count as none.
+    Consumer = fun(User) -> {self(), <<"ctag">>, true, 10, true, up, [], User} end,
+    ?assertEqual(
+        1, rqm_unsafe:clients_listed({ok, [Consumer(<<"none">>), Consumer(<<"guest">>)]})
+    ),
+    ?assertEqual(0, rqm_unsafe:clients_listed({ok, [Consumer(<<"none">>)]})),
+    ?assertEqual(0, rqm_unsafe:clients_listed(timeout)),
+    %% The stall timer pauses while the shovel is held by credit flow or a
+    %% resource alarm, not when it runs or its status cannot be read.
+    Status = fun(Blocked) -> {ok, [{info, {running, [{blocked_status, Blocked}]}}]} end,
+    ?assert(rqm_unsafe:status_paused(Status(flow))),
+    ?assert(rqm_unsafe:status_paused(Status(blocked))),
+    ?assertNot(rqm_unsafe:status_paused(Status(running))),
+    ?assertNot(rqm_unsafe:status_paused({ok, not_found})),
+    ?assertNot(rqm_unsafe:status_paused({ok, [{info, starting}]})),
+    ?assertNot(rqm_unsafe:status_paused(timeout)).
+
+%% An unsafe migration suspends no listeners. Its lost coordinator, or its end,
+%% refuses later dispatches and resumes nothing.
+unsafe_lost_coordinator_refuses_work_test(_Config) ->
+    Guard = start_listener_guard(),
+    Lost = coordinator(),
+    Ended = coordinator(),
+    LostOwner = {Lost, migration_id(1)},
+    EndedOwner = {Ended, migration_id(2)},
+    ok = rqm_listener_guard:watch_unsafe(LostOwner),
+    ok = rqm_listener_guard:watch_unsafe(EndedOwner),
+    ?assertMatch({ok, _}, rqm_listener_guard:work_begin(LostOwner)),
+    ok = stop_coordinator(Lost),
+    _ = guard_state(),
+    ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(LostOwner)),
+    ok = rqm_listener_guard:unsafe_done(EndedOwner),
+    ?assertEqual({error, coordinator_lost}, rqm_listener_guard:work_begin(EndedOwner)),
+    ok = assert_not_resumed(),
+    ok = stop_coordinator(Ended),
+    ok = stop_listener_guard(Guard).
 
 clear_earlier_version_fix_tables() ->
     {atomic, ok} = mnesia:clear_table(queue_migration),

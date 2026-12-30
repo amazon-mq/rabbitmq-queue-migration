@@ -43,7 +43,8 @@ run_created_migration(
         migration_id = MigrationId,
         tolerance = Tolerance,
         allow_message_ttl = AllowMessageTtl,
-        set_default_queue_type = SetDefaultQueueType
+        set_default_queue_type = SetDefaultQueueType,
+        migration_mode = Mode
     } = Opts
 ) ->
     %% Log the resolved options so a completed migration can be audited
@@ -52,7 +53,7 @@ run_created_migration(
         "rqm: starting migration ~s for vhost ~ts with options: "
         "skip_unsuitable_queues=~w, batch_size=~w, batch_order=~w, "
         "queue_names=~tp, tolerance=~w, allow_message_ttl=~w, "
-        "set_default_queue_type=~tp",
+        "set_default_queue_type=~tp, mode=~w",
         [
             rqm_util:format_migration_id(MigrationId),
             VHost,
@@ -62,7 +63,8 @@ run_created_migration(
             QueueNames,
             Tolerance,
             AllowMessageTtl,
-            SetDefaultQueueType
+            SetDefaultQueueType,
+            Mode
         ]
     ),
     try
@@ -70,9 +72,7 @@ run_created_migration(
         %% counts these queues as skipped.
         ok = create_skipped_queue_records(MigrationId, UnsuitableQueues),
 
-        {ok, PreparationState} = rqm_prepare:pre_migration_preparation(
-            GlobalLockId, Nodes, VHost, MigrationId
-        ),
+        {ok, PreparationState} = prepare(Mode, GlobalLockId, Nodes, VHost, MigrationId),
 
         ok = check_queues_within_quorum_length_limits(Opts),
 
@@ -80,7 +80,7 @@ run_created_migration(
             PreparationState, Nodes, Opts
         ),
 
-        ok = rqm_prepare:post_migration_restore(Nodes, PreparationState, VHost, MigrationId),
+        ok = restore(Mode, Nodes, PreparationState, VHost, MigrationId),
 
         %% Optionally set the vhost default queue type, only once every queue
         %% is migrated: an interrupted migration leaves classic queues that a
@@ -97,12 +97,26 @@ run_created_migration(
         ok
     catch
         Class:Reason:Stack ->
-            ok = handle_migration_exception_on_nodes(Nodes, Class, Reason, MigrationId),
+            ok = handle_migration_exception_on_nodes(Mode, Nodes, Class, Reason, MigrationId),
             ok = handle_migration_exception(Class, Reason, Stack, MigrationId),
             {error, {Class, Reason}}
     after
         global:del_lock(GlobalLockId)
     end.
+
+%% An unsafe migration suspends no listener, closes no connection and takes no
+%% snapshot: each node's listener guard only watches the coordinator, and is
+%% told when the migration ends, with nothing to resume (#561).
+prepare(safe, GlobalLockId, Nodes, VHost, MigrationId) ->
+    rqm_prepare:pre_migration_preparation(GlobalLockId, Nodes, VHost, MigrationId);
+prepare(unsafe, _GlobalLockId, Nodes, _VHost, MigrationId) ->
+    ok = rqm_prepare:watch_unsafe_on_nodes(Nodes, MigrationId),
+    {ok, #{}}.
+
+restore(safe, Nodes, PreparationState, VHost, MigrationId) ->
+    rqm_prepare:post_migration_restore(Nodes, PreparationState, VHost, MigrationId);
+restore(unsafe, Nodes, _PreparationState, _VHost, MigrationId) ->
+    rqm_prepare:end_unsafe_migration_on_nodes(Nodes, MigrationId).
 
 %% Preparation has closed every client connection, which returned their
 %% unacknowledged messages to the queues, so that the queues' counts no longer
@@ -114,6 +128,10 @@ run_created_migration(
 %% cannot be asked because it has been deleted is not migrated. It fails in
 %% skip mode too: the migration record and the skipped records are already
 %% written, and a new start skips the queue.
+%% In unsafe mode clients stay connected, so the counts can change at any time,
+%% and messages are not protected: the check is not run (#561).
+check_queues_within_quorum_length_limits(#migration_opts{migration_mode = unsafe}) ->
+    ok;
 check_queues_within_quorum_length_limits(#migration_opts{
     vhost = VHost, queue_names = QueueNames, unsuitable_queues = UnsuitableQueues
 }) ->
@@ -225,12 +243,15 @@ kept_ebs_snapshot_ids(MigrationId) ->
 %% own work for it has ended, so that a node still preparing, or still
 %% migrating queues, is not reopened to clients early, and refuses any later
 %% suspension or dispatch for it (#234, #287).
--spec handle_migration_exception_on_nodes([node()], atom(), term(), term()) -> ok.
-handle_migration_exception_on_nodes(Nodes, Class, Reason, MigrationId) ->
+-spec handle_migration_exception_on_nodes(migration_mode(), [node()], atom(), term(), term()) ->
+    ok.
+handle_migration_exception_on_nodes(safe, Nodes, Class, Reason, MigrationId) ->
     ?LOG_DEBUG("rqm: restoring listeners on ~w nodes after exception ~tp:~tp", [
         length(Nodes), Class, Reason
     ]),
-    ok = rqm_prepare:end_migration_on_nodes(Nodes, MigrationId).
+    ok = rqm_prepare:end_migration_on_nodes(Nodes, MigrationId);
+handle_migration_exception_on_nodes(unsafe, Nodes, _Class, _Reason, MigrationId) ->
+    ok = rqm_prepare:end_unsafe_migration_on_nodes(Nodes, MigrationId).
 
 handle_migration_exception(
     Class, {migration_failed_rollback_pending, {errors, Errors}} = Ex, Stack, MigrationId

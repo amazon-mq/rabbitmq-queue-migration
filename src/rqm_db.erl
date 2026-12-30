@@ -27,12 +27,16 @@
 %% Migration record operations
 -export([
     create_migration/6,
+    create_migration/7,
     create_not_started_migration/5,
+    create_not_started_migration/6,
+    migration_mode/1,
     update_migration_status/2,
     transition_migration_status/3,
     update_migration_failed/2,
     update_migration_error/2,
     update_migration_rollback_pending/2,
+    update_migration_queue_failed/2,
     update_migration_completed/2,
     update_migration_completed_count/1,
     update_migration_skipped_count/1,
@@ -70,6 +74,8 @@
     queue_migration_exists/1,
     get_rollback_pending_migration/0,
     get_rollback_pending_migrations/0,
+    get_unresolved_unsafe_migrations/0,
+    is_unresolved_unsafe/1,
     get_in_progress_migrations/0,
     is_unfinished/1
 ]).
@@ -185,6 +191,23 @@ current_leader(QName, Leader) ->
 ) ->
     {ok, #queue_migration{}} | {error, exists}.
 create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCount, Tolerance) ->
+    create_migration(
+        MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCount, Tolerance, safe
+    ).
+
+-spec create_migration(
+    term(),
+    binary(),
+    erlang:timestamp(),
+    boolean(),
+    non_neg_integer(),
+    undefined | float(),
+    migration_mode()
+) ->
+    {ok, #queue_migration{}} | {error, exists}.
+create_migration(
+    MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCount, Tolerance, Mode
+) ->
     MigrationRecord = #queue_migration{
         id = MigrationId,
         vhost = VHost,
@@ -198,7 +221,7 @@ create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCou
         skip_unsuitable_queues = SkipUnsuitableQueues,
         tolerance = Tolerance
     },
-    case create_new_migration(MigrationRecord) of
+    case create_new_migration(MigrationRecord, Mode) of
         ok -> {ok, MigrationRecord};
         {error, exists} = Error -> Error
     end.
@@ -209,36 +232,70 @@ create_migration(MigrationId, VHost, StartTime, SkipUnsuitableQueues, SkippedCou
 -spec create_not_started_migration(term(), binary(), boolean(), undefined | float(), binary()) ->
     ok | {error, exists}.
 create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance, Error) ->
+    create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance, Error, safe).
+
+-spec create_not_started_migration(
+    term(), binary(), boolean(), undefined | float(), binary(), migration_mode()
+) ->
+    ok | {error, exists}.
+create_not_started_migration(MigrationId, VHost, SkipUnsuitableQueues, Tolerance, Error, Mode) ->
     Now = os:timestamp(),
-    create_new_migration(#queue_migration{
-        id = MigrationId,
-        vhost = VHost,
-        started_at = Now,
-        completed_at = Now,
-        total_queues = 0,
-        completed_queues = 0,
-        skipped_queues = 0,
-        status = failed,
-        error = Error,
-        snapshots = [],
-        skip_unsuitable_queues = SkipUnsuitableQueues,
-        tolerance = Tolerance
-    }).
+    create_new_migration(
+        #queue_migration{
+            id = MigrationId,
+            vhost = VHost,
+            started_at = Now,
+            completed_at = Now,
+            total_queues = 0,
+            completed_queues = 0,
+            skipped_queues = 0,
+            status = failed,
+            error = Error,
+            snapshots = [],
+            skip_unsuitable_queues = SkipUnsuitableQueues,
+            tolerance = Tolerance
+        },
+        Mode
+    ).
 
 %% Write a migration record unless its id already has one. A sync
 %% transaction returns once every node with a copy has logged the record, so
 %% each node's preparation snapshot, taken after its log is synced, holds it
-%% (#548).
-create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord) ->
+%% (#548). An unsafe migration's mode is written in the same transaction; a
+%% safe one writes none (#561).
+create_new_migration(#queue_migration{id = MigrationId} = MigrationRecord, Mode) ->
     F = fun() ->
         case mnesia:read(queue_migration, MigrationId, write) of
-            [_] -> {error, exists};
-            [] -> mnesia:write(MigrationRecord)
+            [_] ->
+                {error, exists};
+            [] ->
+                ok = mnesia:write(MigrationRecord),
+                write_migration_mode(MigrationId, Mode)
         end
     end,
     case mnesia:sync_transaction(F) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> error({migration_create_aborted, MigrationId, Reason})
+    end.
+
+write_migration_mode(_MigrationId, safe) ->
+    ok;
+write_migration_mode(MigrationId, unsafe) ->
+    mnesia:write(#queue_migration_meta{
+        key = {migration_mode, MigrationId}, value = #{mode => unsafe}
+    }).
+
+%% @doc A migration's mode: unsafe if its record was created with that mode,
+%% otherwise safe (#561). The mode is written once, with the migration's
+%% record, and never changes, so a dirty read is enough. A read that fails,
+%% as before the table exists, is safe.
+-spec migration_mode(term()) -> migration_mode().
+migration_mode(MigrationId) ->
+    try mnesia:dirty_read(queue_migration_meta, {migration_mode, MigrationId}) of
+        [#queue_migration_meta{value = #{mode := unsafe}}] -> unsafe;
+        _ -> safe
+    catch
+        _:_ -> safe
     end.
 
 %% @doc Update migration status
@@ -327,6 +384,9 @@ update_migration_error(MigrationId, Error) ->
 -spec update_migration_rollback_pending(term(), term()) ->
     {ok, #queue_migration{}} | {error, not_found}.
 update_migration_rollback_pending(MigrationId, Error) ->
+    update_migration_rollback_pending(migration_mode(MigrationId), MigrationId, Error).
+
+update_migration_rollback_pending(safe, MigrationId, Error) ->
     F = fun(M) ->
         M#queue_migration{
             status = rollback_pending,
@@ -334,7 +394,29 @@ update_migration_rollback_pending(MigrationId, Error) ->
             completed_at = os:timestamp()
         }
     end,
-    update_migration(MigrationId, F).
+    update_migration(MigrationId, F);
+%% An unsafe migration has no snapshots and is never rolled back, and a
+%% failed queue does not stop it: its status is left as it is, so that its
+%% other queues go on, and the coordinator ends it failed (#561). Its callers
+%% do not call this for an unsafe migration; this is the safety net.
+update_migration_rollback_pending(unsafe, MigrationId, Error) ->
+    ?LOG_WARNING(
+        "rqm: migration ~s is unsafe and is never rollback_pending; keeping its status",
+        [rqm_util:format_migration_id(MigrationId)]
+    ),
+    update_migration_queue_failed(MigrationId, Error).
+
+%% @doc A queue of an unsafe migration failed: the migration keeps the first
+%% failure's error and its status, so that its other queues go on (#561).
+-spec update_migration_queue_failed(term(), term()) ->
+    {ok, #queue_migration{}} | {error, not_found}.
+update_migration_queue_failed(MigrationId, Error) ->
+    update_migration(MigrationId, fun(M) -> keep_first_error(M, Error) end).
+
+keep_first_error(#queue_migration{error = undefined} = M, Error) ->
+    M#queue_migration{error = Error};
+keep_first_error(#queue_migration{} = M, _Error) ->
+    M.
 
 first_failure_error(#queue_migration{status = S, error = Recorded}, _Error) when
     (S =:= rollback_pending orelse S =:= failed), Recorded =/= undefined
@@ -804,9 +886,33 @@ get_rollback_pending_migration() ->
 -spec get_rollback_pending_migrations() -> [#queue_migration{}].
 get_rollback_pending_migrations() ->
     Pattern = #queue_migration{status = rollback_pending, _ = '_'},
+    newest_first(mnesia:dirty_match_object(queue_migration, Pattern)).
+
+%% @doc Every failed unsafe migration that left a queue failed or unfinished,
+%% newest first. Its queue's source and temporary queue may both still exist,
+%% with messages split between them, so it must be looked at, and marked
+%% rollback_skipped, before another migration starts (#561). A failed
+%% migration that did not get that far, such as one not started because
+%% another held the lock, left nothing to look at.
+-spec get_unresolved_unsafe_migrations() -> [#queue_migration{}].
+get_unresolved_unsafe_migrations() ->
+    Failed = mnesia:dirty_match_object(queue_migration, #queue_migration{status = failed, _ = '_'}),
+    newest_first([M || #queue_migration{id = Id} = M <- Failed, is_unresolved_unsafe(Id)]).
+
+%% @doc Whether a failed migration is one get_unresolved_unsafe_migrations/0
+%% returns.
+-spec is_unresolved_unsafe(term()) -> boolean().
+is_unresolved_unsafe(MigrationId) ->
+    migration_mode(MigrationId) =:= unsafe andalso
+        lists:any(
+            fun(#queue_migration_status{status = S}) -> S =:= failed orelse S =:= in_progress end,
+            get_queue_statuses_for_migration(MigrationId)
+        ).
+
+newest_first(Migrations) ->
     lists:sort(
         fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
-        mnesia:dirty_match_object(queue_migration, Pattern)
+        Migrations
     ).
 
 %% @doc Every migration with in_progress status, most recent first
@@ -820,10 +926,7 @@ get_in_progress_migrations() ->
     Interrupted = mnesia:dirty_match_object(
         queue_migration, #queue_migration{status = interrupted, completed_at = undefined, _ = '_'}
     ),
-    lists:sort(
-        fun(A, B) -> A#queue_migration.started_at >= B#queue_migration.started_at end,
-        InProgress ++ Interrupted
-    ).
+    newest_first(InProgress ++ Interrupted).
 
 -spec is_unfinished(#queue_migration{}) -> boolean().
 is_unfinished(#queue_migration{status = in_progress}) ->

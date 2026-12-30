@@ -349,14 +349,23 @@ do_migration_work(ClassicQ, Resource, #migration_opts{migration_id = MigrationId
             % can take minutes.
             TimedOut = fail_timed_out_queue(Resource, MigrationId, Status),
             ok = clear_migration_shovels(Resource),
+            ok = tidy_failed_queue(Opts, Resource),
             TimedOut;
         {error, QueueResource, ErrorDetails} ->
             ?LOG_ERROR("rqm: failed for ~ts: ~tp", [rabbit_misc:rs(QueueResource), ErrorDetails]),
+            ok = tidy_failed_queue(Opts, Resource),
             Result;
         {aborted, QueueResource, Reason} ->
             ?LOG_ERROR("rqm: aborted for ~ts: ~tp", [rabbit_misc:rs(QueueResource), Reason]),
             Result
     end.
+
+%% In unsafe mode a failed queue's temporary queue stops taking copies of its
+%% messages (#561). Its shovels are already cleared.
+tidy_failed_queue(#migration_opts{migration_mode = safe}, _Resource) ->
+    ok;
+tidy_failed_queue(#migration_opts{migration_mode = unsafe, migration_id = MigrationId}, Resource) ->
+    rqm_unsafe:tidy_failed_queue(Resource, MigrationId).
 
 %% The child that migrates a queue. It reports exactly one result to the
 %% worker, Parent, unless the worker kills it first.
@@ -666,7 +675,9 @@ recorded_failure(Resource, MigrationId, When) ->
                 [rabbit_misc:rs(Resource), When]
             ),
             try
-                {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, Error)
+                {ok, _} = migration_queue_failed(
+                    rqm_db:migration_mode(MigrationId), MigrationId, Error
+                )
             catch
                 Class:Reason ->
                     ?LOG_ERROR("rqm: could not mark migration ~s rollback_pending: ~tp:~tp", [
@@ -712,19 +723,36 @@ mark_queue_failed(Resource, MigrationId, Status, Class, Reason, Stack) ->
         {Class, Reason, Stack}
     ),
 
-    % Any failed queue means the whole migration must be rolled back. Every
-    % failure sets rollback_pending; the migration keeps the first failure's
-    % error (#556).
+    ErrorReason = rqm_migration_error:format_migration_error(Class, Reason),
+    mark_migration_failed(rqm_db:migration_mode(MigrationId), Resource, MigrationId, ErrorReason).
+
+% Any failed queue means the whole migration must be rolled back. Every
+% failure sets rollback_pending; the migration keeps the first failure's
+% error (#556).
+mark_migration_failed(safe, Resource, MigrationId, ErrorReason) ->
     ?LOG_CRITICAL(
         "rqm: CRITICAL - failure detected for ~ts, setting migration status to rollback_pending",
         [rabbit_misc:rs(Resource)]
     ),
-    ErrorReason = rqm_migration_error:format_migration_error(Class, Reason),
-    {ok, _} = rqm_db:update_migration_rollback_pending(MigrationId, ErrorReason),
+    {ok, _} = migration_queue_failed(safe, MigrationId, ErrorReason),
     ?LOG_DEBUG("rqm: migration ~ts status updated to rollback_pending", [
         rqm_util:format_migration_id(MigrationId)
     ]),
+    ok;
+% An unsafe migration is never rolled back, and goes on with its other queues;
+% it ends failed (#561).
+mark_migration_failed(unsafe, Resource, MigrationId, ErrorReason) ->
+    ?LOG_ERROR(
+        "rqm: ~ts failed; migration ~s is unsafe and goes on with its other queues",
+        [rabbit_misc:rs(Resource), rqm_util:format_migration_id(MigrationId)]
+    ),
+    {ok, _} = migration_queue_failed(unsafe, MigrationId, ErrorReason),
     ok.
+
+migration_queue_failed(safe, MigrationId, Error) ->
+    rqm_db:update_migration_rollback_pending(MigrationId, Error);
+migration_queue_failed(unsafe, MigrationId, Error) ->
+    rqm_db:update_migration_queue_failed(MigrationId, Error).
 
 %% Waits Retries times queue_migration_timeout_ms for the child's result.
 %% Other messages do not extend a wait. The child's result arrives before its

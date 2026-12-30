@@ -41,11 +41,13 @@ start(OptsMap) when is_map(OptsMap) ->
 %% This function runs all validation checks synchronously and returns
 %% ok if validation passes, or {error, Reason} if validation fails.
 validate_migration(OptsMap) when is_map(OptsMap) ->
-    Opts = rqm_validation:build_migration_opts(validation_only, OptsMap),
-    case rqm_validation:pre_migration_validation(shovel_plugin, Opts) of
-        {ok, _Nodes, _Opts} -> ok;
+    case rqm_validation:validated_migration_opts(validation_only, OptsMap) of
+        {ok, Opts} -> validated(rqm_validation:pre_migration_validation(shovel_plugin, Opts));
         {error, _} = Error -> Error
     end.
+
+validated({ok, _Nodes, _Opts}) -> ok;
+validated({error, _} = Error) -> Error.
 
 %% @doc Get rollback pending migration as JSON string for HOTW workflow
 %% Returns the most recent rollback_pending migration, which may still be
